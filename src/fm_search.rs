@@ -130,7 +130,10 @@ pub(crate) fn is_likely_raw_makehmmerdb_c_stream(prefix: &[u8]) -> bool {
         && prefix.get(3) == Some(&2)
 }
 
-pub(crate) fn read_makehmmerdb_target_database(path: &Path, abc: &Alphabet) -> Result<NhmmerTargetDb, String> {
+pub(crate) fn read_makehmmerdb_target_database(
+    path: &Path,
+    abc: &Alphabet,
+) -> Result<NhmmerTargetDb, String> {
     if path == Path::new("-") {
         return Err("nhmmer --tformat fmindex does not support stdin targets yet".to_string());
     }
@@ -421,7 +424,9 @@ impl NhmmerFmOccSource {
 }
 
 #[cfg(test)]
-pub(crate) fn parse_makehmmerdb_index_extension(bytes: &[u8]) -> Result<Vec<NhmmerFmIndexRecord>, String> {
+pub(crate) fn parse_makehmmerdb_index_extension(
+    bytes: &[u8],
+) -> Result<Vec<NhmmerFmIndexRecord>, String> {
     parse_makehmmerdb_index_extension_mapped(bytes, None, 0, &[])
 }
 
@@ -2372,7 +2377,10 @@ pub(crate) fn fm_match_lod_bits(
     (p > 0.0 && q > 0.0).then(|| ((p as f64) / (q as f64)).log2() as f32)
 }
 
-pub(crate) fn fm_seed_is_wholly_in_leading_overlap(record: &NhmmerFmIndexRecord, seed_end: usize) -> bool {
+pub(crate) fn fm_seed_is_wholly_in_leading_overlap(
+    record: &NhmmerFmIndexRecord,
+    seed_end: usize,
+) -> bool {
     record.overlap_bases > 0 && seed_end <= record.overlap_bases
 }
 
@@ -3769,7 +3777,11 @@ pub(crate) fn read_makehmmerdb_c_fm_record(
     }
 }
 
-pub(crate) fn unpack_dna_quads_range(packed: &[u8], start: usize, len: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn unpack_dna_quads_range(
+    packed: &[u8],
+    start: usize,
+    len: usize,
+) -> Result<Vec<u8>, String> {
     let end = start
         .checked_add(len)
         .ok_or_else(|| "packed FM DNA text range overflows usize".to_string())?;
@@ -3811,7 +3823,10 @@ pub(crate) fn unpack_mapped_dna_quads_range(
     Ok(out)
 }
 
-pub(crate) fn read_packed_dna_quads<R: Read>(cursor: &mut R, len: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_packed_dna_quads<R: Read>(
+    cursor: &mut R,
+    len: usize,
+) -> Result<Vec<u8>, String> {
     let mut packed = vec![0u8; len.div_ceil(4)];
     cursor
         .read_exact(&mut packed)
@@ -3819,7 +3834,10 @@ pub(crate) fn read_packed_dna_quads<R: Read>(cursor: &mut R, len: usize) -> Resu
     Ok(packed)
 }
 
-pub(crate) fn advance_makehmmerdb_cursor(cursor: &mut Cursor<&[u8]>, byte_count: usize) -> Result<(), String> {
+pub(crate) fn advance_makehmmerdb_cursor(
+    cursor: &mut Cursor<&[u8]>,
+    byte_count: usize,
+) -> Result<(), String> {
     let next = (cursor.position() as usize)
         .checked_add(byte_count)
         .filter(|&pos| pos <= cursor.get_ref().len())
@@ -3854,7 +3872,11 @@ pub(crate) fn u64_to_usize(value: u64, what: &str) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| format!("{what} exceeds usize"))
 }
 
-pub(crate) fn checked_count_bytes(count: usize, element_size: usize, what: &str) -> Result<usize, String> {
+pub(crate) fn checked_count_bytes(
+    count: usize,
+    element_size: usize,
+    what: &str,
+) -> Result<usize, String> {
     count
         .checked_mul(element_size)
         .ok_or_else(|| format!("{what} byte span overflows usize"))

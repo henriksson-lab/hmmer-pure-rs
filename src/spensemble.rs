@@ -195,7 +195,10 @@ pub fn cluster(
 /// Single-linkage clustering driver: assign each segment to a cluster id by
 /// flood-filling along `segments_overlap` edges. Mirrors Easel's
 /// `esl_cluster_SingleLinkage()` as called from `p7_spensemble_Cluster`.
-#[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::expect_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 fn single_linkage_assignments(
     segments: &[SegmentPair],
     params: &ClusterParams,

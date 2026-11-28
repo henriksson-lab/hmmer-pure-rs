@@ -1,9 +1,9 @@
 //! jackhmmer — iteratively search a protein sequence against a protein database.
 //! Builds single-seq HMM, searches, collects hits into MSA, rebuilds, repeats.
 
+use crate::report::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use crate::report::*;
 
 use clap::{ArgAction, Parser};
 
@@ -1104,7 +1104,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 args.show_acc,
                 args.noali,
                 true,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             write_pipeline_stats(
                 &mut out,
                 hmm.m,
@@ -1212,7 +1213,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     th,
                     z,
                     show_header,
-                );
+                )
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                 wrote_tblout_header = true;
             }
         }
@@ -1230,7 +1232,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     z,
                     domz,
                     show_header,
-                );
+                )
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                 wrote_domtblout_header = true;
             }
         }
@@ -1241,7 +1244,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             // is None and no `-A` block is emitted.
             if let Some(ref msa) = final_msa {
                 // jackhmmer.c:723-724: Stockholm if textw > 0, else Pfam.
-                write_stockholm_msa_for_textw(f, msa, textw);
+                write_stockholm_msa_for_textw(f, msa, textw)
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                 writeln!(
                     out,
                     "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",
@@ -1264,7 +1268,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         f.flush().unwrap();
     }
     if let Some(ref mut f) = domtblout_file {
@@ -1275,7 +1280,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         f.flush().unwrap();
     }
 
@@ -1622,7 +1628,7 @@ fn write_msa_checkpoint(prefix: &Path, iteration: usize, msa: &Msa) {
         );
         std::process::exit(1);
     });
-    write_stockholm_msa(&mut file, msa);
+    write_stockholm_msa(&mut file, msa).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 }
 
 /// Compose a checkpoint filename of the form `<prefix>-<iteration>.<ext>`.

@@ -1,9 +1,9 @@
 //! nhmmscan — search sequence(s) against an HMM database.
 //! Reverses hmmsearch: query=sequences, targets=HMMs.
 
+use crate::report::*;
 use std::io::Write;
 use std::path::PathBuf;
-use crate::report::*;
 
 use clap::Parser;
 
@@ -511,13 +511,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     taxid: -1,
                 };
                 let mut rc_hits = crate::longtarget::search_sequence(
-                    &rc_sq,
-                    &lt_model,
-                    &lt_cfg,
-                    true,
-                    &counters,
-                    None,
-                    None,
+                    &rc_sq, &lt_model, &lt_cfg, true, &counters, None, None,
                 )?;
                 crate::longtarget::complement_hits_to_forward(&mut rc_hits, sq.n, 0);
                 hits.extend(rc_hits);
@@ -525,13 +519,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
             if do_watson {
                 hits.extend(crate::longtarget::search_sequence(
-                    &sq,
-                    &lt_model,
-                    &lt_cfg,
-                    false,
-                    &counters,
-                    None,
-                    None,
+                    &sq, &lt_model, &lt_cfg, false, &counters, None, None,
                 )?);
             }
 
@@ -623,17 +611,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 false,
                 evalue_scale,
                 " modlen",
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = dfamtblout_file {
-            crate::report::write_nhmmer_dfamtblout(
-                f,
-                &sq.name,
-                None,
-                "modlen",
-                &th,
-                evalue_scale,
-            );
+            crate::report::write_nhmmer_dfamtblout(f, &sq.name, None, "modlen", &th, evalue_scale)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
 
         let textw = if args.notextw {
@@ -649,7 +632,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             args.acc,
             args.noali,
             textw,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         let stats_residue_multiplier = if args.watson { 1 } else { 2 };
         let pos_output = reported_aligned_residues(&th);
         write_nhmmscan_pipeline_stats(
@@ -682,7 +666,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.hmmdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(out, "[ok]").unwrap();
     std::process::ExitCode::SUCCESS
@@ -1054,7 +1039,10 @@ mod tests {
 
         let args =
             Args::try_parse_from(["nhmmscan", "--cut_ga", "models.hmm", "queries.fa"]).unwrap();
-        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Gathering));
+        assert_eq!(
+            pipeline_options(&args).model_cutoff,
+            Some(ModelCutoff::Gathering)
+        );
 
         assert!(
             Args::try_parse_from(["nhmmscan", "--domZ", "1", "models.hmm", "queries.fa"]).is_err()

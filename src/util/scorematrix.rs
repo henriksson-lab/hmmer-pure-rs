@@ -290,14 +290,20 @@ impl ScoreMatrix {
     }
 
     /// BLOSUM62 over the amino alphabet.
-    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
+    #[allow(
+        clippy::expect_used,
+        reason = "TODO(no-panic): return an error instead"
+    )]
     pub fn blosum62() -> Self {
         let abc = Alphabet::new(AlphabetType::Amino);
         ScoreMatrix::builtin_for_alphabet("BLOSUM62", &abc).expect("BLOSUM62 is a built-in")
     }
 
     /// DNA1 over the DNA alphabet.
-    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
+    #[allow(
+        clippy::expect_used,
+        reason = "TODO(no-panic): return an error instead"
+    )]
     pub fn dna1() -> Self {
         let abc = Alphabet::new(AlphabetType::Dna);
         ScoreMatrix::builtin_for_alphabet("DNA1", &abc).expect("DNA1 is a built-in")

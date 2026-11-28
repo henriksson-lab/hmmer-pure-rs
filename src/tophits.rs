@@ -41,7 +41,10 @@ pub fn print_alidisplay_blocks(
 /// All other arguments follow [`print_alidisplay_blocks`]. Empty accession
 /// strings fall back to the corresponding names. Panics on output errors.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 pub fn print_alidisplay_blocks_acc(
     out: &mut dyn std::io::Write,
     hmm_name: &str,
@@ -281,7 +284,10 @@ impl TopHits {
 
     /// Append a fresh zero-initialized `Hit` and return a mutable reference for
     /// the caller to fill in. Port of `p7_tophits_CreateNextHit()`.
-    #[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "TODO(no-panic): return an error instead"
+    )]
     pub fn create_next_hit(&mut self) -> &mut Hit {
         self.hits.push(Hit {
             name: String::new(),
@@ -846,7 +852,10 @@ pub fn included_alignment(
 /// Walks the alignment columns, dropping gap columns and emitting M/I/D states
 /// with sequence indices. Port of `p7_alidisplay_Backconvert()`
 /// (hmmer/src/p7_alidisplay.c:1233).
-#[allow(clippy::unreachable, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unreachable,
+    reason = "TODO(no-panic): return an error instead"
+)]
 fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequence, Trace) {
     let sub_l = ad.aseq.bytes().filter(|&c| c != b'.' && c != b'-').count();
 

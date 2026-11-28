@@ -4,7 +4,6 @@
 //! (Dfam) and p7_tophits_AliScores (hmmer/src/p7_tophits.c). Moved verbatim
 //! from `subcmd/nhmmer.rs` (REFACTOR_PLAN.md Phase 1c).
 
-
 use crate::alphabet::Alphabet;
 use crate::output::fmt_evalue;
 use crate::profile::Profile;
@@ -35,7 +34,7 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
     write_footer: bool,
     evalue_scale: f64,
     length_header: &str,
-) {
+) -> std::io::Result<()> {
     use crate::tophits::P7_IS_REPORTED;
     // Column widths sized dynamically to mirror C p7_tophits.c:1612-1616:
     //   tnamew = ESL_MAX(20, GetMaxNameLength)
@@ -105,7 +104,7 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
             qaccw = qaccw,
             posw = posw,
         )
-        .unwrap();
+        ?;
         // C p7_tophits.c:1626 long_targets dash line:
         //   "#%*s %*s %*s %*s %s %s %*s %*s %*s %*s %*s %6s %9s %6s %5s %s\n"
         // Right-justified (%*s) FIXED-LENGTH dash literals padded with spaces to
@@ -135,7 +134,7 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
             qaccw = qaccw,
             posw = posw,
         )
-        .unwrap();
+        ?;
     }
 
     for hit in &th.hits {
@@ -193,27 +192,28 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
             qaccw = qaccw,
             posw = posw,
         )
-        .unwrap();
+        ?;
     }
     if !write_footer {
-        return;
+        return Ok(());
     }
 
     // Footer
-    writeln!(f, "#").unwrap();
-    writeln!(f, "# Program:         {}", program).unwrap();
-    writeln!(f, "# Version:         3.4 (Aug 2023)").unwrap();
-    writeln!(f, "# Pipeline mode:   {}", pipeline_mode).unwrap();
-    writeln!(f, "# Query file:      {}", hmmfile.display()).unwrap();
-    writeln!(f, "# Target file:     {}", seqdb.display()).unwrap();
-    writeln!(f, "# Option settings: {} ", cmdline).unwrap();
+    writeln!(f, "#")?;
+    writeln!(f, "# Program:         {}", program)?;
+    writeln!(f, "# Version:         3.4 (Aug 2023)")?;
+    writeln!(f, "# Pipeline mode:   {}", pipeline_mode)?;
+    writeln!(f, "# Query file:      {}", hmmfile.display())?;
+    writeln!(f, "# Target file:     {}", seqdb.display())?;
+    writeln!(f, "# Option settings: {} ", cmdline)?;
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| String::new());
-    writeln!(f, "# Current dir:     {}", cwd).unwrap();
+    writeln!(f, "# Current dir:     {}", cwd)?;
     let date_str = crate::output::format_hmmer_date(std::time::SystemTime::now());
-    writeln!(f, "# Date:            {}", date_str).unwrap();
-    writeln!(f, "# [ok]").unwrap();
+    writeln!(f, "# Date:            {}", date_str)?;
+    writeln!(f, "# [ok]")?;
+    Ok(())
 }
 
 /// Write C-nhmmscan-style Dfam tabular output (`--dfamtblout`).
@@ -227,7 +227,7 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
     length_header: &str,
     th: &crate::tophits::TopHits,
     evalue_scale: f64,
-) {
+) -> std::io::Result<()> {
     use crate::tophits::P7_IS_REPORTED;
 
     let tnamew = th
@@ -265,9 +265,9 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
         .max(7);
     let tname_hdrw = tnamew - 1;
 
-    writeln!(f, "# hit scores").unwrap();
-    writeln!(f, "# ----------").unwrap();
-    writeln!(f, "#").unwrap();
+    writeln!(f, "# hit scores")?;
+    writeln!(f, "# ----------")?;
+    writeln!(f, "#")?;
     writeln!(
         f,
         "# {:<tname_hdrw$} {:<taccw$} {:<qnamew$} {:>6} {:>9} {:>5}  hmm-st  hmm-en {:>6} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   description of target",
@@ -284,7 +284,7 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
         "env-en",
         length_header
     )
-    .unwrap();
+    ?;
     writeln!(
         f,
         "# {:<tname_hdrw$} {:<taccw$} {:<qnamew$} {:>6} {:>9} {:>5} ------- ------- {:>6} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   ---------------------",
@@ -301,7 +301,7 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
         "-------",
         "-------"
     )
-    .unwrap();
+    ?;
 
     for hit in &th.hits {
         if hit.flags & P7_IS_REPORTED == 0 {
@@ -348,8 +348,9 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
             hit.n,
             desc,
         )
-        .unwrap();
+        ?;
     }
+    Ok(())
 }
 
 pub(crate) fn search_dfam_query_accession(qacc: Option<&str>) -> &str {
@@ -367,7 +368,7 @@ pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
     th: &crate::tophits::TopHits,
     gm: &Profile,
     abc: &Alphabet,
-) {
+) -> std::io::Result<()> {
     use crate::tophits::P7_IS_REPORTED;
 
     for hit in &th.hits {
@@ -380,15 +381,16 @@ pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
         let Some(ad) = dom.ad.as_ref() else {
             continue;
         };
-        write!(f, "{} {} {} {} :", qname, hit.name, dom.iali, dom.jali).unwrap();
+        write!(f, "{} {} {} {} :", qname, hit.name, dom.iali, dom.jali)?;
         for score in nhmmer_alignment_scores_per_pos(ad, gm, abc) {
             match score {
-                Some(score) => write!(f, " {:.3}", score).unwrap(),
-                None => write!(f, " >").unwrap(),
+                Some(score) => write!(f, " {:.3}", score)?,
+                None => write!(f, " >")?,
             }
         }
-        writeln!(f).unwrap();
+        writeln!(f)?;
     }
+    Ok(())
 }
 
 pub(crate) fn nhmmer_alignment_scores_per_pos(

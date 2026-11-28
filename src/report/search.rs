@@ -39,7 +39,7 @@ pub fn write_tblout<W: Write>(
     th: &TopHits,
     z: f64,
     show_header: bool,
-) {
+) -> std::io::Result<()> {
     let tnamew = th
         .hits
         .iter()
@@ -68,8 +68,7 @@ pub fn write_tblout<W: Write>(
             "--- best 1 domain ----",
             "--- domain number estimation ----",
             w = tnamew + qnamew + taccw + qaccw + 2
-        )
-        .unwrap();
+        )?;
         writeln!(
             f,
             "#{:<tname_hdrw$} {:<taccw$} {:<qnamew$} {:<qaccw$} {:>9} {:>6} {:>5} {:>9} {:>6} {:>5} {:>5} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} description of target",
@@ -92,7 +91,7 @@ pub fn write_tblout<W: Write>(
             "rep",
             "inc"
         )
-        .unwrap();
+        ?;
         writeln!(
             f,
             "#{:>tname_hdrw$} {:>taccw$} {:>qnamew$} {:>qaccw$} {:>9} {:>6} {:>5} {:>9} {:>6} {:>5} {:>5} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} ---------------------",
@@ -115,7 +114,7 @@ pub fn write_tblout<W: Write>(
             "---",
             "---"
         )
-        .unwrap();
+        ?;
     }
 
     for hit in &th.hits {
@@ -152,8 +151,9 @@ pub fn write_tblout<W: Write>(
             hit.nreported,
             hit.nincluded,
             if hit.desc.is_empty() { "-" } else { &hit.desc },
-        ).unwrap();
+        )?;
     }
+    Ok(())
 }
 
 /// Borrow the highest-bit-score domain, or `None` if `hit.dcl` is empty.
@@ -194,7 +194,7 @@ pub fn write_standard_stdout_tables<W: Write>(
     show_acc: bool,
     noali: bool,
     show_hit_status: bool,
-) {
+) -> std::io::Result<()> {
     let target_namew = th
         .hits
         .iter()
@@ -211,25 +211,21 @@ pub fn write_standard_stdout_tables<W: Write>(
     writeln!(
         out,
         "Scores for complete sequences (score includes all domains):"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "   --- full sequence ---   --- best 1 domain ---    -#dom-"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "    E-value  score  bias    E-value  score  bias    exp  N  {:<target_namew$} Description",
         "Sequence"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "    ------- ------ -----    ------- ------ -----   ---- --  {:<target_namew$} -----------",
         "--------"
-    )
-    .unwrap();
+    )?;
 
     let mut any_reported = false;
     let mut have_printed_incthresh = false;
@@ -238,7 +234,7 @@ pub fn write_standard_stdout_tables<W: Write>(
             continue;
         }
         if hit.flags & crate::tophits::P7_IS_INCLUDED == 0 && !have_printed_incthresh {
-            writeln!(out, "  ------ inclusion threshold ------").unwrap();
+            writeln!(out, "  ------ inclusion threshold ------")?;
             have_printed_incthresh = true;
         }
         any_reported = true;
@@ -275,32 +271,29 @@ pub fn write_standard_stdout_tables<W: Write>(
             hit.nreported,
             shown_hit_name(hit, show_acc),
             desc,
-        )
-        .unwrap();
+        )?;
     }
 
     if !any_reported {
         writeln!(
             out,
             "\n   [No hits detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
+        )?;
     }
 
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
+    writeln!(out)?;
+    writeln!(out)?;
 
     if noali {
-        writeln!(out, "Domain annotation for each sequence:").unwrap();
+        writeln!(out, "Domain annotation for each sequence:")?;
     } else {
-        writeln!(out, "Domain annotation for each sequence (and alignments):").unwrap();
+        writeln!(out, "Domain annotation for each sequence (and alignments):")?;
     }
     if !any_reported {
         writeln!(
             out,
             "\n   [No targets detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
+        )?;
     }
 
     for hit in &th.hits {
@@ -316,20 +309,20 @@ pub fn write_standard_stdout_tables<W: Write>(
             0
         };
         let desc = truncate_for_textw(&hit.desc, domain_descw);
-        writeln!(out, ">> {}  {}", shown_hit_name(hit, show_acc), desc).unwrap();
+        writeln!(out, ">> {}  {}", shown_hit_name(hit, show_acc), desc)?;
 
         if hit.nreported == 0 {
             writeln!(
                 out,
                 "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
             )
-            .unwrap();
-            writeln!(out).unwrap();
+            ?;
+            writeln!(out)?;
             continue;
         }
 
-        writeln!(out, "   #    score  bias  c-Evalue  i-Evalue hmmfrom  hmm to    alifrom  ali to    envfrom  env to     acc").unwrap();
-        writeln!(out, " ---   ------ ----- --------- --------- ------- -------    ------- -------    ------- -------    ----").unwrap();
+        writeln!(out, "   #    score  bias  c-Evalue  i-Evalue hmmfrom  hmm to    alifrom  ali to    envfrom  env to     acc")?;
+        writeln!(out, " ---   ------ ----- --------- --------- ------- -------    ------- -------    ------- -------    ----")?;
 
         let mut reported_idx = 0usize;
         for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
@@ -373,14 +366,13 @@ pub fn write_standard_stdout_tables<W: Write>(
                 env_left,
                 env_right,
                 fmt_fixed2(acc as f64),
-            )
-            .unwrap();
+            )?;
         }
 
-        writeln!(out).unwrap();
+        writeln!(out)?;
 
         if !noali {
-            writeln!(out, "  Alignments for each domain:").unwrap();
+            writeln!(out, "  Alignments for each domain:")?;
             let mut reported_idx = 0usize;
             for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
                 reported_idx += 1;
@@ -390,8 +382,7 @@ pub fn write_standard_stdout_tables<W: Write>(
                     reported_idx,
                     fmt_fixed1(dom.bitscore as f64),
                     crate::output::fmt_evalue(evalue_from_lnp(domz, dom.lnp)).trim()
-                )
-                .unwrap();
+                )?;
 
                 if let Some(ref ad) = dom.ad {
                     let mut ad_for_print = ad.clone();
@@ -432,13 +423,14 @@ pub fn write_standard_stdout_tables<W: Write>(
                         show_acc,
                     );
                 }
-                writeln!(out).unwrap();
+                writeln!(out)?;
             }
         }
     }
 
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
+    writeln!(out)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 /// Write per-domain tabular output (`--domtblout`).
@@ -464,7 +456,7 @@ pub fn write_domtblout<W: Write>(
     z: f64,
     domz: f64,
     show_header: bool,
-) {
+) -> std::io::Result<()> {
     let tnamew = th
         .hits
         .iter()
@@ -495,8 +487,7 @@ pub fn write_domtblout<W: Write>(
             "ali coord",
             "env coord",
             w = tnamew + qnamew + 15 + taccw + qaccw - 1
-        )
-        .unwrap();
+        )?;
         writeln!(
             f,
             "#{:<tname_hdrw$} {:<taccw$} {:>5} {:<qnamew$} {:<qaccw$} {:>5} {:>9} {:>6} {:>5} {:>3} {:>3} {:>9} {:>9} {:>6} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>4} description of target",
@@ -523,7 +514,7 @@ pub fn write_domtblout<W: Write>(
             "to",
             "acc"
         )
-        .unwrap();
+        ?;
         writeln!(
             f,
             "#{:>tname_hdrw$} {:>taccw$} {:>5} {:>qnamew$} {:>qaccw$} {:>5} {:>9} {:>6} {:>5} {:>3} {:>3} {:>9} {:>9} {:>6} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {:>4} ---------------------",
@@ -550,7 +541,7 @@ pub fn write_domtblout<W: Write>(
             "-----",
             "----"
         )
-        .unwrap();
+        ?;
     }
 
     for hit in &th.hits {
@@ -600,11 +591,11 @@ pub fn write_domtblout<W: Write>(
                 dom.jenv,
                 crate::output::fmt_width4_2(acc as f64),
                 if hit.desc.is_empty() { "-" } else { &hit.desc },
-            ).unwrap();
+            )?;
         }
     }
+    Ok(())
 }
-
 
 pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
     f: &mut W,
@@ -615,7 +606,7 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
     pli: &Pipeline,
     z: f64,
     _domz: f64,
-) {
+) -> std::io::Result<()> {
     let tnamew = th
         .hits
         .iter()
@@ -624,9 +615,9 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         .unwrap_or(0)
         .max(20);
 
-    writeln!(f, "# Sequence scores").unwrap();
-    writeln!(f, "# ---------------").unwrap();
-    writeln!(f, "#").unwrap();
+    writeln!(f, "# Sequence scores")?;
+    writeln!(f, "# ---------------")?;
+    writeln!(f, "#")?;
     writeln!(
         f,
         "# {:<tname_hdrw$} {:>6} {:>9} {:>3} {:>5} {:>5}    description",
@@ -637,8 +628,7 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         "exp",
         " bias",
         tname_hdrw = tnamew - 1,
-    )
-    .unwrap();
+    )?;
     writeln!(
         f,
         "# {:>tname_hdrw$} {:>6} {:>9} {:>3} {:>5} {:>5}    ---------------------",
@@ -649,8 +639,7 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         "-----",
         "-----",
         tname_hdrw = tnamew - 1,
-    )
-    .unwrap();
+    )?;
 
     for hit in &th.hits {
         if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
@@ -667,14 +656,13 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
             crate::output::fmt_width5_1(hit.nexpected as f64),
             crate::output::fmt_bias(hit.bias),
             if hit.desc.is_empty() { "-" } else { &hit.desc },
-        )
-        .unwrap();
+        )?;
     }
 
-    writeln!(f).unwrap();
-    writeln!(f, "# Domain scores").unwrap();
-    writeln!(f, "# -------------").unwrap();
-    writeln!(f, "#").unwrap();
+    writeln!(f)?;
+    writeln!(f, "# Domain scores")?;
+    writeln!(f, "# -------------")?;
+    writeln!(f, "#")?;
     writeln!(
         f,
         "# {:<tname_hdrw$} {:>6} {:>9} {:>5} {:>5} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6}     description",
@@ -691,7 +679,7 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         "hmm-en",
         tname_hdrw = tnamew - 1,
     )
-    .unwrap();
+    ?;
     writeln!(
         f,
         "# {:>tname_hdrw$} {:>6} {:>9} {:>5} {:>5} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6}      ---------------------",
@@ -708,7 +696,7 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         "------",
         tname_hdrw = tnamew - 1,
     )
-    .unwrap();
+    ?;
 
     // Build one pseudo-hit per *reported* domain, recording `ndom_reported`:
     // the 1-based ordinal of this domain among the reported domains of its
@@ -752,9 +740,9 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
             hmmfrom,
             hmmto,
             if hit.desc.is_empty() { "-" } else { &hit.desc },
-        )
-        .unwrap();
+        )?;
     }
+    Ok(())
 }
 
 /// Write HMMER table provenance comments and the completion marker to `f`.
@@ -771,25 +759,25 @@ pub fn write_table_footer<W: Write>(
     query_file: &std::path::Path,
     target_file: &std::path::Path,
     cmdline: &str,
-) {
-    writeln!(f, "#").unwrap();
-    writeln!(f, "# Program:         {}", program).unwrap();
-    writeln!(f, "# Version:         3.4 (Aug 2023)").unwrap();
-    writeln!(f, "# Pipeline mode:   {}", pipeline_mode).unwrap();
-    writeln!(f, "# Query file:      {}", query_file.display()).unwrap();
-    writeln!(f, "# Target file:     {}", target_file.display()).unwrap();
-    writeln!(f, "# Option settings: {} ", cmdline).unwrap();
+) -> std::io::Result<()> {
+    writeln!(f, "#")?;
+    writeln!(f, "# Program:         {}", program)?;
+    writeln!(f, "# Version:         3.4 (Aug 2023)")?;
+    writeln!(f, "# Pipeline mode:   {}", pipeline_mode)?;
+    writeln!(f, "# Query file:      {}", query_file.display())?;
+    writeln!(f, "# Target file:     {}", target_file.display())?;
+    writeln!(f, "# Option settings: {} ", cmdline)?;
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| String::new());
-    writeln!(f, "# Current dir:     {}", cwd).unwrap();
+    writeln!(f, "# Current dir:     {}", cwd)?;
     writeln!(
         f,
         "# Date:            {}",
         crate::output::format_hmmer_date(std::time::SystemTime::now())
-    )
-    .unwrap();
-    writeln!(f, "# [ok]").unwrap();
+    )?;
+    writeln!(f, "# [ok]")?;
+    Ok(())
 }
 
 /// Build and write the `-A` multiple alignment of all included domains.
@@ -823,15 +811,18 @@ pub(crate) fn write_ali_output<W: Write>(
     author: &str,
     th: &TopHits,
     textw: usize,
-) -> Option<usize> {
+) -> std::io::Result<Option<usize>> {
     // p7_ALL_CONSENSUS_COLS (hmmsearch.c:559, phmmer.c:623).
-    let mut msa = crate::tophits::included_alignment(th, abc, model_len, None, true, name)?;
+    let Some(mut msa) = crate::tophits::included_alignment(th, abc, model_len, None, true, name)
+    else {
+        return Ok(None);
+    };
     msa.acc = acc.filter(|s| !s.is_empty()).map(|s| s.to_string());
     msa.desc = desc.filter(|s| !s.is_empty()).map(|s| s.to_string());
     msa.author = Some(author.to_string());
     let nseq = msa.nseq;
-    crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw);
-    Some(nseq)
+    crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)?;
+    Ok(Some(nseq))
 }
 
 #[inline]

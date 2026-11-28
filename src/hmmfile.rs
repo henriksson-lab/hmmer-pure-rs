@@ -370,7 +370,10 @@ pub fn read_first_hmm<R: Read>(reader: BufReader<R>) -> HmmerResult<Hmm> {
 /// Mixed alphabets are rejected, as are mixed ASCII format versions.
 /// Native-endian binary formats 3/a through 3/f are supported. Compression
 /// is not detected here: pass an already decompressed reader when needed.
-#[allow(clippy::unreachable, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unreachable,
+    reason = "TODO(no-panic): return an error instead"
+)]
 pub fn read_hmms_auto<R: Read>(mut reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
     let mut prefix = Vec::with_capacity(4);
     while prefix.len() < 4 {

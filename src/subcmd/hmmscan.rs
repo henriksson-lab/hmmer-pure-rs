@@ -3,9 +3,9 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use crate::report::*;
 use std::io::Write;
 use std::path::PathBuf;
-use crate::report::*;
 
 use clap::Parser;
 
@@ -472,15 +472,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 .map(|(idx, hmm)| {
                     let mut profile = profiles[idx].clone();
                     let mut oprofile = pressed_oprofiles[idx].clone();
-                    score_hmmscan_model(
-                        hmm,
-                        &mut profile,
-                        &mut oprofile,
-                        &bg,
-                        &sq,
-                        &base_pli,
-                        idx,
-                    )
+                    score_hmmscan_model(hmm, &mut profile, &mut oprofile, &bg, &sq, &base_pli, idx)
                 })
                 .collect()
         };
@@ -509,14 +501,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
 
         if let Some(ref mut f) = tblout_file {
-            crate::report::write_tblout(
-                f,
-                &sq.name,
-                Some(&sq.acc),
-                &th,
-                z,
-                query_idx == 1,
-            );
+            crate::report::write_tblout(f, &sq.name, Some(&sq.acc), &th, z, query_idx == 1)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = domtblout_file {
             crate::report::write_domtblout(
@@ -528,7 +514,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 z,
                 domz,
                 query_idx == 1,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = pfamtblout_file {
             crate::report::write_pfamtblout_with_pipeline(
@@ -540,7 +527,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 &output_pli,
                 z,
                 domz,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
 
         let textw = if args.notextw {
@@ -548,10 +536,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         } else {
             args.textw.unwrap_or(120)
         };
-        write_hmmscan_score_table(out, &th, z, args.acc, textw);
+        write_hmmscan_score_table(out, &th, z, args.acc, textw)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         write_hmmscan_domain_annotation(
             out, &th, z, domz, &sq.name, &sq.acc, sq.n, &hmms, args.acc, args.noali, textw,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         write_scan_pipeline_stats(
             out,
             hmms.len() as u64,
@@ -579,7 +569,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.hmmdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
         crate::report::write_table_footer(
@@ -589,7 +580,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.hmmdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = pfamtblout_file {
         // C hmmscan deliberately passes p7_SEARCH_SEQS -> "SEARCH" for the
@@ -604,7 +596,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.hmmdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     writeln!(out, "[ok]").unwrap();
@@ -1038,17 +1031,26 @@ mod tests {
         let args =
             Args::try_parse_from(["hmmscan", "--cut_ga", "models.hmm", "queries.fa"]).unwrap();
         assert!(args.cut_ga);
-        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Gathering));
+        assert_eq!(
+            pipeline_options(&args).model_cutoff,
+            Some(ModelCutoff::Gathering)
+        );
 
         let args =
             Args::try_parse_from(["hmmscan", "--cut_tc", "models.hmm", "queries.fa"]).unwrap();
         assert!(args.cut_tc);
-        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Trusted));
+        assert_eq!(
+            pipeline_options(&args).model_cutoff,
+            Some(ModelCutoff::Trusted)
+        );
 
         let args =
             Args::try_parse_from(["hmmscan", "--cut_nc", "models.hmm", "queries.fa"]).unwrap();
         assert!(args.cut_nc);
-        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Noise));
+        assert_eq!(
+            pipeline_options(&args).model_cutoff,
+            Some(ModelCutoff::Noise)
+        );
     }
 
     #[test]

@@ -3,9 +3,9 @@
 
 #![allow(clippy::if_same_then_else, clippy::too_many_arguments)]
 
+use crate::report::*;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use crate::report::*;
 
 use clap::Parser;
 
@@ -1085,7 +1085,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
         // Write tabular output
         if let Some(ref mut f) = tblout_file {
-            write_tblout(f, &hmm.name, hmm.acc.as_deref(), &th, z, query_idx == 0);
+            write_tblout(f, &hmm.name, hmm.acc.as_deref(), &th, z, query_idx == 0)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = domtblout_file {
             write_domtblout(
@@ -1097,7 +1098,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 z,
                 domz,
                 query_idx == 0,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = pfamtblout_file {
             write_pfamtblout_with_pipeline(
@@ -1109,7 +1111,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 &pli,
                 z,
                 domz,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         writeln!(out, "//").unwrap();
         if let Some(ref mut f) = ali_outfile {
@@ -1126,7 +1129,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 "hmmsearch (HMMER 3.4)",
                 &th,
                 textw,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             match nseq {
                 Some(nseq) => writeln!(
                     out,
@@ -1153,7 +1157,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.hmmfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
         write_table_footer(
@@ -1163,7 +1168,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.hmmfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = pfamtblout_file {
         write_table_footer(
@@ -1173,7 +1179,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.hmmfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     writeln!(out, "[ok]").unwrap();

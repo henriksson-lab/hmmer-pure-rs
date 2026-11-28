@@ -115,8 +115,7 @@ mod tests {
     #[test]
     fn test_logsum_table_matches_c() {
         for (i, &actual) in FLOGSUM_LOOKUP.iter().enumerate() {
-            let expected =
-                c_log_f64(1.0_f64 + c_exp_f64(-(i as f64) / LOGSUM_SCALE as f64)) as f32;
+            let expected = c_log_f64(1.0_f64 + c_exp_f64(-(i as f64) / LOGSUM_SCALE as f64)) as f32;
             assert_eq!(
                 actual.to_bits(),
                 expected.to_bits(),

@@ -32,7 +32,7 @@ use super::*;
 /// model's consensus (match) columns, so C emits '-'/uppercase there. phmmer
 /// and hmmsearch build the same MSA without the query (`inc_n == 0`) and keep
 /// the raw insert representation ('.'/lowercase), so they pass `false`.
-pub(crate) fn write_stockholm_msa(out: &mut dyn Write, msa: &Msa) {
+pub(crate) fn write_stockholm_msa(out: &mut dyn Write, msa: &Msa) -> std::io::Result<()> {
     write_stockholm_msa_inner(out, msa, true, msa.alen.max(1))
 }
 
@@ -51,7 +51,11 @@ pub(crate) fn stockholm_cpl_for_textw(textw: usize, alen: usize) -> usize {
 
 /// As [`write_stockholm_msa`], with the block width chosen from `textw` the
 /// way C's `-A` output does.
-pub(crate) fn write_stockholm_msa_for_textw(out: &mut dyn Write, msa: &Msa, textw: usize) {
+pub(crate) fn write_stockholm_msa_for_textw(
+    out: &mut dyn Write,
+    msa: &Msa,
+    textw: usize,
+) -> std::io::Result<()> {
     write_stockholm_msa_inner(out, msa, true, stockholm_cpl_for_textw(textw, msa.alen))
 }
 
@@ -60,7 +64,11 @@ pub(crate) fn write_stockholm_msa_for_textw(out: &mut dyn Write, msa: &Msa, text
 /// which build the MSA without the query (`inc_n == 0`) and so match C's
 /// `esl_msafile_Write` byte-for-byte without any insert folding. `textw`
 /// selects Stockholm (200-column blocks) or Pfam (unwrapped) as in C.
-pub(crate) fn write_tophits_alignment_msa_stockholm(out: &mut dyn Write, msa: &Msa, textw: usize) {
+pub(crate) fn write_tophits_alignment_msa_stockholm(
+    out: &mut dyn Write,
+    msa: &Msa,
+    textw: usize,
+) -> std::io::Result<()> {
     write_stockholm_msa_inner(out, msa, false, stockholm_cpl_for_textw(textw, msa.alen))
 }
 
@@ -69,7 +77,7 @@ pub(crate) fn write_stockholm_msa_inner(
     msa: &Msa,
     fold_inserts_to_match: bool,
     cpl: usize,
-) {
+) -> std::io::Result<()> {
     let maxname = msa.sqname.iter().map(|name| name.len()).max().unwrap_or(0);
     // maxgf: longest #=GF tag. We only ever emit ID/AC/DE/AU, all 2 chars,
     // and Easel floors maxgf at 2.
@@ -96,26 +104,26 @@ pub(crate) fn write_stockholm_msa_inner(
         margin = maxname + maxgr + 7;
     }
 
-    writeln!(out, "# STOCKHOLM 1.0").unwrap();
+    writeln!(out, "# STOCKHOLM 1.0")?;
     if !msa.name.is_empty() {
-        writeln!(out, "#=GF {:<maxgf$} {}", "ID", msa.name).unwrap();
+        writeln!(out, "#=GF {:<maxgf$} {}", "ID", msa.name)?;
     }
     if let Some(acc) = &msa.acc {
         if !acc.is_empty() {
-            writeln!(out, "#=GF {:<maxgf$} {}", "AC", acc).unwrap();
+            writeln!(out, "#=GF {:<maxgf$} {}", "AC", acc)?;
         }
     }
     if let Some(desc) = &msa.desc {
         if !desc.is_empty() {
-            writeln!(out, "#=GF {:<maxgf$} {}", "DE", desc).unwrap();
+            writeln!(out, "#=GF {:<maxgf$} {}", "DE", desc)?;
         }
     }
     if let Some(author) = &msa.author {
         if !author.is_empty() {
-            writeln!(out, "#=GF {:<maxgf$} {}", "AU", author).unwrap();
+            writeln!(out, "#=GF {:<maxgf$} {}", "AU", author)?;
         }
     }
-    writeln!(out).unwrap();
+    writeln!(out)?;
 
     // GS section, in Easel's order: AC block, then DE block, each followed by
     // a blank line (esl_msafile_stockholm.c:1183-1199). C emits the AC block
@@ -124,18 +132,18 @@ pub(crate) fn write_stockholm_msa_inner(
     if !msa.sqacc.iter().all(|acc| acc.is_empty()) {
         for (name, acc) in msa.sqname.iter().zip(msa.sqacc.iter()) {
             if !acc.is_empty() {
-                writeln!(out, "#=GS {:<maxname$} AC {}", name, acc).unwrap();
+                writeln!(out, "#=GS {:<maxname$} AC {}", name, acc)?;
             }
         }
-        writeln!(out).unwrap();
+        writeln!(out)?;
     }
     if !msa.sqdesc.iter().all(|desc| desc.is_empty()) {
         for (name, desc) in msa.sqname.iter().zip(msa.sqdesc.iter()) {
             if !desc.is_empty() {
-                writeln!(out, "#=GS {:<maxname$} DE {}", name, desc).unwrap();
+                writeln!(out, "#=GS {:<maxname$} DE {}", name, desc)?;
             }
         }
-        writeln!(out).unwrap();
+        writeln!(out)?;
     }
 
     let gr_tag_width = margin.saturating_sub(maxname + 7);
@@ -170,8 +178,7 @@ pub(crate) fn write_stockholm_msa_inner(
                 name,
                 String::from_utf8_lossy(&rendered),
                 width = margin - 1
-            )
-            .unwrap();
+            )?;
             if let Some(pp) = pp {
                 writeln!(
                     out,
@@ -179,8 +186,7 @@ pub(crate) fn write_stockholm_msa_inner(
                     name,
                     "PP",
                     String::from_utf8_lossy(&pp[pos..end]),
-                )
-                .unwrap();
+                )?;
             }
         }
         if let Some(pp_cons) = &msa.pp_cons {
@@ -190,8 +196,7 @@ pub(crate) fn write_stockholm_msa_inner(
                 "PP_cons",
                 String::from_utf8_lossy(&pp_cons[pos..end]),
                 width = margin - 6
-            )
-            .unwrap();
+            )?;
         }
         if let Some(rf) = &msa.rf {
             writeln!(
@@ -200,13 +205,13 @@ pub(crate) fn write_stockholm_msa_inner(
                 "RF",
                 String::from_utf8_lossy(&rf[pos..end]),
                 width = margin - 6
-            )
-            .unwrap();
+            )?;
         }
         pos = end;
         if pos < msa.alen {
-            writeln!(out).unwrap();
+            writeln!(out)?;
         }
     }
-    writeln!(out, "//").unwrap();
+    writeln!(out, "//")?;
+    Ok(())
 }

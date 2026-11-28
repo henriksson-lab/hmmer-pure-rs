@@ -19,7 +19,7 @@ pub(crate) fn write_hmmscan_score_table<W: Write + ?Sized>(
     z: f64,
     prefer_acc: bool,
     textw: usize,
-) {
+) -> std::io::Result<()> {
     use crate::tophits::P7_IS_REPORTED;
 
     let model_namew = th
@@ -38,25 +38,21 @@ pub(crate) fn write_hmmscan_score_table<W: Write + ?Sized>(
     writeln!(
         out,
         "Scores for complete sequence (score includes all domains):"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "   --- full sequence ---   --- best 1 domain ---    -#dom-"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "    E-value  score  bias    E-value  score  bias    exp  N  {:<model_namew$} Description",
         "Model"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "    ------- ------ -----    ------- ------ -----   ---- --  {:<model_namew$} -----------",
         "--------"
-    )
-    .unwrap();
+    )?;
 
     let mut any_reported = false;
     let mut have_printed_incthresh = false;
@@ -65,7 +61,7 @@ pub(crate) fn write_hmmscan_score_table<W: Write + ?Sized>(
             continue;
         }
         if hit.flags & crate::tophits::P7_IS_INCLUDED == 0 && !have_printed_incthresh {
-            writeln!(out, "  ------ inclusion threshold ------").unwrap();
+            writeln!(out, "  ------ inclusion threshold ------")?;
             have_printed_incthresh = true;
         }
         any_reported = true;
@@ -87,17 +83,16 @@ pub(crate) fn write_hmmscan_score_table<W: Write + ?Sized>(
             hit.nreported,
             shown_hit_name(hit, prefer_acc),
             truncate_for_textw(&hit.desc, descw),
-        )
-        .unwrap();
+        )?;
     }
 
     if !any_reported {
         writeln!(
             out,
             "\n   [No hits detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
+        )?;
     }
+    Ok(())
 }
 
 pub(crate) fn write_hmmscan_domain_annotation(
@@ -112,24 +107,23 @@ pub(crate) fn write_hmmscan_domain_annotation(
     prefer_acc: bool,
     noali: bool,
     textw: usize,
-) {
+) -> std::io::Result<()> {
     use crate::tophits::P7_IS_REPORTED;
 
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
+    writeln!(out)?;
+    writeln!(out)?;
     if noali {
-        writeln!(out, "Domain annotation for each model:").unwrap();
+        writeln!(out, "Domain annotation for each model:")?;
     } else {
-        writeln!(out, "Domain annotation for each model (and alignments):").unwrap();
+        writeln!(out, "Domain annotation for each model (and alignments):")?;
     }
 
     if !th.hits.iter().any(|hit| hit.flags & P7_IS_REPORTED != 0) {
         writeln!(
             out,
             "\n   [No targets detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
-        return;
+        )?;
+        return Ok(());
     }
 
     for hit in &th.hits {
@@ -137,19 +131,19 @@ pub(crate) fn write_hmmscan_domain_annotation(
             continue;
         }
 
-        writeln!(out, ">> {}  {}", shown_hit_name(hit, prefer_acc), hit.desc).unwrap();
+        writeln!(out, ">> {}  {}", shown_hit_name(hit, prefer_acc), hit.desc)?;
         if hit.nreported == 0 {
             writeln!(
                 out,
                 "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
             )
-            .unwrap();
-            writeln!(out).unwrap();
+            ?;
+            writeln!(out)?;
             continue;
         }
 
-        writeln!(out, "   #    score  bias  c-Evalue  i-Evalue hmmfrom  hmm to    alifrom  ali to    envfrom  env to     acc").unwrap();
-        writeln!(out, " ---   ------ ----- --------- --------- ------- -------    ------- -------    ------- -------    ----").unwrap();
+        writeln!(out, "   #    score  bias  c-Evalue  i-Evalue hmmfrom  hmm to    alifrom  ali to    envfrom  env to     acc")?;
+        writeln!(out, " ---   ------ ----- --------- --------- ------- -------    ------- -------    ------- -------    ----")?;
 
         let mut reported_idx = 0usize;
         for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
@@ -189,13 +183,12 @@ pub(crate) fn write_hmmscan_domain_annotation(
                 env_left,
                 env_right,
                 crate::output::fmt_fixed2(acc as f64),
-            )
-            .unwrap();
+            )?;
         }
-        writeln!(out).unwrap();
+        writeln!(out)?;
 
         if !noali {
-            writeln!(out, "  Alignments for each domain:").unwrap();
+            writeln!(out, "  Alignments for each domain:")?;
             let model_cs = hmmscan_model_cs_for_hit(hmms, hit);
             let mut reported_idx = 0usize;
             for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
@@ -206,8 +199,7 @@ pub(crate) fn write_hmmscan_domain_annotation(
                     reported_idx,
                     crate::output::fmt_fixed1(dom.bitscore as f64),
                     crate::output::fmt_evalue(domz * c_exp_f64(dom.lnp)).trim()
-                )
-                .unwrap();
+                )?;
 
                 if let Some(ref ad) = dom.ad {
                     let cs_line = model_cs.map(|cs| {
@@ -239,11 +231,12 @@ pub(crate) fn write_hmmscan_domain_annotation(
                         prefer_acc,
                     );
                 }
-                writeln!(out).unwrap();
+                writeln!(out)?;
             }
         }
     }
-    writeln!(out).unwrap();
+    writeln!(out)?;
+    Ok(())
 }
 
 pub(crate) fn write_nhmmscan_stdout_hits(
@@ -254,20 +247,18 @@ pub(crate) fn write_nhmmscan_stdout_hits(
     prefer_acc: bool,
     noali: bool,
     textw: usize,
-) {
+) -> std::io::Result<()> {
     use crate::tophits::{P7_IS_INCLUDED, P7_IS_REPORTED};
 
-    writeln!(out, "Scores for complete hit:").unwrap();
+    writeln!(out, "Scores for complete hit:")?;
     writeln!(
         out,
         "    E-value  score  bias  Model     start    end  Description"
-    )
-    .unwrap();
+    )?;
     writeln!(
         out,
         "    ------- ------ -----  --------  -----  -----  -----------"
-    )
-    .unwrap();
+    )?;
 
     let mut have_printed_incthresh = false;
     let mut any_reported = false;
@@ -277,7 +268,7 @@ pub(crate) fn write_nhmmscan_stdout_hits(
         }
         any_reported = true;
         if hit.flags & P7_IS_INCLUDED == 0 && !have_printed_incthresh {
-            writeln!(out, "  ------ inclusion threshold ------").unwrap();
+            writeln!(out, "  ------ inclusion threshold ------")?;
             have_printed_incthresh = true;
         }
         let best_dom = hit
@@ -295,33 +286,29 @@ pub(crate) fn write_nhmmscan_stdout_hits(
             start,
             end,
             if hit.desc.is_empty() { "" } else { &hit.desc },
-        )
-        .unwrap();
+        )?;
     }
 
     if !any_reported {
         writeln!(
             out,
             "   [No hits detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
+        )?;
     }
 
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
+    writeln!(out)?;
+    writeln!(out)?;
     writeln!(
         out,
         "Annotation for each hit{}:",
         if noali { " " } else { "  (and alignments)" }
-    )
-    .unwrap();
+    )?;
     if !any_reported {
         writeln!(
             out,
             "\n   [No targets detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
-        return;
+        )?;
+        return Ok(());
     }
 
     for hit in &th.hits {
@@ -333,27 +320,26 @@ pub(crate) fn write_nhmmscan_stdout_hits(
             ">> {}  {}",
             shown_hit_name(hit, prefer_acc),
             if hit.desc.is_empty() { "" } else { &hit.desc }
-        )
-        .unwrap();
+        )?;
         if hit.nreported == 0 {
             writeln!(
                 out,
                 "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
             )
-            .unwrap();
-            writeln!(out).unwrap();
+            ?;
+            writeln!(out)?;
             continue;
         }
         writeln!(
             out,
             "    score  bias    Evalue   hmmfrom    hmm to     alifrom    ali to      envfrom    env to      mod len      acc"
         )
-        .unwrap();
+        ?;
         writeln!(
             out,
             "   ------ ----- ---------   -------   -------    --------- ---------    --------- ---------    ---------    ----"
         )
-        .unwrap();
+        ?;
         for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
             let (hmmfrom, hmmto) = dom
                 .ad
@@ -390,19 +376,18 @@ pub(crate) fn write_nhmmscan_stdout_hits(
                 hit.n,
                 crate::output::fmt_fixed2(acc as f64),
             )
-            .unwrap();
+            ?;
         }
-        writeln!(out).unwrap();
+        writeln!(out)?;
 
         if !noali {
-            writeln!(out, "  Alignment:").unwrap();
+            writeln!(out, "  Alignment:")?;
             for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
                 writeln!(
                     out,
                     "  score: {} bits",
                     crate::output::fmt_fixed1(dom.bitscore as f64)
-                )
-                .unwrap();
+                )?;
                 if let Some(ref ad) = dom.ad {
                     crate::tophits::print_alidisplay_blocks(
                         out,
@@ -413,10 +398,11 @@ pub(crate) fn write_nhmmscan_stdout_hits(
                         textw,
                     );
                 }
-                writeln!(out).unwrap();
+                writeln!(out)?;
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn hmmscan_model_cs_for_hit<'a>(

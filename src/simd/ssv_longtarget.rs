@@ -579,7 +579,10 @@ pub fn p7_pli_extend_and_merge_windows(
 /// folds each entry into the previous merged entry when the same-strand
 /// overlap fraction crosses the threshold; otherwise pushes a new entry.
 /// Score is promoted to the max of the two.
-#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 fn merge_windows_impl(windows: &mut Vec<HmmWindow>, pct_overlap: f32) {
     if windows.len() <= 1 {
         return;

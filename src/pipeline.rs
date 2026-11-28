@@ -822,7 +822,10 @@ impl Pipeline {
     /// target, a filtered target, or a comparison that did not produce a
     /// stored hit. Final reporting/inclusion flags and counts can be
     /// applied with [`TopHits::threshold`].
-    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
+    #[allow(
+        clippy::expect_used,
+        reason = "TODO(no-panic): return an error instead"
+    )]
     pub fn run(
         &mut self,
         gm: &mut Profile,
@@ -1539,7 +1542,10 @@ mod options_tests {
         let mut pli = Pipeline::from_options(&opts, false);
         pli.n_past_msv = 7;
         let w = pli.worker();
-        assert_eq!((w.t, w.by_e, w.do_null2, w.n_past_msv), (Some(12.5), false, false, 0));
+        assert_eq!(
+            (w.t, w.by_e, w.do_null2, w.n_past_msv),
+            (Some(12.5), false, false, 0)
+        );
     }
 
     #[test]

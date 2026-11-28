@@ -97,7 +97,10 @@ impl Trace {
     /// Shared implementation backing both `append` and `append_with_pp`.
     /// Encodes the state-specific rules for which of (k, i, pp) get stored.
     #[inline(always)]
-    #[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+    #[allow(
+        clippy::unwrap_used,
+        reason = "TODO(no-panic): return an error instead"
+    )]
     fn append_internal(&mut self, state: State, k: usize, i: usize, pp: Option<f32>) {
         self.st.push(state);
         // Per-state stored pp (C zeroes pp for all nonemitting states, and for
@@ -524,7 +527,10 @@ pub fn alignment_display_with_pp_bg(
 /// emission/background ratio; `None` from the callback falls back to the
 /// HMM probability comparison. Nucleotide models use the latter directly.
 /// Returns `None` when the trace has no match states.
-#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 pub fn alignment_display_with_pp_emission_odds(
     tr: &Trace,
     dsq: &[Dsq],

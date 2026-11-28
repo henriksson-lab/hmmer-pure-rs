@@ -804,7 +804,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 let shared_om = Arc::new(om.clone());
                 let shared_bg = Arc::new(local_bg.clone());
 
-
                 let mut sq = Sequence::new();
                 let mut batch: Vec<(u64, Sequence)> = Vec::with_capacity(TARGET_BATCH_SIZE);
 
@@ -940,7 +939,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             args.show_acc,
             args.noali,
             false,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         write_pipeline_stats(
             &mut out,
             hmm.m,
@@ -966,7 +966,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 &th,
                 z,
                 n_queries == 1,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = domtblout_file {
             crate::report::write_domtblout(
@@ -978,7 +979,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 z,
                 domz,
                 n_queries == 1,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = pfamtblout_file {
             crate::report::write_pfamtblout_with_pipeline(
@@ -990,7 +992,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 &output_pli,
                 z,
                 domz,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = ali_file {
             // C phmmer.c:620-638: build the included-domain MSA (named after the
@@ -1006,7 +1009,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 "phmmer (HMMER 3.4)",
                 &th,
                 textw,
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             match nseq {
                 Some(nseq) => writeln!(
                     out,
@@ -1039,7 +1043,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
         crate::report::write_table_footer(
@@ -1049,7 +1054,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = pfamtblout_file {
         crate::report::write_table_footer(
@@ -1059,7 +1065,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             &args.seqfile,
             &args.seqdb,
             &table_cmdline,
-        );
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     if let Some(ref mut f) = tblout_file {

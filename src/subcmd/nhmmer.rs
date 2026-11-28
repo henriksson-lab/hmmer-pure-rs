@@ -12,16 +12,16 @@
     allow(dead_code, unused_variables)
 )]
 
+use crate::report::*;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use crate::report::*;
 
 use clap::Parser;
 
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
 use hmmer_pure_rs::bg::Bg;
-use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::builder;
+use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::hmm::{self as p7hmm, Hmm};
 use hmmer_pure_rs::hmmfile;
@@ -1612,14 +1612,17 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 query_idx + 1 == hmms.len(),
                 1.0,
                 " sq len",
-            );
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = dfamtblout_file {
             let qacc = search_dfam_query_accession(hmm.acc.as_deref());
-            write_nhmmer_dfamtblout(f, &hmm.name, Some(qacc), "sq-len", &th, 1.0);
+            write_nhmmer_dfamtblout(f, &hmm.name, Some(qacc), "sq-len", &th, 1.0)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = aliscores_file {
-            write_nhmmer_aliscoresout(f, &hmm.name, &th, &gm, &abc);
+            write_nhmmer_aliscoresout(f, &hmm.name, &th, &gm, &abc)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = ali_file {
             if let Some(mut msa) =
@@ -1634,7 +1637,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 // nhmmer.c:1181-1182: Stockholm (200-column blocks) when
                 // textw > 0, Pfam (one unwrapped block) under --notextw.
                 let textw = if args.notextw { 0 } else { args.textw };
-                crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw);
+                crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                 writeln!(
                     out,
                     "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",

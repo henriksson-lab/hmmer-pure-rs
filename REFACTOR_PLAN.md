@@ -376,6 +376,7 @@ Rules:
   - Pfam models: `test_data/`.
   - Yeast genome, Rfam tRNA, UniProt yeast: `external/realistic/`.
 - **Commits.** One commit per extracted unit, each passing the parity tests.
+- **Formatting.** Run `cargo fmt` before each commit; the tree must stay `cargo fmt --check` clean (it was at the start of the refactor).
 - **Known flaky tests.** The hmmpgmd TCP tests in `tests/cli_output_parity.rs` pick a free port and release it before the daemon binds it. On a busy shared machine another process can take the port in between ("Address already in use"). Rerun with `cargo test --test cli_output_parity hmmpgmd` before treating such a failure as real. Fixing the race (e.g. passing an already-bound listener, or retrying on bind failure) is a later task.
 - **Benchmarks.** Wall-clock timings are unreliable on this machine; compare `perf stat -e instructions:u,cycles:u` against a saved baseline binary, with fixed seeds (`hmmsim` defaults to an arbitrary seed).
 

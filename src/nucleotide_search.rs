@@ -20,13 +20,14 @@ use crate::alphabet::{Alphabet, AlphabetType};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
+use crate::longtarget::{
+    complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig,
+    LongTargetCounters, LongTargetModel,
+};
 use crate::pipeline::{Pipeline, PipelineOptions, Threshold};
 use crate::profile::{self, hmm_average_match_composition, Profile, P7_LOCAL};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
-use crate::longtarget::{
-    complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig, LongTargetCounters, LongTargetModel,
-};
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::{c_exp_f64, c_log_f64};
 
@@ -375,7 +376,8 @@ impl NucleotideSearchSession<'_> {
         crate::search::validate_target(target, self.alphabet())?;
         self.stats.targets += 1;
         self.stats.residues += target.n as u64;
-        self.pending.push((self.stats.targets as i64, target.clone()));
+        self.pending
+            .push((self.stats.targets as i64, target.clone()));
         self.pending_residues += target.n;
         if self.pending_residues >= self.searcher.options.batch_residues {
             self.flush()?;

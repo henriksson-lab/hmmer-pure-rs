@@ -34,3 +34,10 @@ pub mod makehmmerdb;
 pub mod nhmmer;
 pub mod nhmmscan;
 pub mod phmmer;
+
+/// Report a failed write to an output file or stream and exit, as C's
+/// `ESL_EXCEPTION_SYS(eslEWRITE, "write failed")` does.
+pub(crate) fn exit_on_write_error(e: std::io::Error) -> ! {
+    eprintln!("Error: write failed: {e}");
+    std::process::exit(1);
+}

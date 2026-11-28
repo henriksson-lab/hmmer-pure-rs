@@ -271,7 +271,10 @@ fn fm_backtrack_seed(fm: &FmIndex, row: usize) -> Option<usize> {
 
 /// Faithful Rust counterpart of C `fm_newSeed()`: append one seed slot and
 /// return it to the caller for field assignment.
-#[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::expect_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 fn fm_new_seed(seeds: &mut Vec<FmDiag>) -> &mut FmDiag {
     seeds.push(FmDiag {
         n: 0,
@@ -338,7 +341,10 @@ fn opt_ext_lookahead(table: &[[f32; 10]], idx: i32, j: i32) -> Option<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::expect_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 fn fm_recurse(
     depth: i32,
     fmf: &FmIndex,

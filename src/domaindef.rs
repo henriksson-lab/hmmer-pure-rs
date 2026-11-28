@@ -1780,7 +1780,10 @@ fn long_target_local_bg(
 /// `seq_len` is the full sequence length (drives the null-model length
 /// correction); `null_sc` is the per-sequence null log score from `p7_bg`.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 fn score_domain_envelope(
     dsq: &[Dsq],
     seq_len: usize,
@@ -2716,7 +2719,10 @@ fn trace_define_domains_summary(
 /// C-equivalent sequential sum and Easel's Kahan-compensated sum
 /// respectively.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
+#[allow(
+    clippy::unwrap_used,
+    reason = "TODO(no-panic): return an error instead"
+)]
 pub(crate) fn define_domains(
     dsq: &[Dsq],
     l: usize,

@@ -129,7 +129,11 @@ pub(crate) struct LongTargetCounters {
 /// expression (`iali = seq_start - (window_start + iali) + 2`); here the window
 /// offset is applied inside `p7_pipeline_longtarget`, and targets are whole
 /// sequences (seq_start = 1), which makes the two forms identical.
-pub(crate) fn complement_hits_to_forward(hits: &mut [crate::tophits::Hit], n: usize, fm_adjust: i64) {
+pub(crate) fn complement_hits_to_forward(
+    hits: &mut [crate::tophits::Hit],
+    n: usize,
+    fm_adjust: i64,
+) {
     let n_i = n as i64;
     let adj_u = fm_adjust as usize;
     for hit in hits {
@@ -632,9 +636,8 @@ pub(crate) fn p7_pipeline_longtarget(
             let mut bg_win = bg.clone();
             bg_win.set_length(win_len);
             let nullsc = bg_win.null_one(win_len);
-            let usc_result = unsafe {
-                crate::simd::msv_filter::p7_msv_filter(&sub_dsq, win_len, &msv_om)
-            };
+            let usc_result =
+                unsafe { crate::simd::msv_filter::p7_msv_filter(&sub_dsq, win_len, &msv_om) };
             let usc = match usc_result {
                 crate::simd::msv_filter::MsvResult::Ok(sc) => sc,
                 crate::simd::msv_filter::MsvResult::Overflow => f32::INFINITY,
