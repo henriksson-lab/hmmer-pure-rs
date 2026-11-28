@@ -8,7 +8,7 @@ use crate::alphabet::{Alphabet, DSQ_SENTINEL};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
-use crate::pipeline::{Pipeline, ZSetBy};
+use crate::pipeline::{Pipeline, PipelineOptions, Threshold};
 use crate::profile::{hmm_average_match_composition, Profile, SearchMode};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
@@ -164,30 +164,18 @@ impl<'h> Searcher<'h> {
         crate::logsum::p7_flogsuminit();
         crate::util::simd_env::init();
         let optimized = OProfile::convert(&profile);
-        let mut pipeline = Pipeline::new();
+        let mut pipeline_options = PipelineOptions::hmmsearch();
+        pipeline_options.report = Threshold::Evalue(options.sequence_evalue);
+        pipeline_options.domain_report = Threshold::Evalue(options.domain_evalue);
+        pipeline_options.include = Threshold::Evalue(options.inclusion_evalue);
+        pipeline_options.domain_include = Threshold::Evalue(options.domain_inclusion_evalue);
+        pipeline_options.database_size = options.database_size;
+        pipeline_options.domain_database_size = options.domain_database_size;
+        pipeline_options.max_sensitivity = options.max_sensitivity;
+        pipeline_options.bias_filter = options.bias_filter;
+        pipeline_options.seed = options.seed;
+        let mut pipeline = Pipeline::from_options(&pipeline_options, false);
         pipeline.new_model(&profile);
-        pipeline.e_value_threshold = options.sequence_evalue;
-        pipeline.dom_e_value_threshold = options.domain_evalue;
-        pipeline.inc_e = options.inclusion_evalue;
-        pipeline.inc_dome = options.domain_inclusion_evalue;
-        pipeline.do_max = options.max_sensitivity;
-        pipeline.do_biasfilter = options.bias_filter && !options.max_sensitivity;
-        pipeline.seed = options.seed;
-        if options.max_sensitivity {
-            pipeline.f1 = 1.0;
-            pipeline.f2 = 1.0;
-            pipeline.f3 = 1.0;
-        }
-        pipeline.z_setby = if options.database_size.is_some() {
-            ZSetBy::Option
-        } else {
-            ZSetBy::Ntargets
-        };
-        pipeline.domz_setby = if options.domain_database_size.is_some() {
-            ZSetBy::Option
-        } else {
-            ZSetBy::Ntargets
-        };
         Ok(Self {
             hmm,
             alphabet,

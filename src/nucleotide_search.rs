@@ -20,7 +20,7 @@ use crate::alphabet::{Alphabet, AlphabetType};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
-use crate::pipeline::{Pipeline, ZSetBy};
+use crate::pipeline::{Pipeline, PipelineOptions, Threshold};
 use crate::profile::{self, hmm_average_match_composition, Profile, P7_LOCAL};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
@@ -211,27 +211,18 @@ impl NucleotideSearcher {
         let mut search_hmm = hmm.clone();
         search_hmm.max_length = max_length;
 
-        let mut pipeline = Pipeline::new();
+        let mut pipeline_options = PipelineOptions::nhmmer();
+        pipeline_options.report = Threshold::Evalue(options.evalue);
+        pipeline_options.include = Threshold::Evalue(options.inclusion_evalue);
+        pipeline_options.database_size = options.database_residues;
+        pipeline_options.max_sensitivity = options.max_sensitivity;
+        pipeline_options.bias_filter = options.bias_filter;
+        pipeline_options.null2 = options.null2;
+        pipeline_options.seed = options.seed;
+        let mut pipeline = Pipeline::from_options(&pipeline_options, false);
         pipeline.new_model(&profile);
-        // nhmmer defaults (FASTA targets), not hmmsearch's 1e-3 / 1e-5.
-        pipeline.f1 = 0.02;
-        pipeline.f2 = 3e-3;
-        pipeline.f3 = 3e-5;
-        if options.max_sensitivity {
-            pipeline.f2 = 1.0;
-            pipeline.f3 = 1.0;
-        }
-        pipeline.e_value_threshold = options.evalue;
-        pipeline.inc_e = options.inclusion_evalue;
-        pipeline.do_max = options.max_sensitivity;
-        pipeline.do_biasfilter = options.bias_filter && !options.max_sensitivity;
-        pipeline.do_null2 = options.null2;
-        pipeline.seed = options.seed;
-        pipeline.z_setby = if options.database_residues.is_some() {
-            ZSetBy::Option
-        } else {
-            ZSetBy::Ntargets
-        };
+        // As nhmmer.c:1020: F1 is the method default even under --max.
+        pipeline.f1 = pipeline_options.f1;
         let thresholds = NhmmerThresholdConfig::from_pipeline(&pipeline);
 
         let pool = if options.threads > 0 {

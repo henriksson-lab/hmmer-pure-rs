@@ -13,7 +13,7 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::output::{fmt_g, fmt_width5_1};
-use hmmer_pure_rs::pipeline::{BitCutoff, Pipeline};
+use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
@@ -301,11 +301,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error reading pressed optimized profiles: {}", e);
         std::process::exit(1);
     };
-    let bit_cutoff = selected_bit_cutoff(&args);
-    if let Some(cutoff) = bit_cutoff {
+    let base_pli = Pipeline::from_options(&pipeline_options(&args), false);
+    if base_pli.use_bit_cutoffs != BitCutoff::None {
         for hmm in &hmms {
-            let mut pli = Pipeline::new();
-            pli.use_bit_cutoffs = cutoff;
+            let mut pli = base_pli.worker();
             if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
                 eprintln!("Error: {} for model {}", e, hmm.name);
                 std::process::exit(1);
@@ -463,7 +462,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 .zip(profiles.iter_mut())
                 .enumerate()
                 .map(|(idx, ((hmm, oprofile), profile))| {
-                    score_hmmscan_model(hmm, profile, oprofile, &bg, &sq, &args, bit_cutoff, idx)
+                    score_hmmscan_model(hmm, profile, oprofile, &bg, &sq, &base_pli, idx)
                 })
                 .collect()
         } else {
@@ -479,8 +478,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         &mut oprofile,
                         &bg,
                         &sq,
-                        &args,
-                        bit_cutoff,
+                        &base_pli,
                         idx,
                     )
                 })
@@ -501,12 +499,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             .collect();
         let z = args.z_value.unwrap_or(hmms.len() as f64);
         th.sort_by_sortkey();
-        let mut output_pli = Pipeline::new();
-        configure_thresholds(&mut output_pli, &args);
-        configure_acceleration(&mut output_pli, &args);
-        if let Some(cutoff) = bit_cutoff {
-            output_pli.use_bit_cutoffs = cutoff;
-        }
+        let output_pli = base_pli.worker();
         {
             th.threshold(&output_pli, z, z);
         }
@@ -569,9 +562,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             args.z_value.is_some(),
             args.domz_value.is_some(),
             &stats,
-            if args.max { 1.0 } else { args.f1 },
-            if args.max { 1.0 } else { args.f2 },
-            if args.max { 1.0 } else { args.f3 },
+            base_pli.f1,
+            base_pli.f2,
+            base_pli.f3,
         );
         writeln!(out, "//").unwrap();
 
@@ -1063,34 +1056,19 @@ fn score_hmmscan_model(
     oprofile: &mut OProfile,
     bg: &Bg,
     sq: &Sequence,
-    args: &Args,
-    bit_cutoff: Option<BitCutoff>,
+    base_pli: &Pipeline,
     model_idx: usize,
 ) -> (Option<hmmer_pure_rs::tophits::Hit>, PipelineStats) {
     let mut local_bg = bg.clone();
     local_bg.set_filter(hmm.m, &hmm.compo);
     local_bg.set_length(sq.n);
 
-    let mut pli = Pipeline::new();
+    // C: p7_pli_NewModel + p7_pli_NewModelThresholds per model (hmmscan.c).
+    let mut pli = base_pli.worker();
     pli.new_model(gm);
-    configure_thresholds(&mut pli, args);
-    configure_acceleration(&mut pli, args);
-    if let Some(z) = args.z_value {
-        pli.z = z;
-        pli.z_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
+    if pli.use_bit_cutoffs != BitCutoff::None && pli.new_model_thresholds(&hmm.cutoff).is_err() {
+        return (None, PipelineStats::default());
     }
-    if let Some(domz) = args.domz_value {
-        pli.domz = domz;
-        pli.domz_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-    }
-    if let Some(cutoff) = bit_cutoff {
-        pli.use_bit_cutoffs = cutoff;
-        if pli.new_model_thresholds(&hmm.cutoff).is_err() {
-            return (None, PipelineStats::default());
-        }
-    }
-    pli.do_alignment = true;
-    pli.do_alignment_display = !args.noali;
     pli.n_targets = model_idx as u64;
 
     let mut th = TopHits::new();
@@ -1232,55 +1210,51 @@ fn alphabet_from_hmms(hmms: &[hmmer_pure_rs::Hmm]) -> Result<Alphabet, String> {
     Ok(Alphabet::new(hmm.abc_type))
 }
 
-fn selected_bit_cutoff(args: &Args) -> Option<BitCutoff> {
-    if args.cut_ga {
-        Some(BitCutoff::GA)
+/// Pipeline options from the hmmscan command line (C: the `go` options read by
+/// `p7_pipeline_Create`).
+fn pipeline_options(args: &Args) -> PipelineOptions {
+    let threshold = |bits: Option<f64>, evalue: f64| match bits {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(evalue),
+    };
+    let mut opts = PipelineOptions::hmmscan();
+    opts.report = threshold(args.score_threshold, args.e_value);
+    opts.domain_report = threshold(args.dom_t, args.dom_e);
+    opts.include = threshold(args.inc_t, args.inc_e);
+    opts.domain_include = threshold(args.inc_dom_t, args.inc_dome);
+    opts.model_cutoff = if args.cut_ga {
+        Some(ModelCutoff::Gathering)
     } else if args.cut_tc {
-        Some(BitCutoff::TC)
+        Some(ModelCutoff::Trusted)
     } else if args.cut_nc {
-        Some(BitCutoff::NC)
+        Some(ModelCutoff::Noise)
     } else {
         None
-    }
-}
-
-fn configure_thresholds(pli: &mut Pipeline, args: &Args) {
-    pli.e_value_threshold = args.e_value;
-    pli.dom_e_value_threshold = args.dom_e;
-    pli.inc_e = args.inc_e;
-    pli.inc_dome = args.inc_dome;
-
-    if let Some(t) = args.score_threshold {
-        pli.t = Some(t);
-        pli.by_e = false;
-    }
-    if let Some(t) = args.dom_t {
-        pli.dom_t = Some(t);
-        pli.dom_by_e = false;
-    }
-    if let Some(t) = args.inc_t {
-        pli.inc_t = Some(t);
-        pli.inc_by_e = false;
-    }
-    if let Some(t) = args.inc_dom_t {
-        pli.inc_dom_t = Some(t);
-        pli.incdom_by_e = false;
-    }
-}
-
-fn configure_acceleration(pli: &mut Pipeline, args: &Args) {
-    pli.do_max = args.max;
-    pli.f1 = if args.max { 1.0 } else { args.f1 };
-    pli.f2 = if args.max { 1.0 } else { args.f2 };
-    pli.f3 = if args.max { 1.0 } else { args.f3 };
-    pli.do_biasfilter = !(args.max || args.nobias);
-    pli.do_null2 = !args.nonull2;
-    pli.seed = args.seed;
+    };
+    opts.database_size = args.z_value;
+    opts.domain_database_size = args.domz_value;
+    opts.f1 = args.f1;
+    opts.f2 = args.f2;
+    opts.f3 = args.f3;
+    opts.max_sensitivity = args.max;
+    opts.bias_filter = !args.nobias;
+    opts.null2 = !args.nonull2;
+    opts.seed = args.seed;
+    opts.alignment_display = !args.noali;
+    opts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no options given, the command's pipeline options must equal the
+    /// library defaults for this command (REFACTOR_PLAN.md principle 9).
+    #[test]
+    fn hmmscan_default_pipeline_options_match_library_defaults() {
+        let args = Args::try_parse_from(["hmmscan", "db.hmm", "q.fa"]).unwrap();
+        assert_eq!(pipeline_options(&args), PipelineOptions::hmmscan());
+    }
     use hmmer_pure_rs::alphabet::AlphabetType;
     use hmmer_pure_rs::Hmm;
 
@@ -1327,17 +1301,17 @@ mod tests {
         let args =
             Args::try_parse_from(["hmmscan", "--cut_ga", "models.hmm", "queries.fa"]).unwrap();
         assert!(args.cut_ga);
-        assert_eq!(selected_bit_cutoff(&args), Some(BitCutoff::GA));
+        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Gathering));
 
         let args =
             Args::try_parse_from(["hmmscan", "--cut_tc", "models.hmm", "queries.fa"]).unwrap();
         assert!(args.cut_tc);
-        assert_eq!(selected_bit_cutoff(&args), Some(BitCutoff::TC));
+        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Trusted));
 
         let args =
             Args::try_parse_from(["hmmscan", "--cut_nc", "models.hmm", "queries.fa"]).unwrap();
         assert!(args.cut_nc);
-        assert_eq!(selected_bit_cutoff(&args), Some(BitCutoff::NC));
+        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Noise));
     }
 
     #[test]

@@ -194,6 +194,214 @@ pub enum BitCutoff {
     NC,
 }
 
+/// A reporting or inclusion threshold: by E-value or by bit score.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Threshold {
+    /// Accept hits with E-value at or below this value (`-E`, `--incE`, ...).
+    Evalue(f64),
+    /// Accept hits with bit score at or above this value (`-T`, `--incT`, ...).
+    Bits(f64),
+}
+
+/// A model-specific bit-score cutoff from the model's annotation
+/// (`--cut_ga`, `--cut_tc`, `--cut_nc`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCutoff {
+    /// Pfam gathering threshold (`GA`).
+    Gathering,
+    /// Trusted cutoff (`TC`).
+    Trusted,
+    /// Noise cutoff (`NC`).
+    Noise,
+}
+
+impl ModelCutoff {
+    fn bit_cutoff(self) -> BitCutoff {
+        match self {
+            ModelCutoff::Gathering => BitCutoff::GA,
+            ModelCutoff::Trusted => BitCutoff::TC,
+            ModelCutoff::Noise => BitCutoff::NC,
+        }
+    }
+}
+
+/// Every setting of the comparison pipeline that a search command exposes.
+///
+/// One field per option read by C `p7_pipeline_Create` (the `-E`, `-T`,
+/// `--domE`, `--incE`, `--cut_ga`, `-Z`, `--F1`, `--max`, `--nobias`,
+/// `--nonull2`, `--seed`, `--B1` ... options). Build a [`Pipeline`] from it with
+/// [`Pipeline::from_options`].
+///
+/// Defaults differ between commands, so start from the constructor for the
+/// command whose behaviour you want ([`Self::hmmsearch`],
+/// [`Self::nhmmer`], ...); `Default` equals [`Self::hmmsearch`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct PipelineOptions {
+    /// Per-sequence reporting threshold (`-E` / `-T`; default E-value 10).
+    pub report: Threshold,
+    /// Per-domain reporting threshold (`--domE` / `--domT`; default E-value 10).
+    pub domain_report: Threshold,
+    /// Per-sequence inclusion threshold (`--incE` / `--incT`; default E-value 0.01).
+    pub include: Threshold,
+    /// Per-domain inclusion threshold (`--incdomE` / `--incdomT`; default E-value 0.01).
+    pub domain_include: Threshold,
+    /// Use the model's own GA/TC/NC cutoffs for all four thresholds instead
+    /// (`--cut_ga` / `--cut_tc` / `--cut_nc`). The model must carry them.
+    pub model_cutoff: Option<ModelCutoff>,
+    /// Effective database size for E-values (`-Z`); `None` counts targets.
+    pub database_size: Option<f64>,
+    /// Effective domain search space (`--domZ`); `None` uses the number of
+    /// reported sequences.
+    pub domain_database_size: Option<f64>,
+    /// MSV filter P-value threshold (`--F1`).
+    pub f1: f64,
+    /// Viterbi filter P-value threshold (`--F2`).
+    pub f2: f64,
+    /// Forward filter P-value threshold (`--F3`).
+    pub f3: f64,
+    /// Turn off all filters (`--max`): F2 = F3 = 1, no bias filter, and F1 = 1
+    /// (0.3 for long-target searches).
+    pub max_sensitivity: bool,
+    /// Composition bias filter (`--nobias` turns it off).
+    pub bias_filter: bool,
+    /// Null2 biased-composition score correction (`--nonull2` turns it off).
+    pub null2: bool,
+    /// Random seed for stochastic traceback; 0 picks an arbitrary seed
+    /// (`--seed`).
+    pub seed: u32,
+    /// Long-target bias-filter window lengths (`--B1`, `--B2`, `--B3`); used
+    /// only by nucleotide (long-target) searches.
+    pub bias_windows: [usize; 3],
+    /// Compute alignment display data for hits (`--noali` only suppresses
+    /// printing; this is needed for any alignment output).
+    pub alignment_display: bool,
+}
+
+impl Default for PipelineOptions {
+    fn default() -> Self {
+        Self::hmmsearch()
+    }
+}
+
+impl PipelineOptions {
+    /// `hmmsearch` defaults (also `hmmscan` and `phmmer`).
+    pub fn hmmsearch() -> Self {
+        Self {
+            report: Threshold::Evalue(10.0),
+            domain_report: Threshold::Evalue(10.0),
+            include: Threshold::Evalue(0.01),
+            domain_include: Threshold::Evalue(0.01),
+            model_cutoff: None,
+            database_size: None,
+            domain_database_size: None,
+            f1: 0.02,
+            f2: 1e-3,
+            f3: 1e-5,
+            max_sensitivity: false,
+            bias_filter: true,
+            null2: true,
+            seed: 42,
+            bias_windows: [110, 240, 1000],
+            alignment_display: true,
+        }
+    }
+
+    /// `hmmscan` defaults (same as `hmmsearch`).
+    pub fn hmmscan() -> Self {
+        Self::hmmsearch()
+    }
+
+    /// `phmmer` defaults (same as `hmmsearch`).
+    pub fn phmmer() -> Self {
+        Self::hmmsearch()
+    }
+
+    /// `jackhmmer` defaults: as `hmmsearch`, but stricter inclusion
+    /// thresholds (`--incE`/`--incdomE` 0.001, jackhmmer.c option table), since
+    /// included hits are fed into the next iteration's model.
+    pub fn jackhmmer() -> Self {
+        Self {
+            include: Threshold::Evalue(0.001),
+            domain_include: Threshold::Evalue(0.001),
+            ..Self::hmmsearch()
+        }
+    }
+
+    /// `nhmmer` defaults for sequence-file targets: F2 = 3e-3, F3 = 3e-5
+    /// (nhmmer.c option table). FM-index targets use F1 = 0.03 instead; see
+    /// [`Self::nhmmer_fm`].
+    pub fn nhmmer() -> Self {
+        Self {
+            f2: 3e-3,
+            f3: 3e-5,
+            ..Self::hmmsearch()
+        }
+    }
+
+    /// `nhmmer` defaults for FM-index (`makehmmerdb`) targets: as
+    /// [`Self::nhmmer`] with F1 = 0.03 (nhmmer.c:1020).
+    pub fn nhmmer_fm() -> Self {
+        Self {
+            f1: 0.03,
+            ..Self::nhmmer()
+        }
+    }
+
+    /// `nhmmscan` defaults (same filter thresholds as `nhmmer`).
+    pub fn nhmmscan() -> Self {
+        Self::nhmmer()
+    }
+
+    /// Check that every value is in its valid range.
+    pub fn validate(&self) -> crate::errors::HmmerResult<()> {
+        use crate::errors::HmmerError;
+        for (label, t) in [
+            ("report", self.report),
+            ("domain_report", self.domain_report),
+            ("include", self.include),
+            ("domain_include", self.domain_include),
+        ] {
+            match t {
+                Threshold::Evalue(e) if !e.is_finite() || e <= 0.0 => {
+                    return Err(HmmerError::InvalidArg(format!(
+                        "{label} E-value threshold must be finite and positive"
+                    )));
+                }
+                Threshold::Bits(b) if !b.is_finite() => {
+                    return Err(HmmerError::InvalidArg(format!(
+                        "{label} bit-score threshold must be finite"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        for (label, z) in [
+            ("database_size", self.database_size),
+            ("domain_database_size", self.domain_database_size),
+        ] {
+            if z.is_some_and(|z| !z.is_finite() || z <= 0.0) {
+                return Err(HmmerError::InvalidArg(format!(
+                    "{label} must be finite and positive"
+                )));
+            }
+        }
+        for (label, f) in [("f1", self.f1), ("f2", self.f2), ("f3", self.f3)] {
+            if !f.is_finite() || f <= 0.0 {
+                return Err(HmmerError::InvalidArg(format!(
+                    "{label} filter threshold must be finite and positive"
+                )));
+            }
+        }
+        if self.bias_windows.contains(&0) {
+            return Err(HmmerError::InvalidArg(
+                "bias window lengths must be positive".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Pipeline configuration and state.
 pub struct Pipeline {
     // Thresholds
@@ -310,6 +518,151 @@ impl Pipeline {
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             domain_scratch: crate::domaindef::DomainSimdScratch::new(),
         }
+    }
+
+    /// C: p7_pipeline_Create (hmmer/src/p7_pipeline.c), configuration part
+    ///
+    /// Create a pipeline configured from `opts`. `long_target` selects the
+    /// nucleotide long-target behaviour (`--max` then sets F1 = 0.3, as C
+    /// does). Call [`Self::new_model`] (and, with a model cutoff,
+    /// [`Self::new_model_thresholds`]) before running it.
+    pub fn from_options(opts: &PipelineOptions, long_target: bool) -> Self {
+        let mut pli = Self::new();
+        pli.seed = opts.seed;
+        pli.long_target = long_target;
+
+        // Reporting thresholds.
+        match opts.report {
+            Threshold::Evalue(e) => pli.e_value_threshold = e,
+            Threshold::Bits(t) => {
+                pli.t = Some(t);
+                pli.by_e = false;
+            }
+        }
+        match opts.domain_report {
+            Threshold::Evalue(e) => pli.dom_e_value_threshold = e,
+            Threshold::Bits(t) => {
+                pli.dom_t = Some(t);
+                pli.dom_by_e = false;
+            }
+        }
+
+        // Inclusion thresholds.
+        match opts.include {
+            Threshold::Evalue(e) => pli.inc_e = e,
+            Threshold::Bits(t) => {
+                pli.inc_t = Some(t);
+                pli.inc_by_e = false;
+            }
+        }
+        match opts.domain_include {
+            Threshold::Evalue(e) => pli.inc_dome = e,
+            Threshold::Bits(t) => {
+                pli.inc_dom_t = Some(t);
+                pli.incdom_by_e = false;
+            }
+        }
+
+        // Model-specific thresholds; values are loaded per model by
+        // `new_model_thresholds`.
+        // As in C, the four bit thresholds are 0.0 until a model's cutoffs are
+        // loaded; phmmer relies on that (its query model has no cutoffs).
+        if let Some(cutoff) = opts.model_cutoff {
+            pli.use_bit_cutoffs = cutoff.bit_cutoff();
+            pli.by_e = false;
+            pli.dom_by_e = false;
+            pli.inc_by_e = false;
+            pli.incdom_by_e = false;
+            pli.t = Some(0.0);
+            pli.dom_t = Some(0.0);
+            pli.inc_t = Some(0.0);
+            pli.inc_dom_t = Some(0.0);
+        }
+
+        // Search space sizes for E-value calculations.
+        if let Some(z) = opts.database_size {
+            pli.z = z;
+            pli.z_setby = ZSetBy::Option;
+        }
+        if let Some(domz) = opts.domain_database_size {
+            pli.domz = domz;
+            pli.domz_setby = ZSetBy::Option;
+        }
+
+        // Acceleration thresholds.
+        pli.f1 = opts.f1.min(1.0);
+        pli.f2 = opts.f2.min(1.0);
+        pli.f3 = opts.f3.min(1.0);
+        pli.long_target_b3 = opts.bias_windows[2];
+        if opts.max_sensitivity {
+            pli.do_max = true;
+            pli.do_biasfilter = false;
+            pli.f2 = 1.0;
+            pli.f3 = 1.0;
+            pli.f1 = if long_target { 0.3 } else { 1.0 };
+        }
+        if !opts.null2 {
+            pli.do_null2 = false;
+        }
+        if !opts.bias_filter {
+            pli.do_biasfilter = false;
+        }
+        pli.do_alignment_display = opts.alignment_display;
+        pli
+    }
+
+    /// A fresh pipeline with this pipeline's configuration and model
+    /// parameters, empty scratch space and zeroed counters, for scoring
+    /// targets on another thread. Its counters are added back with
+    /// [`Self::merge_counts`].
+    pub fn worker(&self) -> Self {
+        let mut w = Self::new();
+        w.f1 = self.f1;
+        w.f2 = self.f2;
+        w.f3 = self.f3;
+        w.e_value_threshold = self.e_value_threshold;
+        w.dom_e_value_threshold = self.dom_e_value_threshold;
+        w.inc_e = self.inc_e;
+        w.inc_dome = self.inc_dome;
+        w.t = self.t;
+        w.dom_t = self.dom_t;
+        w.inc_t = self.inc_t;
+        w.inc_dom_t = self.inc_dom_t;
+        w.by_e = self.by_e;
+        w.dom_by_e = self.dom_by_e;
+        w.inc_by_e = self.inc_by_e;
+        w.incdom_by_e = self.incdom_by_e;
+        w.use_bit_cutoffs = self.use_bit_cutoffs;
+        w.do_biasfilter = self.do_biasfilter;
+        w.do_null2 = self.do_null2;
+        w.do_max = self.do_max;
+        w.do_alignment = self.do_alignment;
+        w.do_alignment_display = self.do_alignment_display;
+        w.seed = self.seed;
+        w.long_target = self.long_target;
+        w.long_target_b3 = self.long_target_b3;
+        w.z = self.z;
+        w.domz = self.domz;
+        w.z_setby = self.z_setby;
+        w.domz_setby = self.domz_setby;
+        w.evparam = self.evparam;
+        w
+    }
+
+    /// Zero the filter counters (`n_past_*`).
+    pub fn reset_counts(&mut self) {
+        self.n_past_msv = 0;
+        self.n_past_bias = 0;
+        self.n_past_vit = 0;
+        self.n_past_fwd = 0;
+    }
+
+    /// Add a worker pipeline's filter counters to this one's.
+    pub fn merge_counts(&mut self, worker: &Self) {
+        self.n_past_msv += worker.n_past_msv;
+        self.n_past_bias += worker.n_past_bias;
+        self.n_past_vit += worker.n_past_vit;
+        self.n_past_fwd += worker.n_past_fwd;
     }
 
     /// Configure the pipeline for a new query/target model.
@@ -1135,5 +1488,68 @@ mod tests {
         assert!((score as f64 - expected).abs() < 1.0e-6);
         assert!(score.is_finite());
         assert!(score > 12.0);
+    }
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::*;
+
+    #[test]
+    fn model_cutoff_sets_zero_bit_thresholds_like_c() {
+        let mut opts = PipelineOptions::hmmsearch();
+        opts.report = Threshold::Evalue(1.0);
+        opts.model_cutoff = Some(ModelCutoff::Gathering);
+        let pli = Pipeline::from_options(&opts, false);
+        assert_eq!(pli.use_bit_cutoffs, BitCutoff::GA);
+        assert!(!pli.by_e && !pli.dom_by_e && !pli.inc_by_e && !pli.incdom_by_e);
+        assert_eq!(
+            (pli.t, pli.dom_t, pli.inc_t, pli.inc_dom_t),
+            (Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        );
+    }
+
+    #[test]
+    fn max_sensitivity_matches_c_for_both_modes() {
+        let mut opts = PipelineOptions::hmmsearch();
+        opts.max_sensitivity = true;
+        let pli = Pipeline::from_options(&opts, false);
+        assert_eq!((pli.f1, pli.f2, pli.f3), (1.0, 1.0, 1.0));
+        assert!(pli.do_max && !pli.do_biasfilter);
+        let pli = Pipeline::from_options(&opts, true);
+        assert_eq!((pli.f1, pli.f2, pli.f3), (0.3, 1.0, 1.0));
+    }
+
+    #[test]
+    fn filter_thresholds_are_capped_at_one_and_sizes_set_by_option() {
+        let mut opts = PipelineOptions::nhmmer();
+        opts.f1 = 2.0;
+        opts.database_size = Some(5.0);
+        let pli = Pipeline::from_options(&opts, false);
+        assert_eq!((pli.f1, pli.f2, pli.f3), (1.0, 3e-3, 3e-5));
+        assert_eq!((pli.z, pli.z_setby), (5.0, ZSetBy::Option));
+        assert_eq!(pli.domz_setby, ZSetBy::Ntargets);
+    }
+
+    #[test]
+    fn worker_copies_configuration_and_starts_with_zero_counts() {
+        let mut opts = PipelineOptions::hmmsearch();
+        opts.report = Threshold::Bits(12.5);
+        opts.null2 = false;
+        let mut pli = Pipeline::from_options(&opts, false);
+        pli.n_past_msv = 7;
+        let w = pli.worker();
+        assert_eq!((w.t, w.by_e, w.do_null2, w.n_past_msv), (Some(12.5), false, false, 0));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_values() {
+        let mut opts = PipelineOptions::hmmsearch();
+        assert!(opts.validate().is_ok());
+        opts.f2 = 0.0;
+        assert!(opts.validate().is_err());
+        let mut opts = PipelineOptions::hmmsearch();
+        opts.report = Threshold::Evalue(f64::NAN);
+        assert!(opts.validate().is_err());
     }
 }

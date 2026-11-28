@@ -12,7 +12,7 @@ use hmmer_pure_rs::builder::{self, DEFAULT_WINDOW_BETA};
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::output::{fmt_bias, fmt_fixed0, fmt_g, fmt_score};
-use hmmer_pure_rs::pipeline::{BitCutoff, Pipeline};
+use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
@@ -290,11 +290,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     }
-    let bit_cutoff = selected_bit_cutoff(&args);
-    if let Some(cutoff) = bit_cutoff {
+    // C nhmmscan.c:459 creates the pipeline in long-target mode (so --max
+    // sets F1 = 0.3).
+    let base_pli = Pipeline::from_options(&pipeline_options(&args), true);
+    let uses_model_cutoffs = base_pli.use_bit_cutoffs != BitCutoff::None;
+    if uses_model_cutoffs {
         for hmm in &hmms {
-            let mut pli = Pipeline::new();
-            pli.use_bit_cutoffs = cutoff;
+            let mut pli = base_pli.worker();
             if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
                 eprintln!("Error: {} for model {}", e, hmm.name);
                 std::process::exit(1);
@@ -467,11 +469,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             let mut gm = Profile::new(hmm.m, &abc);
             profile::profile_config(hmm, &local_bg, &mut gm, sq.n as i32, P7_LOCAL);
             let om = pressed_oprofiles[idx].clone();
-            let mut threshold_pli = Pipeline::new();
+            let mut threshold_pli = base_pli.worker();
             threshold_pli.new_model(&gm);
-            configure_thresholds(&mut threshold_pli, &args);
-            if let Some(cutoff) = bit_cutoff {
-                threshold_pli.use_bit_cutoffs = cutoff;
+            if uses_model_cutoffs {
                 if threshold_pli.new_model_thresholds(&hmm.cutoff).is_err() {
                     return Ok(ScanModelResult {
                         hits: Vec::new(),
@@ -490,10 +490,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             let max_length = nhmmscan_max_length(hmm, args.w_length, args.w_beta);
             let mut search_hmm = hmm.clone();
             search_hmm.max_length = max_length;
-            let effective_f1 = if args.max { 0.3 } else { args.f1 };
-            let effective_f2 = if args.max { 1.0 } else { args.f2 };
-            let effective_f3 = if args.max { 1.0 } else { args.f3 };
-            let effective_nobias = args.max || args.nobias;
+            let effective_f1 = base_pli.f1;
+            let effective_f2 = base_pli.f2;
+            let effective_f3 = base_pli.f3;
+            let effective_nobias = !base_pli.do_biasfilter;
             let do_watson = !args.crick;
             let do_crick = !args.watson;
             let mut hits = Vec::new();
@@ -584,13 +584,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 hit.desc = hmm.desc.clone().unwrap_or_default();
                 hit.n = hmm.m;
             }
-            if let Some(cutoff) = bit_cutoff {
+            if uses_model_cutoffs {
                 let mut local_th = TopHits::new();
                 local_th.hits = hits;
-                let mut tmp_pli = Pipeline::new();
-                tmp_pli.long_target = true;
-                configure_thresholds(&mut tmp_pli, &args);
-                tmp_pli.use_bit_cutoffs = cutoff;
+                let mut tmp_pli = base_pli.worker();
                 if tmp_pli.new_model_thresholds(&hmm.cutoff).is_ok() {
                     local_th.threshold(&tmp_pli, 1.0, 1.0);
                 }
@@ -641,12 +638,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         th.remove_duplicates();
         th.sort_by_sortkey();
         {
-            let mut tmp_pli = Pipeline::new();
-            tmp_pli.long_target = true;
-            configure_thresholds(&mut tmp_pli, &args);
-            if let Some(cutoff) = bit_cutoff {
-                tmp_pli.use_bit_cutoffs = cutoff;
-            }
+            let tmp_pli = base_pli.worker();
             th.threshold(&tmp_pli, evalue_scale, evalue_scale);
         }
 
@@ -702,9 +694,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             th.nreported as u64,
             pos_output,
             &stats,
-            if args.max { 0.3 } else { args.f1 },
-            if args.max { 1.0 } else { args.f2 },
-            if args.max { 1.0 } else { args.f3 },
+            base_pli.f1,
+            base_pli.f2,
+            base_pli.f3,
         );
         writeln!(out, "//").unwrap();
 
@@ -1174,29 +1166,36 @@ fn nucleotide_alphabet_from_hmms(hmms: &[hmmer_pure_rs::Hmm]) -> Result<Alphabet
     }
 }
 
-fn selected_bit_cutoff(args: &Args) -> Option<BitCutoff> {
-    if args.cut_ga {
-        Some(BitCutoff::GA)
+/// Pipeline options from the nhmmscan command line (C: the `go` options read by
+/// `p7_pipeline_Create`).
+fn pipeline_options(args: &Args) -> PipelineOptions {
+    let mut opts = PipelineOptions::nhmmscan();
+    opts.report = match args.score_threshold {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(args.e_value),
+    };
+    opts.include = match args.inc_t {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(args.inc_e),
+    };
+    opts.model_cutoff = if args.cut_ga {
+        Some(ModelCutoff::Gathering)
     } else if args.cut_tc {
-        Some(BitCutoff::TC)
+        Some(ModelCutoff::Trusted)
     } else if args.cut_nc {
-        Some(BitCutoff::NC)
+        Some(ModelCutoff::Noise)
     } else {
         None
-    }
-}
-
-fn configure_thresholds(pli: &mut Pipeline, args: &Args) {
-    pli.e_value_threshold = args.e_value;
-    pli.inc_e = args.inc_e;
-    if let Some(t) = args.score_threshold {
-        pli.t = Some(t);
-        pli.by_e = false;
-    }
-    if let Some(t) = args.inc_t {
-        pli.inc_t = Some(t);
-        pli.inc_by_e = false;
-    }
+    };
+    opts.f1 = args.f1;
+    opts.f2 = args.f2;
+    opts.f3 = args.f3;
+    opts.max_sensitivity = args.max;
+    opts.bias_filter = !args.nobias;
+    opts.null2 = !args.nonull2;
+    opts.seed = args.seed;
+    opts.bias_windows = [args.b1, args.b2, args.b3];
+    opts
 }
 
 fn convert_crick_hits_to_forward(hits: &mut [hmmer_pure_rs::tophits::Hit], n: usize) {
@@ -1223,6 +1222,14 @@ fn convert_crick_hits_to_forward(hits: &mut [hmmer_pure_rs::tophits::Hit], n: us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no options given, the command's pipeline options must equal the
+    /// library defaults for this command (REFACTOR_PLAN.md principle 9).
+    #[test]
+    fn nhmmscan_default_pipeline_options_match_library_defaults() {
+        let args = Args::try_parse_from(["nhmmscan", "db.hmm", "q.fa"]).unwrap();
+        assert_eq!(pipeline_options(&args), PipelineOptions::nhmmscan());
+    }
     use hmmer_pure_rs::alphabet::AlphabetType;
     use hmmer_pure_rs::Hmm;
 
@@ -1283,7 +1290,7 @@ mod tests {
 
         let args =
             Args::try_parse_from(["nhmmscan", "--cut_ga", "models.hmm", "queries.fa"]).unwrap();
-        assert_eq!(selected_bit_cutoff(&args), Some(BitCutoff::GA));
+        assert_eq!(pipeline_options(&args).model_cutoff, Some(ModelCutoff::Gathering));
 
         assert!(
             Args::try_parse_from(["nhmmscan", "--domZ", "1", "models.hmm", "queries.fa"]).is_err()

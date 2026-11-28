@@ -29,7 +29,7 @@ use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::{fmt_evalue, fmt_g, fmt_g3};
-use hmmer_pure_rs::pipeline::Pipeline;
+use hmmer_pure_rs::pipeline::{ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::prior::PriorStrategy;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence};
@@ -1369,56 +1369,18 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
         let om = OProfile::convert(&gm);
 
-        let mut pli = Pipeline::new();
+        // C nhmmer.c:1018 creates the pipeline in long-target mode. This
+        // top-level pipeline only carries thresholds and counters (the
+        // per-window pipelines run in long-target mode), so it is created with
+        // long_target = false, as before. F1 is resolved below, after the
+        // target DB is read: per C nhmmer.c:1020-1029 it is 0.03 (FM-index) /
+        // 0.02 (FASTA) unless --F1 is given, and --max (exclusive with --F1)
+        // never raises it.
+        let mut pli = Pipeline::from_options(&pipeline_options(&args), false);
         pli.new_model(&gm);
-        // F1 is resolved below, after the target DB is read (it depends on
-        // FM-index vs FASTA and on whether --F1 was given). Per C
-        // `nhmmer.c:1020-1029`, when --F1 is not on the command line F1 = 0.03
-        // (FM-index) / 0.02 (FASTA); and `--max` is mutually exclusive with
-        // `--F1`, so `--max` never raises F1 to 0.3 — it only forces F2=F3=1.0.
-        let effective_f2 = if args.max { 1.0 } else { args.f2 };
-        let effective_f3 = if args.max { 1.0 } else { args.f3 };
-        let effective_nobias = args.max || args.nobias;
-
-        pli.f2 = effective_f2;
-        pli.f3 = effective_f3;
-        pli.e_value_threshold = args.e_value;
-        pli.inc_e = args.inc_e;
-        pli.do_max = args.max;
-        pli.seed = args.seed;
-        if effective_nobias {
-            pli.do_biasfilter = false;
-        }
-        if args.nonull2 {
-            pli.do_null2 = false;
-        }
-
-        if let Some(t) = args.score_threshold {
-            pli.t = Some(t);
-            pli.by_e = false;
-        }
-        if let Some(t) = args.inc_t {
-            pli.inc_t = Some(t);
-            pli.inc_by_e = false;
-        }
-
-        // Model-specific cutoffs
-        if args.cut_ga {
-            pli.use_bit_cutoffs = hmmer_pure_rs::pipeline::BitCutoff::GA;
-        } else if args.cut_tc {
-            pli.use_bit_cutoffs = hmmer_pure_rs::pipeline::BitCutoff::TC;
-        } else if args.cut_nc {
-            pli.use_bit_cutoffs = hmmer_pure_rs::pipeline::BitCutoff::NC;
-        }
         if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
             eprintln!("Error: {} for model {}", e, hmm.name);
             std::process::exit(1);
-        }
-
-        // Database size override (nhmmer uses Megabases)
-        if let Some(z) = args.z_value {
-            pli.z = z * 1_000_000.0; // convert Mb to bases
-            pli.z_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
         }
 
         writeln!(out, "Query:       {}  [M={}]", hmm.name, hmm.m).unwrap();
@@ -1470,12 +1432,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             0.02
         };
         pli.f1 = f1;
-        let f2 = effective_f2;
-        let f3 = effective_f3;
-        let do_max = args.max;
-        let nobias = effective_nobias;
-        let nonull2 = args.nonull2;
-        let seed = args.seed;
+        let f2 = pli.f2;
+        let f3 = pli.f3;
+        let do_max = pli.do_max;
+        let nobias = !pli.do_biasfilter;
+        let nonull2 = !pli.do_null2;
+        let seed = pli.seed;
         let bias_windows = NhmmerBiasWindowLengths {
             b1: args.b1,
             b2: args.b2,
@@ -6856,6 +6818,41 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// beta, and only a model that still carries the -1 sentinel is computed at the
 /// default tail mass. A model that already has a window length — from
 /// `p7_SingleBuilder()` or from a file's `MAXL` — keeps it.
+/// Pipeline options from the nhmmer command line (C: the `go` options read by
+/// `p7_pipeline_Create`). `-Z` is given in megabases. The hidden `--domE`,
+/// `--domT`, `--incdomE`, `--incdomT` and `--domZ` options are accepted for
+/// C compatibility but do not affect nhmmer output, so they are not used.
+fn pipeline_options(args: &Args) -> PipelineOptions {
+    let mut opts = PipelineOptions::nhmmer();
+    opts.report = match args.score_threshold {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(args.e_value),
+    };
+    opts.include = match args.inc_t {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(args.inc_e),
+    };
+    opts.model_cutoff = if args.cut_ga {
+        Some(ModelCutoff::Gathering)
+    } else if args.cut_tc {
+        Some(ModelCutoff::Trusted)
+    } else if args.cut_nc {
+        Some(ModelCutoff::Noise)
+    } else {
+        None
+    };
+    opts.database_size = args.z_value.map(|mb| mb * 1_000_000.0);
+    opts.f1 = args.f1;
+    opts.f2 = args.f2;
+    opts.f3 = args.f3;
+    opts.max_sensitivity = args.max;
+    opts.bias_filter = !args.nobias;
+    opts.null2 = !args.nonull2;
+    opts.seed = args.seed;
+    opts.bias_windows = [args.b1, args.b2, args.b3];
+    opts
+}
+
 pub(crate) fn nhmmer_max_length(
     hmm: &hmmer_pure_rs::hmm::Hmm,
     w_length: Option<i32>,
@@ -6895,6 +6892,14 @@ impl Default for NhmmerBiasWindowLengths {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no options given, the command's pipeline options must equal the
+    /// library defaults for this command (REFACTOR_PLAN.md principle 9).
+    #[test]
+    fn nhmmer_default_pipeline_options_match_library_defaults() {
+        let args = Args::try_parse_from(["nhmmer", "q.hmm", "t.fa"]).unwrap();
+        assert_eq!(pipeline_options(&args), PipelineOptions::nhmmer());
+    }
 
     fn test_raw_fm_record(text: &[u8], freq_sa: usize, freq_cnt_b: usize) -> NhmmerFmRecord {
         test_raw_fm_record_with_target_text(text, text, freq_sa, freq_cnt_b)

@@ -11,7 +11,7 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::logsum;
-use hmmer_pure_rs::pipeline::Pipeline;
+use hmmer_pure_rs::pipeline::{ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::simd::oprofile::OProfile;
@@ -709,13 +709,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         let mut stats = PipelineStats::default();
         let mut total_residues: u64 = 0;
         let mut n_targets: u64 = 0;
-        let wants_alignment_file = args.ali_outfile.is_some();
-        let do_alignment = true;
-        let do_alignment_display = !args.noali || wants_alignment_file;
-        let effective_f1 = if args.max { 1.0 } else { args.f1 };
-        let effective_f2 = if args.max { 1.0 } else { args.f2 };
-        let effective_f3 = if args.max { 1.0 } else { args.f3 };
-        let effective_biasfilter = !(args.max || args.nobias);
+        // phmmer never loads model cutoffs (C phmmer.c:565 ignores the
+        // p7_pli_NewModelThresholds failure); see `pipeline_options`.
+        let mut base_pli = Pipeline::from_options(&pipeline_options(&args), false);
+        base_pli.new_model(&gm);
         {
             let mut sqf = open_sequence_file(&args.seqdb, &abc, args.tformat.as_deref())
                 .unwrap_or_else(|e| {
@@ -748,19 +745,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 let mut lb = local_bg.clone();
                 let mut lgm = gm.clone();
                 let mut lom = om.clone();
-                let mut lpli = Pipeline::new();
-                lpli.f1 = effective_f1;
-                lpli.f2 = effective_f2;
-                lpli.f3 = effective_f3;
-                lpli.do_max = args.max;
-                lpli.do_biasfilter = effective_biasfilter;
-                lpli.do_null2 = !args.nonull2;
-                lpli.do_alignment = do_alignment;
-                lpli.do_alignment_display = do_alignment_display;
-                lpli.seed = args.seed;
-                lpli.new_model(&lgm);
-                configure_thresholds(&mut lpli, &args);
-                configure_search_spaces(&mut lpli, &args);
+                let mut lpli = base_pli.worker();
 
                 let mut sq = Sequence::new();
                 while sqf.read(&mut sq).unwrap_or_else(|e| {
@@ -792,10 +777,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     // Reset per-target pipeline counters; the scratch matrices
                     // inside `lpli` are kept and grown as needed.
                     lpli.n_targets = n_targets.saturating_sub(1);
-                    lpli.n_past_msv = 0;
-                    lpli.n_past_bias = 0;
-                    lpli.n_past_vit = 0;
-                    lpli.n_past_fwd = 0;
+                    lpli.reset_counts();
                     lb.set_length(sq.n);
 
                     let mut lth = TopHits::new();
@@ -822,14 +804,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 let shared_om = Arc::new(om.clone());
                 let shared_bg = Arc::new(local_bg.clone());
 
-                let f1 = effective_f1;
-                let f2 = effective_f2;
-                let f3 = effective_f3;
-                let do_max = args.max;
-                let do_biasfilter = effective_biasfilter;
-                let do_null2 = !args.nonull2;
-                let seed = args.seed;
-                let cli_args = &args;
 
                 let mut sq = Sequence::new();
                 let mut batch: Vec<(u64, Sequence)> = Vec::with_capacity(TARGET_BATCH_SIZE);
@@ -883,19 +857,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                                 let local_bg = (*shared_bg).clone();
                                 let local_gm = (*shared_gm).clone();
                                 let local_om = (*shared_om).clone();
-                                let mut local_pli = Pipeline::new();
-                                local_pli.f1 = f1;
-                                local_pli.f2 = f2;
-                                local_pli.f3 = f3;
-                                local_pli.do_max = do_max;
-                                local_pli.do_biasfilter = do_biasfilter;
-                                local_pli.do_null2 = do_null2;
-                                local_pli.do_alignment = do_alignment;
-                                local_pli.do_alignment_display = do_alignment_display;
-                                local_pli.seed = seed;
-                                local_pli.new_model(&local_gm);
-                                configure_thresholds(&mut local_pli, cli_args);
-                                configure_search_spaces(&mut local_pli, cli_args);
+                                let local_pli = base_pli.worker();
                                 (local_bg, local_gm, local_om, local_pli)
                             },
                             |(local_bg, local_gm, local_om, local_pli), (target_idx, sq)| {
@@ -903,10 +865,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                                 // scratch matrices inside `local_pli` are
                                 // kept and grown as needed.
                                 local_pli.n_targets = target_idx.saturating_sub(1);
-                                local_pli.n_past_msv = 0;
-                                local_pli.n_past_bias = 0;
-                                local_pli.n_past_vit = 0;
-                                local_pli.n_past_fwd = 0;
+                                local_pli.reset_counts();
                                 local_bg.set_length(sq.n);
 
                                 let mut local_th = TopHits::new();
@@ -958,13 +917,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         let z = args.z_value.unwrap_or(n_targets as f64);
         th.sort_by_sortkey();
         {
-            let tmp_pli = threshold_pipeline_for_output(
-                &args,
-                effective_f1,
-                effective_f2,
-                effective_f3,
-                effective_biasfilter,
-            );
+            let tmp_pli = base_pli.worker();
             th.threshold(&tmp_pli, z, z);
             let domz = args.domz_value.unwrap_or(th.nreported as f64);
             if domz != z {
@@ -972,13 +925,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             }
         }
         let domz = args.domz_value.unwrap_or(th.nreported as f64);
-        let output_pli = threshold_pipeline_for_output(
-            &args,
-            effective_f1,
-            effective_f2,
-            effective_f3,
-            effective_biasfilter,
-        );
+        let output_pli = base_pli.worker();
 
         crate::subcmd::hmmsearch::write_standard_stdout_tables(
             &mut out,
@@ -1005,9 +952,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             args.z_value.is_some(),
             args.domz_value.is_some(),
             &stats,
-            effective_f1,
-            effective_f2,
-            effective_f3,
+            base_pli.f1,
+            base_pli.f2,
+            base_pli.f3,
         );
         writeln!(out, "//").unwrap();
 
@@ -1304,86 +1251,46 @@ fn count_query_sequences(path: &std::path::Path, abc: &Alphabet) -> usize {
     count
 }
 
-fn configure_thresholds(pli: &mut Pipeline, args: &Args) {
-    pli.e_value_threshold = args.e_value;
-    pli.dom_e_value_threshold = args.dom_e;
-    pli.inc_e = args.inc_e;
-    pli.inc_dome = args.inc_dome;
-    if let Some(t) = args.score_threshold {
-        pli.t = Some(t);
-        pli.by_e = false;
-    }
-    if let Some(t) = args.dom_t {
-        pli.dom_t = Some(t);
-        pli.dom_by_e = false;
-    }
-    if let Some(t) = args.inc_t {
-        pli.inc_t = Some(t);
-        pli.inc_by_e = false;
-    }
-    if let Some(t) = args.inc_dom_t {
-        pli.inc_dom_t = Some(t);
-        pli.incdom_by_e = false;
-    }
-    // Model-specific thresholding (--cut_ga/--cut_tc/--cut_nc) is unused in phmmer:
-    // the query model is built from a single sequence and never carries GA/TC/NC
-    // cutoffs. C (hmmer/src/phmmer.c) still configures the pipeline for these
-    // options (p7_pipeline.c:293-316): it sets by_E=FALSE and T=incT=domT=incdomT=0.0
-    // and use_bit_cutoffs=p7H_*, then calls p7_pli_NewModel() WITHOUT checking its
-    // return status (phmmer.c:565). The subsequent p7_pli_NewModelThresholds() fails
-    // silently with eslEINVAL ("bit thresholds unavailable"), leaving T at 0.0, so the
-    // effective behavior is "report/include by score >= 0.0". We replicate that exactly
-    // here, and (unlike hmmsearch/hmmscan) phmmer never calls new_model_thresholds().
-    let cutoff = if args.cut_ga {
-        Some(hmmer_pure_rs::pipeline::BitCutoff::GA)
+/// Pipeline options from the phmmer command line (C: the `go` options read by
+/// `p7_pipeline_Create`).
+///
+/// `--cut_ga/--cut_tc/--cut_nc` are accepted but useless here: the query model
+/// is built from a single sequence and never carries GA/TC/NC cutoffs. C still
+/// configures the pipeline for them (p7_pipeline.c:293-316: by_E = FALSE,
+/// T = domT = incT = incdomT = 0.0) and phmmer ignores the failing
+/// p7_pli_NewModelThresholds (phmmer.c:565), so the effect is "report and
+/// include by score >= 0". `Pipeline::from_options` sets exactly that state,
+/// and phmmer never calls `new_model_thresholds`.
+fn pipeline_options(args: &Args) -> PipelineOptions {
+    let threshold = |bits: Option<f64>, evalue: f64| match bits {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(evalue),
+    };
+    let mut opts = PipelineOptions::phmmer();
+    opts.report = threshold(args.score_threshold, args.e_value);
+    opts.domain_report = threshold(args.dom_t, args.dom_e);
+    opts.include = threshold(args.inc_t, args.inc_e);
+    opts.domain_include = threshold(args.inc_dom_t, args.inc_dome);
+    opts.model_cutoff = if args.cut_ga {
+        Some(ModelCutoff::Gathering)
     } else if args.cut_tc {
-        Some(hmmer_pure_rs::pipeline::BitCutoff::TC)
+        Some(ModelCutoff::Trusted)
     } else if args.cut_nc {
-        Some(hmmer_pure_rs::pipeline::BitCutoff::NC)
+        Some(ModelCutoff::Noise)
     } else {
         None
     };
-    if let Some(bc) = cutoff {
-        pli.use_bit_cutoffs = bc;
-        pli.by_e = false;
-        pli.dom_by_e = false;
-        pli.inc_by_e = false;
-        pli.incdom_by_e = false;
-        pli.t = Some(0.0);
-        pli.dom_t = Some(0.0);
-        pli.inc_t = Some(0.0);
-        pli.inc_dom_t = Some(0.0);
-    }
-}
-
-fn configure_search_spaces(pli: &mut Pipeline, args: &Args) {
-    if let Some(z) = args.z_value {
-        pli.z = z;
-        pli.z_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-    }
-    if let Some(domz) = args.domz_value {
-        pli.domz = domz;
-        pli.domz_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-    }
-}
-
-fn threshold_pipeline_for_output(
-    args: &Args,
-    effective_f1: f64,
-    effective_f2: f64,
-    effective_f3: f64,
-    effective_biasfilter: bool,
-) -> Pipeline {
-    let mut pli = Pipeline::new();
-    configure_thresholds(&mut pli, args);
-    configure_search_spaces(&mut pli, args);
-    pli.f1 = effective_f1;
-    pli.f2 = effective_f2;
-    pli.f3 = effective_f3;
-    pli.do_max = args.max;
-    pli.do_biasfilter = effective_biasfilter;
-    pli.do_null2 = !args.nonull2;
-    pli
+    opts.database_size = args.z_value;
+    opts.domain_database_size = args.domz_value;
+    opts.f1 = args.f1;
+    opts.f2 = args.f2;
+    opts.f3 = args.f3;
+    opts.max_sensitivity = args.max;
+    opts.bias_filter = !args.nobias;
+    opts.null2 = !args.nonull2;
+    opts.seed = args.seed;
+    opts.alignment_display = !args.noali || args.ali_outfile.is_some();
+    opts
 }
 
 fn validate_sequence_format(label: &str, format: Option<&str>) {
@@ -1519,6 +1426,14 @@ fn write_pipeline_stats<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no options given, the command's pipeline options must equal the
+    /// library defaults for this command (REFACTOR_PLAN.md principle 9).
+    #[test]
+    fn phmmer_default_pipeline_options_match_library_defaults() {
+        let args = Args::try_parse_from(["phmmer", "q.fa", "t.fa"]).unwrap();
+        assert_eq!(pipeline_options(&args), PipelineOptions::phmmer());
+    }
 
     #[test]
     fn phmmer_parses_single_sequence_calibration_options() {

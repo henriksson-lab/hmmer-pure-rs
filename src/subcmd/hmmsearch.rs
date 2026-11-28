@@ -13,7 +13,7 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::output::{fmt_bias, fmt_fixed1, fmt_fixed2, fmt_score, fmt_width5_1};
-use hmmer_pure_rs::pipeline::Pipeline;
+use hmmer_pure_rs::pipeline::{ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::simd::oprofile::OProfile;
@@ -276,20 +276,38 @@ fn parse_positive_usize(s: &str) -> Result<usize, String> {
     }
 }
 
-fn copy_reporting_thresholds(dst: &mut Pipeline, src: &Pipeline) {
-    dst.e_value_threshold = src.e_value_threshold;
-    dst.dom_e_value_threshold = src.dom_e_value_threshold;
-    dst.inc_e = src.inc_e;
-    dst.inc_dome = src.inc_dome;
-    dst.t = src.t;
-    dst.dom_t = src.dom_t;
-    dst.inc_t = src.inc_t;
-    dst.inc_dom_t = src.inc_dom_t;
-    dst.by_e = src.by_e;
-    dst.dom_by_e = src.dom_by_e;
-    dst.inc_by_e = src.inc_by_e;
-    dst.incdom_by_e = src.incdom_by_e;
-    dst.use_bit_cutoffs = src.use_bit_cutoffs;
+/// Pipeline options from the hmmsearch command line (C: the `go` options read
+/// by `p7_pipeline_Create`).
+fn pipeline_options(args: &Args) -> PipelineOptions {
+    let threshold = |bits: Option<f64>, evalue: f64| match bits {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(evalue),
+    };
+    let mut opts = PipelineOptions::hmmsearch();
+    opts.report = threshold(args.score_threshold, args.e_value);
+    opts.domain_report = threshold(args.dom_t, args.dom_e);
+    opts.include = threshold(args.inc_t, args.inc_e);
+    opts.domain_include = threshold(args.inc_dom_t, args.inc_dome);
+    opts.model_cutoff = if args.cut_ga {
+        Some(ModelCutoff::Gathering)
+    } else if args.cut_tc {
+        Some(ModelCutoff::Trusted)
+    } else if args.cut_nc {
+        Some(ModelCutoff::Noise)
+    } else {
+        None
+    };
+    opts.database_size = args.z_value;
+    opts.domain_database_size = args.domz_value;
+    opts.f1 = args.f1;
+    opts.f2 = args.f2;
+    opts.f3 = args.f3;
+    opts.max_sensitivity = args.max;
+    opts.bias_filter = !args.nobias;
+    opts.null2 = !args.nonull2;
+    opts.seed = args.seed;
+    opts.alignment_display = !args.noali || args.ali_outfile.is_some();
+    opts
 }
 
 /// Entry point for `hmmsearch`: search profile(s) against a sequence database.
@@ -478,86 +496,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
         let om = OProfile::convert(&gm);
 
-        let mut pli = Pipeline::new();
+        let mut pli = Pipeline::from_options(&pipeline_options(&args), false);
         pli.new_model(&gm);
-
-        let effective_f1 = if args.max { 1.0 } else { args.f1 };
-        let effective_f2 = if args.max { 1.0 } else { args.f2 };
-        let effective_f3 = if args.max { 1.0 } else { args.f3 };
-        let effective_nobias = args.max || args.nobias;
-
-        // Filter thresholds
-        pli.f1 = effective_f1;
-        pli.f2 = effective_f2;
-        pli.f3 = effective_f3;
-        pli.do_max = args.max;
-        if effective_nobias {
-            pli.do_biasfilter = false;
-        }
-        if args.nonull2 {
-            pli.do_null2 = false;
-        }
-        pli.seed = args.seed;
-
-        // Reporting thresholds
-        pli.e_value_threshold = args.e_value;
-        pli.dom_e_value_threshold = args.dom_e;
-        pli.inc_e = args.inc_e;
-        pli.inc_dome = args.inc_dome;
-
-        // Score-based thresholds (override E-value based)
-        if let Some(t) = args.score_threshold {
-            pli.t = Some(t);
-            pli.by_e = false;
-        }
-        if let Some(t) = args.dom_t {
-            pli.dom_t = Some(t);
-            pli.dom_by_e = false;
-        }
-        if let Some(t) = args.inc_t {
-            pli.inc_t = Some(t);
-            pli.inc_by_e = false;
-        }
-        if let Some(t) = args.inc_dom_t {
-            pli.inc_dom_t = Some(t);
-            pli.incdom_by_e = false;
-        }
-
-        // Model-specific cutoffs (override both E-value and score thresholds)
-        if args.cut_ga {
-            pli.use_bit_cutoffs = hmmer_pure_rs::pipeline::BitCutoff::GA;
-        } else if args.cut_tc {
-            pli.use_bit_cutoffs = hmmer_pure_rs::pipeline::BitCutoff::TC;
-        } else if args.cut_nc {
-            pli.use_bit_cutoffs = hmmer_pure_rs::pipeline::BitCutoff::NC;
-        }
         if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
             eprintln!("Error: {} for model {}", e, hmm.name);
             std::process::exit(1);
         }
 
-        // Database size overrides
-        if let Some(z) = args.z_value {
-            pli.z = z;
-            pli.z_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-        }
-        if let Some(dz) = args.domz_value {
-            pli.domz = dz;
-            pli.domz_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-        }
-
         // Score sequences. For --cpu 0/1, stream the target database like C
         // HMMER instead of cloning the entire sequence set before scoring.
-        let f1 = effective_f1;
-        let f2 = effective_f2;
-        let f3 = effective_f3;
-        let do_max = args.max;
-        let nobias = effective_nobias;
-        let nonull2 = args.nonull2;
-        let seed = args.seed;
-        let wants_alignment_file = args.ali_outfile.is_some();
-        let do_alignment = true;
-        let do_alignment_display = !args.noali || wants_alignment_file;
         let mut total_residues: u64 = 0;
         let mut n_targets: u64 = 0;
 
@@ -581,35 +528,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             let mut local_bg = bg.clone();
             let mut local_gm = gm.clone();
             let mut local_om = om.clone();
-            let mut local_pli = Pipeline::new();
-            local_pli.new_model(&local_gm);
-            copy_reporting_thresholds(&mut local_pli, &pli);
-            if local_pli.use_bit_cutoffs != hmmer_pure_rs::pipeline::BitCutoff::None {
-                local_pli
-                    .new_model_thresholds(&hmm.cutoff)
-                    .unwrap_or_else(|e| {
-                        eprintln!("Error: {} for model {}", e, hmm.name);
-                        std::process::exit(1);
-                    });
-            }
-            local_pli.f1 = f1;
-            local_pli.f2 = f2;
-            local_pli.f3 = f3;
-            local_pli.do_max = do_max;
-            if nobias {
-                local_pli.do_biasfilter = false;
-            }
-            if nonull2 {
-                local_pli.do_null2 = false;
-            }
-            local_pli.do_alignment = do_alignment;
-            local_pli.do_alignment_display = do_alignment_display;
-            local_pli.seed = seed;
-            local_pli.z = pli.z;
-            local_pli.z_setby = pli.z_setby;
-            local_pli.domz = pli.domz;
-            local_pli.domz_setby = pli.domz_setby;
-
+            let mut local_pli = pli.worker();
             let mut sqf = open_target_seq_file(&args.seqdb, &abc, args.tformat.as_deref())
                 .unwrap_or_else(|e| {
                     eprintln!("Error opening sequence file: {}", e);
@@ -659,10 +578,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 n_targets += 1;
 
                 local_pli.n_targets = n_targets.saturating_sub(1);
-                local_pli.n_past_msv = 0;
-                local_pli.n_past_bias = 0;
-                local_pli.n_past_vit = 0;
-                local_pli.n_past_fwd = 0;
                 local_bg.set_length(sq.n);
 
                 let mut local_th = TopHits::new();
@@ -676,12 +591,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 ) {
                     th.hits.extend(local_th.hits.into_iter());
                 }
-                pli.n_past_msv += local_pli.n_past_msv;
-                pli.n_past_bias += local_pli.n_past_bias;
-                pli.n_past_vit += local_pli.n_past_vit;
-                pli.n_past_fwd += local_pli.n_past_fwd;
                 sq.reuse();
             }
+            pli.merge_counts(&local_pli);
         } else {
             use rayon::prelude::*;
             use std::sync::Arc;
@@ -758,43 +670,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         || {
                             hmmer_pure_rs::util::simd_env::init();
                             let local_gm = (*shared_gm).clone();
-                            let mut local_pli = Pipeline::new();
-                            local_pli.new_model(&local_gm);
-                            copy_reporting_thresholds(&mut local_pli, &pli);
-                            if local_pli.use_bit_cutoffs != hmmer_pure_rs::pipeline::BitCutoff::None
-                            {
-                                local_pli
-                                    .new_model_thresholds(&hmm.cutoff)
-                                    .unwrap_or_else(|e| {
-                                        eprintln!("Error: {} for model {}", e, hmm.name);
-                                        std::process::exit(1);
-                                    });
-                            }
-                            local_pli.f1 = f1;
-                            local_pli.f2 = f2;
-                            local_pli.f3 = f3;
-                            local_pli.do_max = do_max;
-                            if nobias {
-                                local_pli.do_biasfilter = false;
-                            }
-                            if nonull2 {
-                                local_pli.do_null2 = false;
-                            }
-                            local_pli.do_alignment = do_alignment;
-                            local_pli.do_alignment_display = do_alignment_display;
-                            local_pli.seed = seed;
-                            local_pli.z = pli.z;
-                            local_pli.z_setby = pli.z_setby;
-                            local_pli.domz = pli.domz;
-                            local_pli.domz_setby = pli.domz_setby;
+                            let local_pli = pli.worker();
                             (bg.clone(), local_gm, (*shared_om).clone(), local_pli)
                         },
                         |(local_bg, local_gm, local_om, local_pli), (target_idx, sq)| {
                             local_pli.n_targets = target_idx.saturating_sub(1);
-                            local_pli.n_past_msv = 0;
-                            local_pli.n_past_bias = 0;
-                            local_pli.n_past_vit = 0;
-                            local_pli.n_past_fwd = 0;
+                            local_pli.reset_counts();
 
                             local_bg.set_length(sq.n);
 
@@ -2472,6 +2353,14 @@ pub(crate) fn open_restricted_target_seq_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no options given, the command's pipeline options must equal the
+    /// library defaults for this command (REFACTOR_PLAN.md principle 9).
+    #[test]
+    fn hmmsearch_default_pipeline_options_match_library_defaults() {
+        let args = Args::try_parse_from(["hmmsearch", "q.hmm", "t.fa"]).unwrap();
+        assert_eq!(pipeline_options(&args), PipelineOptions::hmmsearch());
+    }
     use hmmer_pure_rs::tophits::{P7_IS_INCLUDED, P7_IS_REPORTED};
 
     fn domain(bitscore: f32, reported: bool) -> Domain {

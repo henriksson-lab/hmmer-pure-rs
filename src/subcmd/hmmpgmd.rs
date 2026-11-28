@@ -18,7 +18,7 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::hmm::{Hmm, P7H_CA, P7H_CONS, P7H_CS, P7H_MAP, P7H_MMASK, P7H_RF};
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
-use hmmer_pure_rs::pipeline::{BitCutoff, Pipeline};
+use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::seqmodel;
 use hmmer_pure_rs::sequence::{self, Sequence};
@@ -762,8 +762,7 @@ fn score_hmmdb_sequence_model(
         taxid: -1,
     };
 
-    let mut pli = Pipeline::new();
-    configure_hmmpgmd_pipeline(&mut pli, options, &db.hmms[index])?;
+    let mut pli = hmmpgmd_pipeline(options, &db.hmms[index])?;
     pli.new_model(&local_gm);
     let mut th = TopHits::new();
     if !pli.run(
@@ -916,8 +915,7 @@ fn score_seqdb_target(
     let mut local_bg = model_bg.clone();
     let mut local_gm = gm.clone();
     let mut local_om = om.clone();
-    let mut pli = Pipeline::new();
-    configure_hmmpgmd_pipeline(&mut pli, options, hmm)?;
+    let mut pli = hmmpgmd_pipeline(options, hmm)?;
     pli.new_model(&local_gm);
     local_bg.set_length(target.n);
 
@@ -961,44 +959,41 @@ fn flatten_search_results(
     Ok(results)
 }
 
-fn configure_hmmpgmd_pipeline(
-    pli: &mut Pipeline,
-    options: &SearchOptions,
-    hmm: &Hmm,
-) -> Result<(), String> {
-    pli.e_value_threshold = options.e_value_threshold;
-    pli.dom_e_value_threshold = options.dom_e_value_threshold;
-    pli.inc_e = options.inc_e;
-    pli.inc_dome = options.inc_dome;
-    pli.f1 = if options.max { 1.0 } else { options.f1 };
-    pli.f2 = if options.max { 1.0 } else { options.f2 };
-    pli.f3 = if options.max { 1.0 } else { options.f3 };
-    pli.do_max = options.max;
-    pli.do_biasfilter = !(options.max || options.nobias);
-    pli.do_null2 = !options.nonull2;
+/// The search options of one hmmpgmd request as pipeline options (C: the
+/// request's `go` options read by `p7_pipeline_Create` in the daemon worker).
+fn hmmpgmd_pipeline_options(options: &SearchOptions) -> PipelineOptions {
+    let threshold = |bits: Option<f64>, evalue: f64| match bits {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(evalue),
+    };
+    let mut opts = PipelineOptions::hmmsearch();
+    opts.report = threshold(options.t, options.e_value_threshold);
+    opts.domain_report = threshold(options.dom_t, options.dom_e_value_threshold);
+    opts.include = threshold(options.inc_t, options.inc_e);
+    opts.domain_include = threshold(options.inc_dom_t, options.inc_dome);
+    opts.model_cutoff = match options.bit_cutoff {
+        BitCutoff::None => None,
+        BitCutoff::GA => Some(ModelCutoff::Gathering),
+        BitCutoff::TC => Some(ModelCutoff::Trusted),
+        BitCutoff::NC => Some(ModelCutoff::Noise),
+    };
+    opts.f1 = options.f1;
+    opts.f2 = options.f2;
+    opts.f3 = options.f3;
+    opts.max_sensitivity = options.max;
+    opts.bias_filter = !options.nobias;
+    opts.null2 = !options.nonull2;
+    opts
+}
 
-    if let Some(t) = options.t {
-        pli.t = Some(t);
-        pli.by_e = false;
-    }
-    if let Some(t) = options.dom_t {
-        pli.dom_t = Some(t);
-        pli.dom_by_e = false;
-    }
-    if let Some(t) = options.inc_t {
-        pli.inc_t = Some(t);
-        pli.inc_by_e = false;
-    }
-    if let Some(t) = options.inc_dom_t {
-        pli.inc_dom_t = Some(t);
-        pli.incdom_by_e = false;
-    }
-
-    pli.use_bit_cutoffs = options.bit_cutoff;
+/// A pipeline for one request against `hmm`, with the model's cutoffs loaded
+/// when the request asks for them.
+fn hmmpgmd_pipeline(options: &SearchOptions, hmm: &Hmm) -> Result<Pipeline, String> {
+    let mut pli = Pipeline::from_options(&hmmpgmd_pipeline_options(options), false);
     if pli.use_bit_cutoffs != BitCutoff::None {
         pli.new_model_thresholds(&hmm.cutoff)?;
     }
-    Ok(())
+    Ok(pli)
 }
 
 fn db_index_is_in_ranges(index: usize, ranges: Option<&[DbRange]>) -> bool {

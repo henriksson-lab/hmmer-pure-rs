@@ -236,26 +236,27 @@ Groundwork tasks:
 
 ## Phase 1: library layer (mirrors C's library files)
 
-### 1a. `PipelineOptions`
-- [ ] **Define the struct.** One struct covering every pipeline option used by any command:
+### 1a. `PipelineOptions` — done 2026-11-28
+- [x] **Define the struct.** One struct covering every pipeline option used by any command:
   - reporting and inclusion thresholds as `Threshold::{Evalue(f64), Bits(f64)}`, for both sequences and domains;
   - `cutoff: Option<BitCutoff>`;
   - `f1/f2/f3`, `max`, `bias_filter`, `null2`;
   - `z/domz`, `seed`;
   - `alignment_display`;
   - `long_target`, `b1/b2/b3`.
-- [ ] **Single constructor.** `Pipeline::from_options(&opts, &Profile)` replaces:
+- [x] **Single constructor.** `Pipeline::from_options(&opts, long_target)` (1:1 port of the configuration part of `p7_pipeline_Create`) plus `Pipeline::worker()` for per-thread copies; replaces:
   - `configure_thresholds` / `configure_acceleration` in hmmscan;
   - phmmer `configure_thresholds` / `configure_search_spaces`;
   - jackhmmer `configure_pipeline`;
   - the hmmsearch inline setup (≈ :481-547);
   - nhmmer's inline setup;
   - hmmpgmd `configure_hmmpgmd_pipeline`.
-- [ ] **Cutoff errors.** A missing GA/TC/NC cutoff returns `Err` before any search, never a silent skip.
-- [ ] **Command defaults** live as constructors, e.g. `PipelineOptions::hmmsearch()` and `::nhmmer_fasta()` (F2 = 3e-3, F3 = 3e-5, F1 = 0.02) and `::nhmmer_fm()` (F1 = 0.03).
-- [ ] **Parity quirks to preserve:**
-  - nhmmscan `--max` sets F1 = 0.3;
-  - phmmer's hidden `--cut_*` behaviour.
+- [ ] **Cutoff errors.** A missing GA/TC/NC cutoff returns `Err` before any search, never a silent skip. (CLI behaviour unchanged so far; do this when `new_model_thresholds` moves to `HmmerError::MissingCutoff`.)
+- [x] **Command defaults** live as constructors (each CLI tested to produce exactly its constructor's value with no options; this caught jackhmmer's 0.001 inclusion thresholds), e.g. `PipelineOptions::hmmsearch()` and `::nhmmer_fasta()` (F2 = 3e-3, F3 = 3e-5, F1 = 0.02) and `::nhmmer_fm()` (F1 = 0.03).
+- [x] **Parity quirks to preserve:**
+  - nhmmscan `--max` sets F1 = 0.3 (`from_options(.., long_target = true)`, as C);
+  - nhmmer resets F1 to its method default after creation, also under `--max` (nhmmer.c:1020);
+  - phmmer's hidden `--cut_*` behaviour (`from_options` sets the four bit thresholds to 0.0, as C).
 
 ### 1b. Long-target pipeline and FM seeding out of `subcmd/nhmmer.rs`
 - [ ] **Move the long-target pipeline** into `src/longtarget.rs`:

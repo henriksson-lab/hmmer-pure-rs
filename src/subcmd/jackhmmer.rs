@@ -13,7 +13,7 @@ use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa::Msa;
-use hmmer_pure_rs::pipeline::Pipeline;
+use hmmer_pure_rs::pipeline::{Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::prior::PriorStrategy;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
@@ -471,6 +471,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .any(|arg| arg == "--Eft" || arg.starts_with("--Eft="));
     let args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
     let args = Args::parse_from(&args);
+    let pipeline_opts = pipeline_options(&args);
+    // Filter thresholds as the pipeline applies them, for the statistics block.
+    let filter_thresholds = Pipeline::from_options(&pipeline_opts, false);
     if args.cut_ga {
         println!("Failed to parse command line: jackhmmer does not accept a --cut-ga option");
         std::process::exit(1);
@@ -1019,11 +1022,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                                 let lb = local_bg.clone();
                                 let lgm = gm.clone();
                                 let lom = om.clone();
-                                let mut lpli = Pipeline::new();
-                                configure_pipeline(&mut lpli, &args);
-                                lpli.do_biasfilter = !args.nobias;
-                                lpli.do_null2 = !args.nonull2;
-                                lpli.seed = args.seed;
+                                let mut lpli = Pipeline::from_options(&pipeline_opts, false);
                                 lpli.new_model(&lgm);
                                 (lb, lgm, lom, lpli)
                             },
@@ -1034,10 +1033,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                                 // into `stats`). DP scratch / profile / oprofile / bg
                                 // are reused across all of this worker's targets.
                                 lpli.n_targets = target_idx.saturating_sub(1);
-                                lpli.n_past_msv = 0;
-                                lpli.n_past_bias = 0;
-                                lpli.n_past_vit = 0;
-                                lpli.n_past_fwd = 0;
+                                lpli.reset_counts();
 
                                 lb.set_length(sq.n);
 
@@ -1077,11 +1073,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             final_z = Some(z);
             th.sort_by_sortkey();
             {
-                let mut tmp_pli = Pipeline::new();
-                configure_pipeline(&mut tmp_pli, &args);
-                tmp_pli.do_biasfilter = !args.nobias;
-                tmp_pli.do_null2 = !args.nonull2;
-                tmp_pli.seed = args.seed;
+                let tmp_pli = Pipeline::from_options(&pipeline_opts, false);
                 th.threshold(&tmp_pli, z, z);
                 let domz = args.domz_value.unwrap_or(th.nreported as f64);
                 if domz != z {
@@ -1123,9 +1115,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 args.z_value.is_some(),
                 args.domz_value.is_some(),
                 &stats,
-                if args.max { 1.0 } else { args.f1 },
-                if args.max { 1.0 } else { args.f2 },
-                if args.max { 1.0 } else { args.f3 },
+                filter_thresholds.f1,
+                filter_thresholds.f2,
+                filter_thresholds.f3,
             );
             writeln!(out).unwrap();
             let new_included_names: Vec<String> = th
@@ -1840,45 +1832,41 @@ fn write_stockholm_msa_inner(
     writeln!(out, "//").unwrap();
 }
 
-fn configure_pipeline(pli: &mut Pipeline, args: &Args) {
-    pli.e_value_threshold = args.e_value;
-    pli.dom_e_value_threshold = args.dom_e;
-    pli.inc_e = args.inc_e;
-    pli.inc_dome = args.incdom_e;
-    pli.do_max = args.max;
-    pli.f1 = if args.max { 1.0 } else { args.f1 };
-    pli.f2 = if args.max { 1.0 } else { args.f2 };
-    pli.f3 = if args.max { 1.0 } else { args.f3 };
-    if let Some(z) = args.z_value {
-        pli.z = z;
-        pli.z_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-    }
-    if let Some(domz) = args.domz_value {
-        pli.domz = domz;
-        pli.domz_setby = hmmer_pure_rs::pipeline::ZSetBy::Option;
-    }
-
-    if let Some(t) = args.score_threshold {
-        pli.t = Some(t);
-        pli.by_e = false;
-    }
-    if let Some(t) = args.dom_t {
-        pli.dom_t = Some(t);
-        pli.dom_by_e = false;
-    }
-    if let Some(t) = args.inc_t {
-        pli.inc_t = Some(t);
-        pli.inc_by_e = false;
-    }
-    if let Some(t) = args.incdom_t {
-        pli.inc_dom_t = Some(t);
-        pli.incdom_by_e = false;
-    }
+/// Pipeline options from the jackhmmer command line (C: the `go` options read
+/// by `p7_pipeline_Create`). jackhmmer has no model-cutoff options.
+fn pipeline_options(args: &Args) -> PipelineOptions {
+    let threshold = |bits: Option<f64>, evalue: f64| match bits {
+        Some(t) => Threshold::Bits(t),
+        None => Threshold::Evalue(evalue),
+    };
+    let mut opts = PipelineOptions::jackhmmer();
+    opts.report = threshold(args.score_threshold, args.e_value);
+    opts.domain_report = threshold(args.dom_t, args.dom_e);
+    opts.include = threshold(args.inc_t, args.inc_e);
+    opts.domain_include = threshold(args.incdom_t, args.incdom_e);
+    opts.database_size = args.z_value;
+    opts.domain_database_size = args.domz_value;
+    opts.f1 = args.f1;
+    opts.f2 = args.f2;
+    opts.f3 = args.f3;
+    opts.max_sensitivity = args.max;
+    opts.bias_filter = !args.nobias;
+    opts.null2 = !args.nonull2;
+    opts.seed = args.seed;
+    opts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no options given, the command's pipeline options must equal the
+    /// library defaults for this command (REFACTOR_PLAN.md principle 9).
+    #[test]
+    fn jackhmmer_default_pipeline_options_match_library_defaults() {
+        let args = Args::try_parse_from(["jackhmmer", "q.fa", "t.fa"]).unwrap();
+        assert_eq!(pipeline_options(&args), PipelineOptions::jackhmmer());
+    }
 
     #[test]
     fn jackhmmer_parses_c_output_file_option() {
