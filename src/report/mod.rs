@@ -73,3 +73,22 @@ pub(crate) fn write_model_query_header<W: Write + ?Sized>(
     }
     Ok(())
 }
+
+/// The `Query:` lines for a query sequence (`[L=..]`), as phmmer, jackhmmer,
+/// hmmscan and nhmmscan print them.
+pub(crate) fn write_sequence_query_header<W: Write + ?Sized>(
+    out: &mut W,
+    name: &str,
+    len: usize,
+    acc: Option<&str>,
+    desc: Option<&str>,
+) -> io::Result<()> {
+    writeln!(out, "Query:       {name}  [L={len}]")?;
+    if let Some(acc) = acc.filter(|s| !s.is_empty()) {
+        writeln!(out, "Accession:   {acc}")?;
+    }
+    if let Some(desc) = desc.filter(|s| !s.is_empty()) {
+        writeln!(out, "Description: {desc}")?;
+    }
+    Ok(())
+}

@@ -1,83 +1,37 @@
 //! The `Searcher` API gives exactly what the `hmmsearch` command prints.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
 
+use std::path::Path;
+
+use common::{query_blocks, read_seqs as read_targets, root, run_cli, scratch, table_rows};
 use hmmer_pure_rs::alphabet::AlphabetType;
 use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::msa::{write_msa, MsaFormat};
 use hmmer_pure_rs::pipeline::{ModelCutoff, Threshold};
 use hmmer_pure_rs::report::ReportOptions;
-use hmmer_pure_rs::sequence::open_seq_file;
 use hmmer_pure_rs::{hmmfile, Alphabet, Hmm, SearchOptions, Searcher, Sequence};
-
-fn root() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
-fn scratch(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("hmmsearch_api_{name}"))
-}
-
-fn read_targets(path: &Path, abc: &Alphabet) -> Vec<Sequence> {
-    let mut file = open_seq_file(path, abc).unwrap();
-    let mut sq = Sequence::new();
-    let mut out = Vec::new();
-    while file.read(&mut sq).unwrap() {
-        out.push(sq.clone());
-    }
-    out
-}
 
 /// Run the CLI; return stdout and the contents of `--tblout`, `--domtblout`
 /// and `-A`.
 fn cli(tag: &str, opts: &[&str], hmm: &Path, seqs: &Path) -> [String; 4] {
-    let tbl = scratch(&format!("{tag}.tbl"));
-    let dom = scratch(&format!("{tag}.dom"));
-    let ali = scratch(&format!("{tag}.sto"));
-    let out = Command::new(env!("CARGO_BIN_EXE_hmmer"))
-        .arg("hmmsearch")
-        .args(opts)
-        .arg("--tblout")
-        .arg(&tbl)
-        .arg("--domtblout")
-        .arg(&dom)
-        .arg("-A")
-        .arg(&ali)
-        .arg(hmm)
-        .arg(seqs)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let tbl = scratch(&format!("hmmsearch_api_{tag}.tbl"));
+    let dom = scratch(&format!("hmmsearch_api_{tag}.dom"));
+    let ali = scratch(&format!("hmmsearch_api_{tag}.sto"));
+    let mut args: Vec<&std::ffi::OsStr> = opts.iter().map(|o| o.as_ref()).collect();
+    args.extend([
+        "--tblout".as_ref(),
+        tbl.as_os_str(),
+        "--domtblout".as_ref(),
+        dom.as_os_str(),
+        "-A".as_ref(),
+        ali.as_os_str(),
+        hmm.as_os_str(),
+        seqs.as_os_str(),
+    ]);
+    let stdout = run_cli("hmmsearch", &args);
     let read = |p: &Path| std::fs::read_to_string(p).unwrap();
-    [
-        String::from_utf8(out.stdout).unwrap(),
-        read(&tbl),
-        read(&dom),
-        read(&ali),
-    ]
-}
-
-/// The per-query blocks of a report: from the first `Query:` line to the
-/// end, minus the `-A` confirmation lines and the final `[ok]`.
-fn query_blocks(stdout: &str) -> String {
-    let start = stdout.find("Query:").unwrap();
-    stdout[start..]
-        .lines()
-        .filter(|l| !l.starts_with("# Alignment of") && !l.starts_with("# No hits satisfy"))
-        .filter(|l| *l != "[ok]")
-        .map(|l| format!("{l}\n"))
-        .collect()
-}
-
-/// Table rows without the provenance footer, which names files and dates.
-fn table_rows(table: &str) -> String {
-    let end = table.find("#\n# Program:").unwrap();
-    table[..end].to_string()
+    [stdout, read(&tbl), read(&dom), read(&ali)]
 }
 
 /// Search every model with the API; return report, tblout, domtblout and
@@ -128,7 +82,7 @@ fn pfam_models_with_gathering_cutoffs_match_cli() {
     for name in ["Globin_pfam.hmm", "zf_C2H2_pfam.hmm", "Pkinase_pfam.hmm"] {
         models.extend(hmmfile::read_hmm_file_auto(&root().join("test_data").join(name)).unwrap());
     }
-    let hmm_path = scratch("pfam3.hmm");
+    let hmm_path = scratch("hmmsearch_api_pfam3.hmm");
     let mut text = String::new();
     for name in ["Globin_pfam.hmm", "zf_C2H2_pfam.hmm", "Pkinase_pfam.hmm"] {
         text.push_str(&std::fs::read_to_string(root().join("test_data").join(name)).unwrap());

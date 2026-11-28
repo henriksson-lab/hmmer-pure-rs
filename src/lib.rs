@@ -98,6 +98,7 @@ pub mod report;
 pub mod search;
 pub mod seqmodel;
 pub mod sequence;
+pub mod sequence_query;
 pub mod simd;
 pub mod spensemble;
 pub mod ssi;
@@ -119,6 +120,7 @@ pub use pipeline::Pipeline;
 pub use profile::{Profile, SearchMode};
 pub use search::{SearchOptions, SearchResults, SearchSession, SearchStats, Searcher};
 pub use sequence::Sequence;
+pub use sequence_query::{ScoreMatrixSource, SequenceModelBuilder, SequenceScoring};
 pub use simd::oprofile::OProfile;
 pub use tophits::TopHits;
 

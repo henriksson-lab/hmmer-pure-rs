@@ -8,7 +8,6 @@
 
 use std::io::Write;
 
-use crate::alphabet::Alphabet;
 use crate::output::{fmt_bias, fmt_fixed1, fmt_fixed2, fmt_score, fmt_width5_1};
 use crate::pipeline::Pipeline;
 use crate::tophits::{Domain, Hit, TopHits};
@@ -777,51 +776,6 @@ pub fn write_table_footer<W: Write + ?Sized>(f: &mut W, tail: &TableTail) -> std
     writeln!(f, "# Date:            {}", tail.date)?;
     writeln!(f, "# [ok]")?;
     Ok(())
-}
-
-/// Build and write the `-A` multiple alignment of all included domains.
-///
-/// Faithful port of the `-A` block in `hmmer/src/hmmsearch.c:554-572` and
-/// `hmmer/src/phmmer.c:620-638`: it calls `p7_tophits_Alignment(th, abc,
-/// NULL,NULL, 0, p7_ALL_CONSENSUS_COLS, &msa)` to assemble a real
-/// column-aligned MSA of every included domain (sequence names `name/from-to`,
-/// `#=GS DE [subseq from]` lines, `#=GC RF`, `#=GR PP`, all aligned to the model
-/// consensus columns), sets `#=GF ID/AC/DE/AU`, then writes Stockholm
-/// (`textw > 0`) or Pfam (`textw == 0`). Returns the number of sequences in the
-/// MSA when one was produced (so the caller can print the matching
-/// `# Alignment of N hits ... saved to:` line), or `None` if no hits satisfy
-/// the inclusion thresholds.
-///
-/// `name`/`acc`/`desc` are the per-tool GF annotation (hmmsearch: model
-/// name/acc/desc; phmmer: the model/query name plus optional query acc/desc),
-/// and `author` is e.g. `"hmmsearch (HMMER 3.4)"` / `"phmmer (HMMER 3.4)"`.
-///
-/// Reuses the same `tophits::included_alignment` + Stockholm writer that
-/// `jackhmmer` uses. As in C, `textw > 0` writes Stockholm in 200-column
-/// blocks and `--notextw` (`textw == 0`) writes one unwrapped Pfam block.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_ali_output<W: Write>(
-    f: &mut W,
-    abc: &Alphabet,
-    model_len: usize,
-    name: &str,
-    acc: Option<&str>,
-    desc: Option<&str>,
-    author: &str,
-    th: &TopHits,
-    textw: usize,
-) -> std::io::Result<Option<usize>> {
-    // p7_ALL_CONSENSUS_COLS (hmmsearch.c:559, phmmer.c:623).
-    let Some(mut msa) = crate::tophits::included_alignment(th, abc, model_len, None, true, name)
-    else {
-        return Ok(None);
-    };
-    msa.acc = acc.filter(|s| !s.is_empty()).map(|s| s.to_string());
-    msa.desc = desc.filter(|s| !s.is_empty()).map(|s| s.to_string());
-    msa.author = Some(author.to_string());
-    let nseq = msa.nseq;
-    crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)?;
-    Ok(Some(nseq))
 }
 
 #[inline]

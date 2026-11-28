@@ -309,8 +309,19 @@ Progress:
   loop is now `Searcher` + writers. `tests/hmmsearch_api.rs` checks report,
   tables and `-A` byte for byte against the CLI (tutorial globins; 3 Pfam
   models with `--cut_ga`), and thread/batch independence.
-  `examples/hmmsearch.rs`. Cost: +0.8% instructions single-threaded
-  (target validation), no wall-time change.
+  `examples/hmmsearch.rs`. Cost: +0.1% instructions single-threaded
+  (target validation, made branch-free in row 2), no wall-time change.
+- [x] Row 2 phmmer (2026-11-28). `sequence_query.rs`: `SequenceScoring { matrix:
+  ScoreMatrixSource::{Builtin, Matrix, File}, popen, pextend, calibration }`
+  (`protein()`, `nucleotide()`), `SequenceModelBuilder::new(alphabet, &scoring,
+  seed)` (C: builder + Load/SetScoreSystem) and `.build(&Sequence)` (C:
+  p7_SingleBuilder). `Searcher` now owns its model (no lifetime) and has
+  `Searcher::for_sequence(&query, &models, options)`: reports, tables and `-A`
+  then describe the query sequence as phmmer does; cutoffs are not loaded
+  (C ignores the failure). `SearchOptions::phmmer()`. The phmmer CLI loop uses
+  it. `tests/phmmer_api.rs` (byte-for-byte vs CLI, incl. `--mx`, `--popen`,
+  `--seed`, `--cpu 4`, two queries); `examples/phmmer.rs`. Output identical to
+  the baseline binary; +0.3% instructions.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

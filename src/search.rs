@@ -24,6 +24,7 @@ use crate::pipeline::{Pipeline, PipelineOptions, ZSetBy};
 use crate::profile::{hmm_average_match_composition, Profile, SearchMode};
 use crate::report::{self, ReportOptions};
 use crate::sequence::Sequence;
+use crate::sequence_query::SequenceModelBuilder;
 use crate::simd::oprofile::OProfile;
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::c_exp_f64;
@@ -58,6 +59,14 @@ impl Default for SearchOptions {
 }
 
 impl SearchOptions {
+    /// `phmmer` defaults (the same pipeline defaults as `hmmsearch`).
+    pub fn phmmer() -> Self {
+        Self {
+            pipeline: PipelineOptions::phmmer(),
+            ..Self::default()
+        }
+    }
+
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> HmmerResult<()> {
         self.pipeline.validate()?;
@@ -68,15 +77,55 @@ impl SearchOptions {
     }
 }
 
-/// Identifies the query in reports; copied from the model.
+/// Identifies the query in reports.
 #[derive(Debug, Clone)]
 struct QueryInfo {
+    /// Model name, accession, length and consensus structure, used in the
+    /// hit tables.
     name: String,
     acc: Option<String>,
     desc: Option<String>,
     m: usize,
     cs: Option<Vec<u8>>,
     abc_type: AlphabetType,
+    /// Set when the model was built from a query sequence (`phmmer`); the
+    /// report header, tables and `-A` alignment then describe the sequence.
+    sequence: Option<SequenceQueryInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct SequenceQueryInfo {
+    name: String,
+    acc: String,
+    desc: String,
+    len: usize,
+}
+
+impl QueryInfo {
+    fn from_hmm(hmm: &Hmm) -> Self {
+        Self {
+            name: hmm.name.clone(),
+            acc: hmm.acc.clone(),
+            desc: hmm.desc.clone(),
+            m: hmm.m,
+            cs: hmm.cs.clone(),
+            abc_type: hmm.abc_type,
+            sequence: None,
+        }
+    }
+
+    /// Name and accession for table rows (the query sequence's for phmmer).
+    fn table_name_acc(&self) -> (&str, Option<&str>) {
+        match &self.sequence {
+            Some(sq) => (&sq.name, Some(&sq.acc)),
+            None => (&self.name, self.acc.as_deref()),
+        }
+    }
+
+    /// Query length for `--domtblout` (`qlen`).
+    fn table_len(&self) -> usize {
+        self.sequence.as_ref().map_or(self.m, |sq| sq.len)
+    }
 }
 
 /// Prepared scoring state for one calibrated query model.
@@ -86,8 +135,9 @@ struct QueryInfo {
 /// borrows `hmm`, so the model cannot change while the searcher exists.
 /// Construction and scoring set HMMER's floating-point mode (flush subnormal
 /// numbers to zero) on the calling and worker threads, as the CLI does.
-pub struct Searcher<'h> {
-    hmm: &'h Hmm,
+pub struct Searcher {
+    hmm: Hmm,
+    query: QueryInfo,
     alphabet: Alphabet,
     background: Bg,
     profile: Profile,
@@ -99,9 +149,9 @@ pub struct Searcher<'h> {
     pool: Option<rayon::ThreadPool>,
 }
 
-impl<'h> Searcher<'h> {
+impl Searcher {
     /// Prepare a search with `hmmsearch` defaults.
-    pub fn new(hmm: &'h Hmm) -> HmmerResult<Self> {
+    pub fn new(hmm: &Hmm) -> HmmerResult<Self> {
         Self::with_options(hmm, SearchOptions::default())
     }
 
@@ -115,7 +165,42 @@ impl<'h> Searcher<'h> {
     /// returns [`HmmerError::MissingCutoff`]. Invalid options return
     /// [`HmmerError::InvalidArg`], and a model with an unknown alphabet
     /// [`HmmerError::Alphabet`].
-    pub fn with_options(hmm: &'h Hmm, options: SearchOptions) -> HmmerResult<Self> {
+    pub fn with_options(hmm: &Hmm, options: SearchOptions) -> HmmerResult<Self> {
+        Self::prepare(hmm.clone(), QueryInfo::from_hmm(hmm), options, true)
+    }
+
+    /// Prepare a search with a protein sequence as the query, as `phmmer`
+    /// does: `models` builds and calibrates a model from `query`, which is
+    /// then searched like any other. Reports name the query sequence.
+    /// Start from [`SearchOptions::phmmer`].
+    ///
+    /// As in `phmmer`, [`PipelineOptions::model_cutoff`] has nothing to load
+    /// (a model built from a sequence has no cutoffs): it makes every
+    /// threshold a bit score of 0.
+    pub fn for_sequence(
+        query: &Sequence,
+        models: &SequenceModelBuilder,
+        options: SearchOptions,
+    ) -> HmmerResult<Self> {
+        options.validate()?;
+        let hmm = models.build(query)?;
+        let mut info = QueryInfo::from_hmm(&hmm);
+        info.sequence = Some(SequenceQueryInfo {
+            name: query.name.clone(),
+            acc: query.acc.clone(),
+            desc: query.desc.clone(),
+            len: query.n,
+        });
+        // C phmmer.c ignores p7_pli_NewModelThresholds' failure.
+        Self::prepare(hmm, info, options, false)
+    }
+
+    fn prepare(
+        hmm: Hmm,
+        query: QueryInfo,
+        options: SearchOptions,
+        load_cutoffs: bool,
+    ) -> HmmerResult<Self> {
         options.validate()?;
         if hmm
             .evparam
@@ -134,9 +219,9 @@ impl<'h> Searcher<'h> {
         }
         let alphabet = Alphabet::new(hmm.abc_type);
         let mut background = Bg::new(&alphabet);
-        let profile = Profile::from_hmm(hmm, &background, 0, SearchMode::LocalMultihit)?;
+        let profile = Profile::from_hmm(&hmm, &background, 0, SearchMode::LocalMultihit)?;
         let composition = if hmm.compo[..alphabet.k].iter().all(|v| *v == COMPO_UNSET) {
-            hmm_average_match_composition(hmm)
+            hmm_average_match_composition(&hmm)
         } else {
             hmm.compo[..alphabet.k].to_vec()
         };
@@ -155,7 +240,9 @@ impl<'h> Searcher<'h> {
         let optimized = OProfile::convert(&profile);
         let mut pipeline = Pipeline::from_options(&options.pipeline, false);
         pipeline.new_model(&profile);
-        pipeline.new_model_thresholds(&hmm.cutoff)?;
+        if load_cutoffs {
+            pipeline.new_model_thresholds(&hmm.cutoff)?;
+        }
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
@@ -169,6 +256,7 @@ impl<'h> Searcher<'h> {
         };
         Ok(Self {
             hmm,
+            query,
             alphabet,
             background,
             profile,
@@ -188,9 +276,9 @@ impl<'h> Searcher<'h> {
         &self.alphabet
     }
 
-    /// The query model.
+    /// The query model (for a sequence query, the model built from it).
     pub fn hmm(&self) -> &Hmm {
-        self.hmm
+        &self.hmm
     }
 
     /// Search borrowed targets, returning sorted hits with final thresholds.
@@ -213,7 +301,7 @@ impl<'h> Searcher<'h> {
     /// Only one session can borrow a searcher at a time. Call
     /// [`SearchSession::finish`] after adding all targets to obtain results
     /// with final E-values. Dropping a session discards its partial results.
-    pub fn begin_search(&mut self) -> SearchSession<'_, 'h> {
+    pub fn begin_search(&mut self) -> SearchSession<'_> {
         let mut pipeline = self.pipeline.worker();
         pipeline.n_targets = 0;
         SearchSession {
@@ -234,8 +322,8 @@ impl<'h> Searcher<'h> {
 /// full batch is scored in parallel. An invalid target leaves the session
 /// unchanged.
 #[must_use = "add targets and call finish() to obtain final search results"]
-pub struct SearchSession<'s, 'h> {
-    searcher: &'s mut Searcher<'h>,
+pub struct SearchSession<'s> {
+    searcher: &'s mut Searcher,
     /// Session counters (targets, filter passes) and the serial worker.
     pipeline: Pipeline,
     hits: TopHits,
@@ -245,7 +333,7 @@ pub struct SearchSession<'s, 'h> {
     residues: u64,
 }
 
-impl SearchSession<'_, '_> {
+impl SearchSession<'_> {
     /// Alphabet required by targets added to this session.
     pub fn alphabet(&self) -> &Alphabet {
         self.searcher.alphabet()
@@ -284,7 +372,7 @@ impl SearchSession<'_, '_> {
                 &mut s.profile,
                 &mut s.optimized,
                 &s.background,
-                s.hmm,
+                &s.hmm,
                 target,
                 &mut self.hits,
             );
@@ -329,7 +417,7 @@ impl SearchSession<'_, '_> {
                         pli.reset_counts();
                         bg.set_length(sq.n);
                         let mut th = TopHits::new();
-                        pli.run(gm, om, bg, s.hmm, sq, &mut th);
+                        pli.run(gm, om, bg, &s.hmm, sq, &mut th);
                         for hit in &mut th.hits {
                             hit.seqidx = *index as i64;
                         }
@@ -386,7 +474,6 @@ impl SearchSession<'_, '_> {
         if domz != z {
             self.hits.threshold(&pipeline, z, domz);
         }
-        let hmm = self.searcher.hmm;
         Ok(SearchResults {
             hits: self.hits,
             database_size: z,
@@ -399,14 +486,7 @@ impl SearchSession<'_, '_> {
                 past_viterbi: pipeline.n_past_vit,
                 past_forward: pipeline.n_past_fwd,
             },
-            query: QueryInfo {
-                name: hmm.name.clone(),
-                acc: hmm.acc.clone(),
-                desc: hmm.desc.clone(),
-                m: hmm.m,
-                cs: hmm.cs.clone(),
-                abc_type: hmm.abc_type,
-            },
+            query: self.searcher.query.clone(),
             pipeline,
         })
     }
@@ -429,10 +509,14 @@ pub(crate) fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerRe
                 .into(),
         ));
     }
-    if target.dsq[1..=target.n]
-        .iter()
-        .any(|&code| !alphabet.is_residue(code) && code != alphabet.nonresidue_code())
-    {
+    // Valid: canonical residues (< K) and degenerate codes up to and
+    // including the nonresidue `*` (Kp-2). Invalid: gap (K), missing data
+    // (Kp-1) and anything larger. A branch-free fold so it vectorizes.
+    let gap = alphabet.k;
+    let missing = alphabet.kp - 1;
+    if target.dsq[1..=target.n].iter().fold(false, |bad, &code| {
+        bad | (code as usize == gap) | (code as usize >= missing)
+    }) {
         return Err(HmmerError::Alphabet(
             "target contains an invalid digital residue code".into(),
         ));
@@ -552,15 +636,29 @@ impl SearchResults {
         out: &mut W,
         options: &ReportOptions,
     ) -> io::Result<()> {
-        report::write_model_query_header(
-            out,
-            &self.query.name,
-            self.query.m,
-            self.query.acc.as_deref(),
-            self.query.desc.as_deref(),
-        )?;
+        self.write_query_header(out)?;
         self.write_report_body(out, options)?;
         writeln!(out, "//")
+    }
+
+    /// The `Query:` lines of [`Self::write_report`].
+    pub(crate) fn write_query_header<W: Write + ?Sized>(&self, out: &mut W) -> io::Result<()> {
+        match &self.query.sequence {
+            Some(sq) => report::write_sequence_query_header(
+                out,
+                &sq.name,
+                sq.len,
+                Some(&sq.acc),
+                Some(&sq.desc),
+            ),
+            None => report::write_model_query_header(
+                out,
+                &self.query.name,
+                self.query.m,
+                self.query.acc.as_deref(),
+                self.query.desc.as_deref(),
+            ),
+        }
     }
 
     /// The hit tables and statistics of [`Self::write_report`], without the
@@ -618,24 +716,19 @@ impl SearchResults {
     /// the column headings when `header` is true (the CLI writes them before
     /// the first query only). End the file with [`report::write_table_footer`].
     pub fn write_tblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
-        report::write_tblout(
-            out,
-            &self.query.name,
-            self.query.acc.as_deref(),
-            &self.hits,
-            self.database_size,
-            header,
-        )
+        let (name, acc) = self.query.table_name_acc();
+        report::write_tblout(out, name, acc, &self.hits, self.database_size, header)
     }
 
     /// Write the per-domain table (`--domtblout`) rows for this query; see
     /// [`Self::write_tblout`] for `header`.
     pub fn write_domtblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
+        let (name, acc) = self.query.table_name_acc();
         report::write_domtblout(
             out,
-            &self.query.name,
-            self.query.acc.as_deref(),
-            self.query.m,
+            name,
+            acc,
+            self.query.table_len(),
             &self.hits,
             self.database_size,
             self.domain_database_size,
@@ -645,11 +738,12 @@ impl SearchResults {
 
     /// Write the Pfam-style table (`--pfamtblout`) for this query.
     pub fn write_pfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let (name, acc) = self.query.table_name_acc();
         report::write_pfamtblout_with_pipeline(
             out,
-            &self.query.name,
-            self.query.acc.as_deref(),
-            self.query.m,
+            name,
+            acc,
+            self.query.table_len(),
             &self.hits,
             &self.pipeline,
             self.database_size,
@@ -659,12 +753,13 @@ impl SearchResults {
 
     /// The alignment of every included domain to the query model, as
     /// `hmmsearch -A` saves it (all consensus columns, `#=GF` ID/AC/DE from
-    /// the model, author `hmmsearch (HMMER 3.4)`), or `None` when no domain
-    /// satisfies the inclusion thresholds. Write it with
-    /// [`crate::msa::write_msa`].
+    /// the model, author `hmmsearch (HMMER 3.4)`; for a sequence query the
+    /// accession and description of the sequence and author
+    /// `phmmer (HMMER 3.4)`), or `None` when no domain satisfies the
+    /// inclusion thresholds. Write it with [`crate::msa::write_msa`].
     ///
-    /// C: the `-A` block of `serial_master` (hmmer/src/hmmsearch.c), which
-    /// calls `p7_tophits_Alignment`.
+    /// C: the `-A` block of `serial_master` (hmmer/src/hmmsearch.c and
+    /// phmmer.c), which calls `p7_tophits_Alignment`.
     pub fn included_alignment(&self) -> Option<Msa> {
         let abc = Alphabet::new(self.query.abc_type);
         let mut msa = crate::tophits::included_alignment(
@@ -675,9 +770,13 @@ impl SearchResults {
             true,
             &self.query.name,
         )?;
-        msa.acc = self.query.acc.clone().filter(|s| !s.is_empty());
-        msa.desc = self.query.desc.clone().filter(|s| !s.is_empty());
-        msa.author = Some("hmmsearch (HMMER 3.4)".to_string());
+        let (acc, desc, author) = match &self.query.sequence {
+            Some(sq) => (Some(sq.acc.clone()), Some(sq.desc.clone()), "phmmer"),
+            None => (self.query.acc.clone(), self.query.desc.clone(), "hmmsearch"),
+        };
+        msa.acc = acc.filter(|s| !s.is_empty());
+        msa.desc = desc.filter(|s| !s.is_empty());
+        msa.author = Some(format!("{author} (HMMER 3.4)"));
         Some(msa)
     }
 }
