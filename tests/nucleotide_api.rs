@@ -19,11 +19,9 @@ const EXPECTED: [(Strand, i64, i64, i64, i64, usize, usize, f32); 5] = [
 
 fn run(threads: usize) -> Vec<(Strand, i64, i64, i64, i64, usize, usize, f32)> {
     let hmm = hmmfile::read_first_hmm_file_auto(Path::new(HMM)).unwrap();
-    let options = NucleotideSearchOptions {
-        threads,
-        batch_residues: 1, // one target per batch exercises flushing
-        ..Default::default()
-    };
+    let mut options = NucleotideSearchOptions::default();
+    options.threads = threads;
+    options.batch_residues = 1; // one target per batch exercises flushing
     let searcher = NucleotideSearcher::with_options(&hmm, options).unwrap();
     let mut targets = open_seq_file(Path::new(TARGETS), searcher.alphabet()).unwrap();
     let mut target = Sequence::new();

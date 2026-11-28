@@ -12,7 +12,6 @@
     allow(dead_code, unused_variables)
 )]
 
-use crate::report::*;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -23,21 +22,21 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::builder;
 use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
+use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::hmm::{self as p7hmm, Hmm};
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::fmt_g;
-use hmmer_pure_rs::pipeline::{ModelCutoff, Pipeline, PipelineOptions, Threshold};
+use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::prior::PriorStrategy;
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
+use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence};
-use hmmer_pure_rs::simd::oprofile::OProfile;
-use hmmer_pure_rs::tophits::TopHits;
-use hmmer_pure_rs::util::cmath::c_log_f64;
+use hmmer_pure_rs::{
+    FmDatabase, FmSeedOptions, NucleotideSearchOptions, NucleotideSearcher, Strands,
+};
 
 use crate::fm_search::*;
-use crate::longtarget::*;
 
 #[derive(Parser)]
 #[command(
@@ -338,18 +337,16 @@ struct Args {
     ssifile: Option<PathBuf>,
 }
 
-impl NhmmerFmSeedConfig {
-    fn from_args(args: &Args) -> Self {
-        Self {
-            max_depth: args.seed_max_depth,
-            score_threshold_bits: args.seed_sc_thresh,
-            score_density_bits: args.seed_sc_density,
-            drop_max_len: args.seed_drop_max_len,
-            drop_lim_bits: args.seed_drop_lim,
-            consec_pos_req: args.seed_req_pos,
-            consensus_match_req: args.seed_consens_match,
-            ssv_length: args.seed_ssv_length,
-        }
+fn fm_seed_options(args: &Args) -> FmSeedOptions {
+    FmSeedOptions {
+        max_depth: args.seed_max_depth,
+        score_threshold: args.seed_sc_thresh,
+        score_density: args.seed_sc_density,
+        drop_max_len: args.seed_drop_max_len,
+        drop_limit: args.seed_drop_lim,
+        required_positive: args.seed_req_pos,
+        consensus_match: args.seed_consens_match,
+        ssv_length: args.seed_ssv_length,
     }
 }
 
@@ -792,11 +789,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     // Alignment display line width. Mirrors C nhmmer.c:571-572:
     // `textw=0` means unlimited (single-block display), otherwise --textw.
-    let linewidth: usize = if args.notextw { 0 } else { args.textw };
+    let report_options = ReportOptions {
+        show_accessions: args.show_acc,
+        alignments: !args.noali,
+        line_width: (!args.notextw).then_some(args.textw),
+        ..ReportOptions::default()
+    };
+    let linewidth = report_options.textw();
 
     // Strand selection
-    let do_watson = !args.crick; // top strand unless --crick only
-    let do_crick = !args.watson; // bottom strand unless --watson only
 
     let mut tblout_file = args.tblout.as_ref().map(|p| {
         std::fs::File::create(p).unwrap_or_else(|e| {
@@ -853,495 +854,115 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 std::process::exit(1);
             }
         };
-        let mut bg = Bg::new(&abc);
-        if let Some(path) = &args.bgfile {
+        let background = args.bgfile.as_ref().map(|path| {
+            let mut bg = Bg::new(&abc);
             if let Err(e) = bg.read_file(&abc, path) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
-        }
-        // Configure bias filter HMM with model composition — matches C
-        // nhmmer.c which calls p7_bg_SetFilter(bg, om->M, om->compo).
-        // Without this, bg.fhmm_* are default values and filter_score
-        // produces nonsense for long_target bias calculations.
-        bg.set_filter(hmm.m, &hmm.compo);
-
-        let mut gm = Profile::new(hmm.m, &abc);
-        profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-        let om = OProfile::convert(&gm);
-
-        // C nhmmer.c:1018 creates the pipeline in long-target mode. This
-        // top-level pipeline only carries thresholds and counters (the
-        // per-window pipelines run in long-target mode), so it is created with
-        // long_target = false, as before. F1 is resolved below, after the
-        // target DB is read: per C nhmmer.c:1020-1029 it is 0.03 (FM-index) /
-        // 0.02 (FASTA) unless --F1 is given, and --max (exclusive with --F1)
-        // never raises it.
-        let mut pli = Pipeline::from_options(&pipeline_options(&args), false);
-        pli.new_model(&gm);
-        if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
-            eprintln!(
-                "Error: {} for model {}",
-                crate::subcmd::error_detail(&e),
-                hmm.name
-            );
-            std::process::exit(1);
-        }
-
-        writeln!(out, "Query:       {}  [M={}]", hmm.name, hmm.m).unwrap();
-        if let Some(acc) = hmm.acc.as_deref() {
-            if !acc.is_empty() {
-                writeln!(out, "Accession:   {}", acc).unwrap();
-            }
-        }
-        if let Some(desc) = hmm.desc.as_deref() {
-            if !desc.is_empty() {
-                writeln!(out, "Description: {}", desc).unwrap();
-            }
-        }
-        out.flush().unwrap_or_else(|e| {
-            eprintln!("Error writing output: {}", e);
-            std::process::exit(1);
+            bg
         });
+        let searcher =
+            NucleotideSearcher::with_options(hmm, search_options(&args, &cmdline, background))
+                .unwrap_or_else(|e| {
+                    match e {
+                        HmmerError::MissingCutoff(_) => eprintln!(
+                            "Error: {} for model {}",
+                            crate::subcmd::error_detail(&e),
+                            hmm.name
+                        ),
+                        e => eprintln!("Error: {}", crate::subcmd::error_detail(&e)),
+                    }
+                    std::process::exit(1);
+                });
+
+        crate::report::write_model_query_header(
+            &mut out,
+            &hmm.name,
+            hmm.m,
+            hmm.acc.as_deref(),
+            hmm.desc.as_deref(),
+        )
+        .and_then(|()| out.flush())
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
         let target_db = read_target_database(&args, &abc).unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         });
-        let sequences = &target_db.sequences;
-        if sequences.is_empty() {
+        if target_db.sequences.is_empty() {
             eprintln!("Error: no sequences found in {}", args.seqdb.display());
             std::process::exit(1);
         }
-
-        use rayon::prelude::*;
-
-        let max_length = nhmmer_max_length(hmm, args.w_length, args.w_beta);
-        let mut search_hmm = hmm.clone();
-        search_hmm.max_length = max_length;
-        let hmm = &search_hmm;
         if let Some(ref mut f) = hmmout_file {
-            hmmer_pure_rs::hmmfile::write_hmm(f, hmm).unwrap_or_else(|e| {
+            hmmer_pure_rs::hmmfile::write_hmm(f, searcher.hmm()).unwrap_or_else(|e| {
                 eprintln!("Error writing hmm output: {}", e);
                 std::process::exit(1);
             });
         }
-        // C `nhmmer.c:1020-1029`: when --F1 isn't on the command line, F1 is the
-        // method default (0.03 for FM-index targets, 0.02 for FASTA), regardless
-        // of --max.
-        let f1 = if command_line_has_option(&cmdline, "--F1") {
-            args.f1
-        } else if !target_db.fm_index_records.is_empty() {
-            0.03
+        let results = if target_db.fm_index_records.is_empty() {
+            searcher.search(&target_db.sequences)
         } else {
-            0.02
-        };
-        pli.f1 = f1;
-        let do_max = pli.do_max;
-        let lt_cfg = LongTargetConfig::from_pipeline(&pli, max_length, [args.b1, args.b2, args.b3]);
-        let lt_model = LongTargetModel {
-            hmm,
-            gm: &gm,
-            om: &om,
-            bg: &bg,
-        };
-        let fm_seed_config = NhmmerFmSeedConfig::from_args(&args);
-        let effective_block_length = args.block_length.unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH);
-        let fm_window_cache = precompute_c_faithful_fm_windows(
-            &target_db,
-            &sequences,
-            hmm,
-            &bg,
-            max_length,
-            f1,
-            fm_seed_config,
-        );
-
-        // Filter residue counters, aggregated across threads, strands and
-        // per-window sub-pipelines.
-        let counters = LongTargetCounters::default();
-
-        let all_hits: Vec<Result<Vec<hmmer_pure_rs::tophits::Hit>, String>> = sequences
-            .par_iter()
-            .enumerate()
-            .map(|(seq_idx, sq)| {
-                let mut hits = Vec::new();
-
-                // Search top strand (watson)
-                if do_watson {
-                    let strand_counters = LongTargetCounters::default();
-                    let fm_windows = if let Some(cache) = fm_window_cache.as_ref() {
-                        cache[seq_idx][0].clone()
-                    } else {
-                        fm_seed_candidate_windows_with_config(
-                            &target_db,
-                            seq_idx,
-                            hmm,
-                            &bg,
-                            max_length,
-                            f1,
-                            false,
-                            fm_seed_config,
-                        )
-                    };
-                    let initial_windows = if target_db.fm_index_records.is_empty() {
-                        fm_windows.as_deref()
-                    } else {
-                        Some(fm_windows.as_deref().unwrap_or(&[]))
-                    };
-                    let fm_context = target_db
-                        .fm_index_records
-                        .iter()
-                        .find(|record| {
-                            record.kind == 0
-                                && seq_idx >= record.seq_offset
-                                && seq_idx < record.seq_offset + record.seq_count
-                        })
-                        .map(|record| NhmmerSearchFmContext {
-                            record,
-                            seq_meta: &target_db.fm_sequence_meta,
-                            ambiguities: &target_db.fm_ambiguities,
-                            seq_idx,
-                        });
-                    hits.extend(search_sequence(
-                        sq,
-                        &lt_model,
-                        &lt_cfg,
-                        false,
-                        &strand_counters,
-                        initial_windows,
-                        fm_context,
-                    )?);
-                    let strand_msv_count = strand_counters
-                        .msv
-                        .swap(0, std::sync::atomic::Ordering::Relaxed);
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    let strand_msv_count = if target_db.fm_index_records.is_empty()
-                        && !do_max
-                        && sq.n > effective_block_length
-                    {
-                        c_style_blocked_msv_residue_count(
-                            sq,
-                            hmm,
-                            &om,
-                            &bg,
-                            max_length,
-                            f1,
-                            effective_block_length,
-                        )
-                    } else {
-                        strand_msv_count
-                    };
-                    strand_counters
-                        .msv
-                        .store(strand_msv_count, std::sync::atomic::Ordering::Relaxed);
-                    counters.merge(&strand_counters);
-                }
-
-                // Search complement strand (crick)
-                if do_crick && abc.complement.is_some() {
-                    let strand_counters = LongTargetCounters::default();
-                    let rc_dsq = if target_db.fm_index_records.is_empty() {
-                        let mut rc_dsq = sq.dsq.clone();
-                        abc.revcomp(&mut rc_dsq, sq.n);
-                        rc_dsq
-                    } else {
-                        vec![DSQ_SENTINEL, DSQ_SENTINEL]
-                    };
-                    let rc_sq = Sequence {
-                        name: sq.name.clone(),
-                        acc: sq.acc.clone(),
-                        desc: sq.desc.clone(),
-                        dsq: rc_dsq,
-                        n: sq.n,
-                        l: sq.l,
-                        taxid: -1,
-                    };
-                    let fm_windows = if let Some(cache) = fm_window_cache.as_ref() {
-                        cache[seq_idx][1].clone()
-                    } else {
-                        fm_seed_candidate_windows_with_config(
-                            &target_db,
-                            seq_idx,
-                            hmm,
-                            &bg,
-                            max_length,
-                            f1,
-                            true,
-                            fm_seed_config,
-                        )
-                    };
-                    let initial_windows = if target_db.fm_index_records.is_empty() {
-                        fm_windows.as_deref()
-                    } else {
-                        Some(fm_windows.as_deref().unwrap_or(&[]))
-                    };
-                    let fm_context = target_db
-                        .fm_index_records
-                        .iter()
-                        .find(|record| {
-                            record.kind == 1
-                                && seq_idx >= record.seq_offset
-                                && seq_idx < record.seq_offset + record.seq_count
-                        })
-                        .map(|record| NhmmerSearchFmContext {
-                            record,
-                            seq_meta: &target_db.fm_sequence_meta,
-                            ambiguities: &target_db.fm_ambiguities,
-                            seq_idx,
-                        });
-                    let mut rc_hits = search_sequence(
-                        &rc_sq,
-                        &lt_model,
-                        &lt_cfg,
-                        true,
-                        &strand_counters,
-                        initial_windows,
-                        fm_context,
-                    )?;
-                    let strand_msv_count = strand_counters
-                        .msv
-                        .swap(0, std::sync::atomic::Ordering::Relaxed);
-                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    let strand_msv_count = if target_db.fm_index_records.is_empty()
-                        && !do_max
-                        && rc_sq.n > effective_block_length
-                    {
-                        c_style_blocked_msv_residue_count(
-                            &rc_sq,
-                            hmm,
-                            &om,
-                            &bg,
-                            max_length,
-                            f1,
-                            effective_block_length,
-                        )
-                    } else {
-                        strand_msv_count
-                    };
-                    strand_counters
-                        .msv
-                        .store(strand_msv_count, std::sync::atomic::Ordering::Relaxed);
-                    counters.merge(&strand_counters);
-                    // Convert complement-strand coordinates back to forward
-                    // strand. nhmmer convention (C p7_pipeline.c:1449-1456):
-                    // for minus-strand hits, iali/jali and ienv/jenv are
-                    // emitted in reverse order (iali > jali) so the `strand`
-                    // column can be derived as iali < jali ? '+' : '-'.
-                    //
-                    // LOW-2 (audit 02-nhmmer-longtarget): C folds the strand
-                    // flip, `seq_start`, and `window_start` into one expression
-                    //   iali = seq_start - (window_start + iali) + 2
-                    // inside p7_pli_postViterbi_LongTarget (p7_pipeline.c:1445).
-                    // The Rust driver instead reverse-complements the target up
-                    // front, applies the window->sequence offset inside
-                    // `p7_pipeline_longtarget` (`+= win_start - 1`), then does the
-                    // whole-sequence `sq.n - x + 1` flip here. These are
-                    // algebraically identical to C precisely when
-                    // `seq_start == sq.start == 1`, which is ALWAYS true for the
-                    // Rust driver: it reads whole sequences (no blocked
-                    // `esl_sqio_ReadWindow` streaming — see LOW-3 below), so
-                    // `seq_start` never differs from 1. Verified bit-identical
-                    // to C on MADE1/3box and on multi-segment FM DBs, both
-                    // strands. Adopting C's single expression here would change
-                    // nothing observable (seq_start is constant 1) while risking
-                    // the currently-green crick coordinate parity, so the
-                    // verified-equivalent two-step form is kept deliberately.
-                    let fm_complement_adjust = i64::from(!target_db.fm_index_records.is_empty());
-                    complement_hits_to_forward(&mut rc_hits, sq.n, fm_complement_adjust);
-                    hits.extend(rc_hits);
-                }
-
-                for hit in &mut hits {
-                    hit.seqidx = seq_idx as i64;
-                }
-                Ok(hits)
-            })
-            .collect();
-        let all_hits: Vec<hmmer_pure_rs::tophits::Hit> = all_hits
-            .into_iter()
-            .flat_map(|result: Result<Vec<_>, String>| {
-                result.unwrap_or_else(|err| {
-                    eprintln!("Error: {err}");
-                    std::process::exit(1);
-                })
-            })
-            .collect();
-
-        let mut th = TopHits::new();
-        th.hits = all_hits;
-        pli.n_targets = sequences.len() as u64;
-
-        // nhmmer E-value space is in residues, not sequences. Count each strand
-        // searched once (C HMMER reports this as "residues searched").
-        let total_residues: usize = sequences.iter().map(|s| s.n).sum();
-        let strand_multiplier = if target_db.fm_index_records.is_empty() {
-            (do_watson as usize) + (do_crick as usize)
-        } else {
-            // C's FM-index path keeps the full top+bottom database-size
-            // denominator even for --watson/--crick-only searches.
-            2
-        };
-        let residues_searched = (total_residues * strand_multiplier.max(1)) as f64;
-        let evalue_residues = args
-            .z_value
-            .map(|z_mb| {
-                let strands = if !target_db.fm_index_records.is_empty() || (do_watson && do_crick) {
-                    2.0
-                } else {
-                    1.0
-                };
-                z_mb * 1_000_000.0 * strands
-            })
-            .unwrap_or(residues_searched);
-
-        // C p7_tophits_ComputeNhmmerEvalues: lnP += log(N/W) per hit, where
-        // N = total residues searched (or -Z megabases, strand-adjusted) and W = window length
-        // (= om->max_length). After this, evalue = exp(lnP) directly — the
-        // database size is folded into lnP.
-        let window_length = max_length as f64;
-        // Match C p7_tophits_ComputeNhmmerEvalues exactly (hmmer/src/p7_tophits.c:796):
-        //   hit.lnP += log((float)N / (float)W);  // note (float) casts before divide
-        //   hit.dcl[0].lnP = hit.lnP;             // SET (not +=) dcl[0]
-        //   hit.sortkey    = -1.0 * hit.lnP;      // sortkey is negative lnP
-        // pre_lnP, sum_lnP, and dcl[1..] are NOT touched in C.
-        //
-        // Rust's sort_by_sortkey sorts ascending; C's hit_sorter_by_sortkey
-        // sorts descending. Since we use sortkey = hit.lnp (not -lnp) so the
-        // ascending sort puts most-significant first, we preserve that here
-        // but still skip pre_lnp/sum_lnp/dcl[1..] to match C semantics.
-        let nw_ratio = (evalue_residues as f32) / (window_length as f32);
-        let nhmmer_ln_nw = c_log_f64(nw_ratio as f64);
-        for hit in &mut th.hits {
-            hit.lnp += nhmmer_ln_nw;
-            hit.sortkey = hit.lnp;
-            if let Some(dom0) = hit.dcl.first_mut() {
-                dom0.lnp = hit.lnp;
-            }
+            searcher.search_fm(&FmDatabase::from_inner(target_db))
         }
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+            std::process::exit(1);
+        });
 
-        // After nhmmer adjustment, evalue = exp(lnp) directly (no × Z).
-        let z = 1.0_f64;
-        pli.z = residues_searched; // preserve residue count for stats output
-
-        // Mirror C nhmmer.c flow: SortBySeqidxAndAlipos → RemoveDuplicates
-        // → sort by sortkey → threshold. The positional sort lets
-        // RemoveDuplicates detect adjacent-duplicate pairs.
-        th.sort_by_seqidx_and_alipos();
-        th.remove_duplicates();
-        th.sort_by_sortkey();
-        th.threshold(&pli, z, z);
-
-        // C p7_tophits_Targets + p7_tophits_Domains, long-target branches.
-        crate::report::write_nhmmer_hits_report(
-            &mut out,
-            &th,
-            &hmm.name,
-            hmm.m,
-            hmm.cs.as_deref(),
-            linewidth,
-            args.show_acc,
-            args.noali,
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-
-        // Internal pipeline statistics summary.
-        writeln!(out).unwrap();
-        writeln!(out).unwrap();
-        // pos_output = sum of aligned residues across reported domains
-        // (matches C p7_pipeline.c:1985 `pli->pos_output / nres`).
-        let pos_output = crate::report::long_target_pos_output(&th);
-        crate::report::write_pipeline_statistics(
-            &mut out,
-            &crate::report::PipelineStatistics {
-                mode: crate::report::StatsMode::SearchSeqs,
-                long_targets: true,
-                nmodels: 1,
-                nnodes: hmm.m as u64,
-                nseqs: sequences.len() as u64,
-                nres: residues_searched as u64,
-                past_msv: counters.msv.load(std::sync::atomic::Ordering::Relaxed),
-                past_bias: counters.bias.load(std::sync::atomic::Ordering::Relaxed),
-                past_vit: counters.vit.load(std::sync::atomic::Ordering::Relaxed),
-                past_fwd: counters.fwd.load(std::sync::atomic::Ordering::Relaxed),
-                n_output: th.nreported as u64,
-                pos_output,
-                f1: pli.f1,
-                f2: pli.f2,
-                f3: pli.f3,
-                z: 0.0,
-                domz: 0.0,
-                z_set_by_option: false,
-                domz_set_by_option: false,
-            },
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        // Run-time footer (`# CPU time:` / `# Mc/sec:`) is intentionally
-        // suppressed for determinism, matching the hmmsearch/phmmer/hmmscan/
-        // jackhmmer Rust programs (which also omit these non-deterministic
-        // timing lines). C HMMER prints them, but the Rust ports do not.
-
-        // Tblout
-        if let Some(ref mut f) = tblout_file {
-            let tail = (query_idx + 1 == hmms.len()).then(|| {
-                crate::subcmd::table_tail(
-                    "nhmmer",
-                    "SEARCH",
-                    &args.hmmfile,
-                    &args.seqdb,
-                    &table_cmdline,
-                )
-            });
-            write_nhmmer_tblout(
-                f,
-                &hmm.name,
-                hmm.acc.as_deref(),
-                &th,
-                query_idx == 0,
-                tail.as_ref(),
-                1.0,
-                " sq len",
-            )
+        results
+            .write_report_body(&mut out, &report_options)
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        // Run-time footer (`# CPU time:` / `# Mc/sec:`) is intentionally
+        // suppressed for determinism, as in the other Rust programs.
+
+        if let Some(ref mut f) = tblout_file {
+            results
+                .write_tblout(f, query_idx == 0)
+                .and_then(|()| {
+                    if query_idx + 1 == hmms.len() {
+                        crate::report::write_table_footer(
+                            f,
+                            &crate::subcmd::table_tail(
+                                "nhmmer",
+                                "SEARCH",
+                                &args.hmmfile,
+                                &args.seqdb,
+                                &table_cmdline,
+                            ),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = dfamtblout_file {
-            let qacc = search_dfam_query_accession(hmm.acc.as_deref());
-            write_nhmmer_dfamtblout(f, &hmm.name, Some(qacc), "sq-len", &th, 1.0)
+            results
+                .write_dfamtblout(f)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = aliscores_file {
-            write_nhmmer_aliscoresout(f, &hmm.name, &th, &gm, &abc)
+            results
+                .write_aliscoresout(f)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-        if let Some(ref mut f) = ali_file {
-            if let Some(mut msa) =
-                // p7_DEFAULT (nhmmer.c:1174): unused consensus columns are dropped.
-                hmmer_pure_rs::tophits::included_alignment(
-                    &th, &abc, hmm.m, None, false, &hmm.name,
-                )
-            {
-                msa.acc = hmm.acc.clone();
-                msa.desc = hmm.desc.clone();
-                msa.author = Some("nhmmer (HMMER 3.4)".to_string());
-                // nhmmer.c:1181-1182: Stockholm (200-column blocks) when
-                // textw > 0, Pfam (one unwrapped block) under --notextw.
-                let textw = if args.notextw { 0 } else { args.textw };
-                crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)
-                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-                writeln!(
-                    out,
-                    "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",
-                    msa.nseq,
-                    args.ali_outfile.as_ref().unwrap().display()
-                )
-                .unwrap();
-            } else {
-                writeln!(
-                    out,
-                    "# No hits satisfy inclusion thresholds; no alignment saved"
-                )
-                .unwrap();
-            }
+        if let (Some(f), Some(path)) = (ali_file.as_mut(), args.ali_outfile.as_ref()) {
+            // nhmmer.c:1181-1182: Stockholm (200-column blocks) when textw > 0,
+            // Pfam (one unwrapped block) under --notextw.
+            let line = match results.included_alignment() {
+                Some(msa) => {
+                    crate::report::write_tophits_alignment_msa_stockholm(f, &msa, linewidth)
+                        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                    format!(
+                        "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",
+                        msa.nseq,
+                        path.display()
+                    )
+                }
+                None => "# No hits satisfy inclusion thresholds; no alignment saved".to_string(),
+            };
+            writeln!(out, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         writeln!(out, "//").unwrap();
     }
@@ -2127,6 +1748,33 @@ fn is_fmindex_target_format(format: &str) -> bool {
 /// beta, and only a model that still carries the -1 sentinel is computed at the
 /// default tail mass. A model that already has a window length — from
 /// `p7_SingleBuilder()` or from a file's `MAXL` — keeps it.
+/// Search options from the nhmmer command line. As nhmmer.c:1020-1029, F1
+/// is the method default (0.02 for sequence targets, 0.03 for FM-index
+/// targets) unless `--F1` is given, and `--max` does not raise it.
+fn search_options(args: &Args, cmdline: &str, background: Option<Bg>) -> NucleotideSearchOptions {
+    let mut opts = NucleotideSearchOptions::default();
+    opts.pipeline = pipeline_options(args);
+    if command_line_has_option(cmdline, "--F1") {
+        opts.fm_f1 = args.f1;
+    } else {
+        opts.pipeline.f1 = PipelineOptions::nhmmer().f1;
+    }
+    opts.strands = match (args.watson, args.crick) {
+        (true, false) => Strands::Forward,
+        (false, true) => Strands::Reverse,
+        _ => Strands::Both,
+    };
+    opts.window_length = args.w_length;
+    opts.window_beta = args.w_beta;
+    opts.block_length = args.block_length;
+    opts.background = background;
+    opts.fm_seeds = fm_seed_options(args);
+    // The CLI has read the whole target database already; search it as one
+    // batch so every sequence is scheduled at once, as before.
+    opts.batch_residues = usize::MAX;
+    opts
+}
+
 /// Pipeline options from the nhmmer command line (C: the `go` options read by
 /// `p7_pipeline_Create`). `-Z` is given in megabases. The hidden `--domE`,
 /// `--domT`, `--incdomE`, `--incdomT` and `--domZ` options are accepted for
@@ -2165,7 +1813,12 @@ fn pipeline_options(args: &Args) -> PipelineOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::longtarget::*;
+    use crate::report::*;
     use hmmer_pure_rs::fm_index::FmIndex;
+    use hmmer_pure_rs::pipeline::Pipeline;
+    use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
+    use hmmer_pure_rs::simd::oprofile::OProfile;
     use std::io::Cursor;
     use std::sync::Arc;
 

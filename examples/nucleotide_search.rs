@@ -17,8 +17,10 @@
 //!   batch in parallel; set `threads` to limit how many cores are used.
 //! - `SeqFile::read` resets `target` itself; no clearing is needed between
 //!   records.
-//! - For a database split over several runs, set `database_residues` to the
-//!   total size so E-values stay comparable.
+//! - For a database split over several runs, set
+//!   `options.pipeline.database_size` to the total residues per strand so
+//!   E-values stay comparable (nhmmer `-Z`, which is in megabases).
+//! - `examples/nhmmer.rs` shows the full nhmmer reports and FM-index targets.
 
 use hmmer_pure_rs::errors::HmmerResult;
 use hmmer_pure_rs::sequence::open_seq_file;
@@ -43,10 +45,8 @@ fn main() -> HmmerResult<()> {
 
     let started = Instant::now();
     let hmm = hmmfile::read_first_hmm_file_auto(Path::new(&args[1]))?;
-    let options = NucleotideSearchOptions {
-        threads,
-        ..Default::default()
-    };
+    let mut options = NucleotideSearchOptions::default();
+    options.threads = threads;
     let searcher = NucleotideSearcher::with_options(&hmm, options)?;
 
     let mut targets = open_seq_file(Path::new(&args[2]), searcher.alphabet())?;

@@ -113,8 +113,8 @@ pub use alphabet::Alphabet;
 pub use bg::Bg;
 pub use hmm::Hmm;
 pub use nucleotide_search::{
-    NucleotideHit, NucleotideSearchOptions, NucleotideSearchResults, NucleotideSearchSession,
-    NucleotideSearcher, Strand, Strands,
+    FmDatabase, FmSeedOptions, NucleotideHit, NucleotideSearchOptions, NucleotideSearchResults,
+    NucleotideSearchSession, NucleotideSearcher, Strand, Strands,
 };
 pub use pipeline::Pipeline;
 pub use profile::{Profile, SearchMode};

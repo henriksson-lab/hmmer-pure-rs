@@ -322,6 +322,25 @@ Progress:
   it. `tests/phmmer_api.rs` (byte-for-byte vs CLI, incl. `--mx`, `--popen`,
   `--seed`, `--cpu 4`, two queries); `examples/phmmer.rs`. Output identical to
   the baseline binary; +0.3% instructions.
+- [x] Row 3 nhmmer (2026-11-29). `NucleotideSearchOptions { pipeline, fm_f1,
+  strands, window_length, window_beta, block_length, background, fm_seeds,
+  threads, batch_residues }` (`#[non_exhaustive]`; `pipeline.database_size` in
+  residues per strand). `FmDatabase::{open (mmap), from_bytes, detect}` and
+  `NucleotideSearcher::search_fm`. Model cutoffs load (`MissingCutoff`); the
+  statistics use nhmmer's blocked MSV residue counts, so the CLI's statistics
+  come from the API too. `NucleotideSearchResults::{write_report, write_tblout,
+  write_dfamtblout, write_aliscoresout, included_alignment}`;
+  `NucleotideSearcher::hmm()` for `--hmmout`. The nhmmer text report writer
+  moved to `report::write_nhmmer_hits_report` (separate move commit). The CLI
+  per-query loop is the API. `tests/nhmmer_api.rs`: FASTA (defaults and
+  `--watson --w_beta -E --F2 -Z`) and FM-index output byte for byte vs the
+  CLI; mmap and in-memory FM give identical results; `--max` with FM is
+  `Unsupported`. `examples/nhmmer.rs` (FASTA streaming or FM).
+  Follow-ups: the CLI still reads FASTA targets whole (`read_target_database`)
+  instead of streaming them through the session; nhmmer query building from
+  MSAs stays in the CLI until row 8 (hmmbuild API); within-sequence
+  parallelism (C threads over blocks of one long target) is not done, so a
+  streamed genome with few large chromosomes uses few cores per batch.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

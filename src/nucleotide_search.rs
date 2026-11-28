@@ -1,31 +1,42 @@
-//! Strand-aware DNA/RNA searches with nhmmer's windowed long-target pipeline.
+//! Strand-aware DNA/RNA searches with nhmmer's windowed long-target
+//! pipeline: the library form of `nhmmer`.
 //!
 //! [`NucleotideSearcher`] is the nucleotide counterpart of
 //! [`crate::Searcher`]: it searches both strands of each target (unless told
 //! otherwise), reports hits in forward-strand coordinates with a strand, and
 //! computes E-values over the number of residues searched, as `nhmmer` does.
+//! Defaults equal the `nhmmer` command's, and [`NucleotideSearchResults`]
+//! writes every report it writes.
 //!
-//! Targets are scored in parallel. [`NucleotideSearchSession::add`] buffers
-//! targets and searches each full batch on a thread pool, so a plain read loop
-//! uses every core without any threading code in the caller. Results are
-//! identical to a single-threaded search.
-//!
-//! FM-index targets (`makehmmerdb`) are not supported here; use the `nhmmer`
-//! subcommand for those.
+//! Targets are either sequences, streamed through a
+//! [`NucleotideSearchSession`] (which buffers them and searches each full
+//! batch on a thread pool, so a plain read loop uses every core), or an
+//! FM-index database built by `makehmmerdb` ([`FmDatabase`]). Results are
+//! identical for any thread count.
+
+use std::io::{self, Write};
+use std::path::Path;
 
 use rayon::prelude::*;
 use std::sync::atomic::Ordering;
 
-use crate::alphabet::{Alphabet, AlphabetType};
+use crate::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
+use crate::fm_search::{
+    fm_seed_candidate_windows_with_config, precompute_c_faithful_fm_windows, NhmmerFmSeedConfig,
+    NhmmerSearchFmContext, NhmmerTargetDb,
+};
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
 use crate::longtarget::{
-    complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig,
-    LongTargetCounters, LongTargetModel,
+    c_style_blocked_msv_residue_count, complement_hits_to_forward, nhmmer_max_length,
+    search_sequence, LongTargetConfig, LongTargetCounters, LongTargetModel,
+    NHMMER_DEFAULT_BLOCK_LENGTH,
 };
-use crate::pipeline::{Pipeline, PipelineOptions, Threshold};
+use crate::msa::Msa;
+use crate::pipeline::{Pipeline, PipelineOptions};
 use crate::profile::{self, hmm_average_match_composition, Profile, P7_LOCAL};
+use crate::report::{self, ReportOptions};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
@@ -44,39 +55,103 @@ pub enum Strands {
 }
 
 impl Strands {
+    fn forward(self) -> bool {
+        matches!(self, Strands::Both | Strands::Forward)
+    }
+    fn reverse(self) -> bool {
+        matches!(self, Strands::Both | Strands::Reverse)
+    }
     fn count(self) -> u64 {
-        match self {
-            Strands::Both => 2,
-            Strands::Forward | Strands::Reverse => 1,
+        u64::from(self.forward()) + u64::from(self.reverse())
+    }
+}
+
+/// FM-index seed settings (nhmmer `--seed_*`); used only for
+/// [`FmDatabase`] targets. `Default` equals the nhmmer defaults.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub struct FmSeedOptions {
+    /// Maximum seed length (`--seed_max_depth`, 15).
+    pub max_depth: usize,
+    /// Net score a seed must reach, in bits (`--seed_sc_thresh`, 15).
+    pub score_threshold: f32,
+    /// Required score density, bits per position (`--seed_sc_density`, 0.75).
+    pub score_density: f32,
+    /// Maximum run with score below max minus `drop_limit`
+    /// (`--seed_drop_max_len`, 4).
+    pub drop_max_len: usize,
+    /// Maximum drop in a low-growth run, bits (`--seed_drop_lim`, 0.3).
+    pub drop_limit: f32,
+    /// Minimum run of positive scores (`--seed_req_pos`, 5).
+    pub required_positive: usize,
+    /// Consecutive consensus matches that bypass the score threshold
+    /// (`--seed_consens_match`, 11).
+    pub consensus_match: usize,
+    /// Window around a seed scanned for the full SSV diagonal
+    /// (`--seed_ssv_length`, 100).
+    pub ssv_length: usize,
+}
+
+impl Default for FmSeedOptions {
+    fn default() -> Self {
+        let c = NhmmerFmSeedConfig::default();
+        Self {
+            max_depth: c.max_depth,
+            score_threshold: c.score_threshold_bits,
+            score_density: c.score_density_bits,
+            drop_max_len: c.drop_max_len,
+            drop_limit: c.drop_lim_bits,
+            required_positive: c.consec_pos_req,
+            consensus_match: c.consensus_match_req,
+            ssv_length: c.ssv_length,
         }
     }
 }
 
-/// Settings for [`NucleotideSearcher`]; defaults match the `nhmmer` CLI on
-/// FASTA targets.
-#[derive(Debug, Clone, Copy, PartialEq)]
+impl FmSeedOptions {
+    fn config(&self) -> NhmmerFmSeedConfig {
+        NhmmerFmSeedConfig {
+            max_depth: self.max_depth,
+            score_threshold_bits: self.score_threshold,
+            score_density_bits: self.score_density,
+            drop_max_len: self.drop_max_len,
+            drop_lim_bits: self.drop_limit,
+            consec_pos_req: self.required_positive,
+            consensus_match_req: self.consensus_match,
+            ssv_length: self.ssv_length,
+        }
+    }
+}
+
+/// Settings for [`NucleotideSearcher`]; `Default` equals the `nhmmer`
+/// defaults.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct NucleotideSearchOptions {
-    /// Maximum hit E-value for reporting (default 10).
-    pub evalue: f64,
-    /// Maximum hit E-value for inclusion (default 0.01).
-    pub inclusion_evalue: f64,
-    /// Strands to search (default both).
+    /// Thresholds, filters, seed and bias windows (default
+    /// [`PipelineOptions::nhmmer`]). The domain thresholds are not used.
+    /// `database_size` is in residues per strand (nhmmer `-Z` is in
+    /// megabases); `None` counts the residues searched. `f1` applies to
+    /// sequence targets; FM-index targets use [`Self::fm_f1`].
+    pub pipeline: PipelineOptions,
+    /// MSV filter threshold for FM-index targets (default 0.03, as nhmmer;
+    /// `--F1` sets both).
+    pub fm_f1: f64,
+    /// Strands to search (default both; `--watson`, `--crick`).
     pub strands: Strands,
-    /// Maximum hit window length in residues (nhmmer `--w_length`); `None`
-    /// uses the model's `MAXL`, or derives it from the model.
+    /// Maximum hit window length in residues (`--w_length`); `None` uses the
+    /// model's `MAXL`, or derives it from the model.
     pub window_length: Option<i32>,
-    /// Database size per strand in residues (nhmmer `-Z`, but in residues
-    /// rather than megabases), or `None` to count every added residue. Set
-    /// this when one search is split over several sessions or processes.
-    pub database_residues: Option<f64>,
-    /// Bypass the Viterbi and Forward filter gates (nhmmer `--max`). Slower.
-    pub max_sensitivity: bool,
-    /// Enable the composition bias filter (default true).
-    pub bias_filter: bool,
-    /// Enable null2 score correction (default true).
-    pub null2: bool,
-    /// Stochastic traceback seed (default 42).
-    pub seed: u32,
+    /// Tail mass at which the window length is derived (`--w_beta`), used
+    /// when `window_length` is `None`.
+    pub window_beta: Option<f64>,
+    /// Block length used for the residue counts in the statistics
+    /// (`--block_length`; default 262144). Does not change hits.
+    pub block_length: Option<usize>,
+    /// Background residue frequencies (`--bgfile`); `None` uses the default.
+    pub background: Option<Bg>,
+    /// FM-index seeding (`--seed_*`).
+    pub fm_seeds: FmSeedOptions,
     /// Worker threads; 0 (default) uses rayon's global pool, which has one
     /// thread per core unless `RAYON_NUM_THREADS` says otherwise.
     pub threads: usize,
@@ -88,15 +163,14 @@ pub struct NucleotideSearchOptions {
 impl Default for NucleotideSearchOptions {
     fn default() -> Self {
         Self {
-            evalue: 10.0,
-            inclusion_evalue: 0.01,
+            pipeline: PipelineOptions::nhmmer(),
+            fm_f1: PipelineOptions::nhmmer_fm().f1,
             strands: Strands::Both,
             window_length: None,
-            database_residues: None,
-            max_sensitivity: false,
-            bias_filter: true,
-            null2: true,
-            seed: 42,
+            window_beta: None,
+            block_length: None,
+            background: None,
+            fm_seeds: FmSeedOptions::default(),
             threads: 0,
             batch_residues: 4_000_000,
         }
@@ -104,28 +178,27 @@ impl Default for NucleotideSearchOptions {
 }
 
 impl NucleotideSearchOptions {
-    fn validate(&self) -> HmmerResult<()> {
-        for (label, value) in [
-            ("evalue", self.evalue),
-            ("inclusion_evalue", self.inclusion_evalue),
-        ] {
-            if !value.is_finite() || value < 0.0 {
-                return Err(HmmerError::InvalidArg(format!(
-                    "{label} must be finite and nonnegative"
-                )));
-            }
-        }
-        if self
-            .database_residues
-            .is_some_and(|v| !v.is_finite() || v <= 0.0)
-        {
+    /// Check that every value is in its valid range.
+    pub fn validate(&self) -> HmmerResult<()> {
+        self.pipeline.validate()?;
+        if !self.fm_f1.is_finite() || self.fm_f1 <= 0.0 {
             return Err(HmmerError::InvalidArg(
-                "database_residues must be finite and positive".into(),
+                "fm_f1 must be finite and positive".into(),
             ));
         }
         if self.window_length.is_some_and(|w| w <= 3) {
             return Err(HmmerError::InvalidArg(
                 "window_length must be greater than 3".into(),
+            ));
+        }
+        if self.window_beta.is_some_and(|b| !(0.0..=1.0).contains(&b)) {
+            return Err(HmmerError::InvalidArg(
+                "window_beta must be in [0, 1]".into(),
+            ));
+        }
+        if self.block_length.is_some_and(|b| b < 50_000) {
+            return Err(HmmerError::InvalidArg(
+                "block_length must be at least 50000".into(),
             ));
         }
         if self.batch_residues == 0 {
@@ -137,26 +210,71 @@ impl NucleotideSearchOptions {
     }
 }
 
+/// An FM-index target database built by `makehmmerdb`.
+pub struct FmDatabase {
+    db: NhmmerTargetDb,
+}
+
+impl FmDatabase {
+    /// Open a database file. Large files are memory-mapped.
+    pub fn open(path: &Path) -> HmmerResult<Self> {
+        crate::fm_search::read_makehmmerdb_target_database(path, &Alphabet::dna())
+            .map(|db| Self { db })
+            .map_err(HmmerError::Format)
+    }
+
+    /// Parse a database from memory (the bytes `makehmmerdb` writes).
+    pub fn from_bytes(bytes: &[u8]) -> HmmerResult<Self> {
+        crate::fm_search::parse_makehmmerdb_target_database(bytes, &Alphabet::dna(), None)
+            .map(|db| Self { db })
+            .map_err(HmmerError::Format)
+    }
+
+    /// Whether a file starting with `prefix` (its first 8 bytes or more)
+    /// looks like a `makehmmerdb` database: the `HMMERDB` container or C's
+    /// raw stream. nhmmer uses the same test to pick the target type.
+    pub fn detect(prefix: &[u8]) -> bool {
+        prefix.starts_with(b"HMMERDB\0")
+            || crate::fm_search::is_likely_raw_makehmmerdb_c_stream(prefix)
+    }
+
+    /// Number of target sequences.
+    pub fn sequence_count(&self) -> usize {
+        self.db.sequences.len()
+    }
+
+    /// Total residues of all targets (one strand).
+    pub fn residues(&self) -> u64 {
+        self.db.sequences.iter().map(|s| s.n as u64).sum()
+    }
+
+    pub(crate) fn inner(&self) -> &NhmmerTargetDb {
+        &self.db
+    }
+
+    pub(crate) fn from_inner(db: NhmmerTargetDb) -> Self {
+        Self { db }
+    }
+}
+
 /// Scoring state for one calibrated DNA or RNA query model.
 ///
 /// Immutable once built, so one searcher serves all worker threads.
 pub struct NucleotideSearcher {
-    /// Copy of the query with nhmmer's window length (`max_length`) set.
+    /// The query with nhmmer's window length (`max_length`) set.
     hmm: Hmm,
     alphabet: Alphabet,
     background: Bg,
     profile: Profile,
     optimized: OProfile,
-    /// Holds the reporting/inclusion thresholds used by final thresholding.
+    /// Thresholds (cutoffs loaded) for final thresholding.
     pipeline: Pipeline,
-    /// Long-target pipeline settings, including the window length.
-    long_target: LongTargetConfig,
     options: NucleotideSearchOptions,
     pool: Option<rayon::ThreadPool>,
 }
 
 impl NucleotideSearcher {
-    /// Prepare a search with default options.
+    /// Prepare a search with `nhmmer` defaults.
     ///
     /// The model must be a calibrated DNA or RNA HMM. Protein models are
     /// rejected; use [`crate::Searcher`] for those.
@@ -165,6 +283,12 @@ impl NucleotideSearcher {
     }
 
     /// Prepare a search with explicit options.
+    ///
+    /// Errors: invalid options ([`HmmerError::InvalidArg`]), a protein model
+    /// ([`HmmerError::Alphabet`]), an uncalibrated model
+    /// ([`HmmerError::NotCalibrated`]), a requested model cutoff the model
+    /// lacks ([`HmmerError::MissingCutoff`]), or a CPU without the SIMD
+    /// support the long-target filters need ([`HmmerError::Unsupported`]).
     pub fn with_options(hmm: &Hmm, options: NucleotideSearchOptions) -> HmmerResult<Self> {
         options.validate()?;
         if !matches!(hmm.abc_type, AlphabetType::Dna | AlphabetType::Rna) {
@@ -190,42 +314,45 @@ impl NucleotideSearcher {
             ));
         }
 
-        crate::logsum::p7_flogsuminit();
         crate::util::simd_env::init();
 
         let alphabet = Alphabet::new(hmm.abc_type);
-        let mut background = Bg::new(&alphabet);
+        let mut background = match &options.background {
+            Some(bg) => {
+                if bg.f.len() < alphabet.k {
+                    return Err(HmmerError::Alphabet(
+                        "background does not match the model alphabet".into(),
+                    ));
+                }
+                bg.clone()
+            }
+            None => Bg::new(&alphabet),
+        };
         let composition = if hmm.compo[..alphabet.k].iter().all(|v| *v == COMPO_UNSET) {
             hmm_average_match_composition(hmm)
         } else {
             hmm.compo[..alphabet.k].to_vec()
         };
+        // C nhmmer.c: p7_bg_SetFilter(bg, om->M, om->compo).
         background.set_filter(hmm.m, &composition);
 
-        // Same setup order as the nhmmer CLI: profiles come from the model as
-        // read, then the search copy gets its window length.
+        // Same setup order as nhmmer.c: profiles come from the model as read,
+        // then the search copy gets its window length.
         let mut profile = Profile::new(hmm.m, &alphabet);
         profile::profile_config(hmm, &background, &mut profile, 400, P7_LOCAL);
         let optimized = OProfile::convert(&profile);
 
-        let max_length = nhmmer_max_length(hmm, options.window_length, None);
+        let max_length = nhmmer_max_length(hmm, options.window_length, options.window_beta);
         let mut search_hmm = hmm.clone();
         search_hmm.max_length = max_length;
 
-        let mut pipeline_options = PipelineOptions::nhmmer();
-        pipeline_options.report = Threshold::Evalue(options.evalue);
-        pipeline_options.include = Threshold::Evalue(options.inclusion_evalue);
-        pipeline_options.database_size = options.database_residues;
-        pipeline_options.max_sensitivity = options.max_sensitivity;
-        pipeline_options.bias_filter = options.bias_filter;
-        pipeline_options.null2 = options.null2;
-        pipeline_options.seed = options.seed;
-        let mut pipeline = Pipeline::from_options(&pipeline_options, false);
+        // C nhmmer.c creates the pipeline in long-target mode; this one only
+        // carries thresholds (the per-window pipelines are long-target).
+        let mut pipeline = Pipeline::from_options(&options.pipeline, false);
         pipeline.new_model(&profile);
-        // As nhmmer.c:1020: F1 is the method default even under --max.
-        pipeline.f1 = pipeline_options.f1;
-        let long_target =
-            LongTargetConfig::from_pipeline(&pipeline, max_length, pipeline_options.bias_windows);
+        pipeline.new_model_thresholds(&hmm.cutoff)?;
+        // nhmmer.c:1020-1029: F1 is the method default even under --max.
+        pipeline.f1 = options.pipeline.f1;
 
         let pool = if options.threads > 0 {
             Some(
@@ -233,7 +360,7 @@ impl NucleotideSearcher {
                     .num_threads(options.threads)
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
-                    .map_err(|e| HmmerError::General(format!("thread pool: {e}")))?,
+                    .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
             )
         } else {
             None
@@ -246,7 +373,6 @@ impl NucleotideSearcher {
             profile,
             optimized,
             pipeline,
-            long_target,
             options,
             pool,
         })
@@ -259,7 +385,40 @@ impl NucleotideSearcher {
 
     /// Window length (residues) used for windowing and E-values.
     pub fn window_length(&self) -> i32 {
-        self.long_target.max_length
+        self.hmm.max_length
+    }
+
+    /// The query model with its window length (`MAXL`) set, as
+    /// `nhmmer --hmmout` saves it.
+    pub fn hmm(&self) -> &Hmm {
+        &self.hmm
+    }
+
+    /// Long-target settings with MSV threshold `f1`.
+    fn long_target_config(&self, f1: f64) -> LongTargetConfig {
+        let mut cfg = LongTargetConfig::from_pipeline(
+            &self.pipeline,
+            self.hmm.max_length,
+            self.options.pipeline.bias_windows,
+        );
+        cfg.f1 = f1;
+        cfg
+    }
+
+    fn model(&self) -> LongTargetModel<'_> {
+        LongTargetModel {
+            hmm: &self.hmm,
+            gm: &self.profile,
+            om: &self.optimized,
+            bg: &self.background,
+        }
+    }
+
+    fn install<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
+        match &self.pool {
+            Some(pool) => pool.install(work),
+            None => work(),
+        }
     }
 
     /// Search a slice of targets and return final results.
@@ -279,6 +438,7 @@ impl NucleotideSearcher {
     pub fn begin_search(&self) -> NucleotideSearchSession<'_> {
         NucleotideSearchSession {
             searcher: self,
+            long_target: self.long_target_config(self.options.pipeline.f1),
             pending: Vec::new(),
             pending_residues: 0,
             hits: Vec::new(),
@@ -286,39 +446,179 @@ impl NucleotideSearcher {
         }
     }
 
-    /// Search both requested strands of one target; thread safe.
-    fn search_target(&self, seqidx: i64, sq: &Sequence) -> HmmerResult<TargetOutcome> {
+    /// Search every sequence of an FM-index database (`makehmmerdb`), as
+    /// `nhmmer` does with such a target. Uses [`NucleotideSearchOptions::fm_f1`]
+    /// as the MSV threshold. Maximum-sensitivity mode is not available for
+    /// FM-index targets ([`HmmerError::Unsupported`]), as in nhmmer.
+    ///
+    /// C: the FM-index branch of `serial_master` (hmmer/src/nhmmer.c).
+    pub fn search_fm(&self, db: &FmDatabase) -> HmmerResult<NucleotideSearchResults> {
+        if self.options.pipeline.max_sensitivity {
+            return Err(HmmerError::Unsupported(
+                "maximum sensitivity is incompatible with FM-index targets".into(),
+            ));
+        }
+        let db = db.inner();
+        let f1 = self.options.fm_f1;
+        let cfg = self.long_target_config(f1);
+        let seeds = self.options.fm_seeds.config();
+        let max_length = self.hmm.max_length;
+        let cache = precompute_c_faithful_fm_windows(
+            db,
+            &db.sequences,
+            &self.hmm,
+            &self.background,
+            max_length,
+            f1,
+            seeds,
+        );
+        let strands = self.options.strands;
+        let model = self.model();
+        let outcomes: Vec<HmmerResult<TargetOutcome>> = self.install(|| {
+            db.sequences
+                .par_iter()
+                .enumerate()
+                .map(|(seq_idx, sq)| {
+                    crate::util::simd_env::init();
+                    let mut out = TargetOutcome::default();
+                    let counters = LongTargetCounters::default();
+                    for (strand, is_rc) in [(0usize, false), (1usize, true)] {
+                        let kind = u32::from(is_rc);
+                        if (is_rc && !strands.reverse()) || (!is_rc && !strands.forward()) {
+                            continue;
+                        }
+                        let windows = match cache.as_ref() {
+                            Some(cache) => cache[seq_idx][strand].clone(),
+                            None => fm_seed_candidate_windows_with_config(
+                                db,
+                                seq_idx,
+                                &self.hmm,
+                                &self.background,
+                                max_length,
+                                f1,
+                                is_rc,
+                                seeds,
+                            ),
+                        };
+                        let fm_context = db
+                            .fm_index_records
+                            .iter()
+                            .find(|r| {
+                                r.kind == kind
+                                    && seq_idx >= r.seq_offset
+                                    && seq_idx < r.seq_offset + r.seq_count
+                            })
+                            .map(|record| NhmmerSearchFmContext {
+                                record,
+                                seq_meta: &db.fm_sequence_meta,
+                                ambiguities: &db.fm_ambiguities,
+                                seq_idx,
+                            });
+                        let strand_sq;
+                        let target = if is_rc {
+                            // The FM path reads residues from the index; the
+                            // sequence only carries the length.
+                            strand_sq = Sequence {
+                                dsq: vec![DSQ_SENTINEL, DSQ_SENTINEL],
+                                ..sq.clone()
+                            };
+                            &strand_sq
+                        } else {
+                            sq
+                        };
+                        let mut hits = search_sequence(
+                            target,
+                            &model,
+                            &cfg,
+                            is_rc,
+                            &counters,
+                            Some(windows.as_deref().unwrap_or(&[])),
+                            fm_context,
+                        )
+                        .map_err(HmmerError::General)?;
+                        if is_rc {
+                            complement_hits_to_forward(&mut hits, sq.n, 1);
+                        }
+                        out.hits.extend(hits);
+                    }
+                    for hit in &mut out.hits {
+                        hit.seqidx = seq_idx as i64;
+                    }
+                    out.take_counts(&counters);
+                    Ok(out)
+                })
+                .collect()
+        });
+        let mut hits = Vec::new();
+        let mut stats = NucleotideSearchStats {
+            targets: db.sequences.len() as u64,
+            residues: db.sequences.iter().map(|s| s.n as u64).sum(),
+            ..NucleotideSearchStats::default()
+        };
+        for outcome in outcomes {
+            let o = outcome?;
+            stats.add(&o);
+            hits.extend(o.hits);
+        }
+        // C's FM-index path keeps the two-strand database size even for
+        // --watson/--crick-only searches.
+        Ok(self.finish_results(hits, stats, 2, f1))
+    }
+
+    /// Search the requested strands of one sequence target; thread safe.
+    fn search_target(
+        &self,
+        seqidx: i64,
+        sq: &Sequence,
+        cfg: &LongTargetConfig,
+    ) -> HmmerResult<TargetOutcome> {
         // FTZ/DAZ is per thread; this is a cheap register write.
         crate::util::simd_env::init();
         let mut out = TargetOutcome::default();
         if sq.n == 0 {
             return Ok(out);
         }
-        let opts = &self.options;
         let counters = LongTargetCounters::default();
-        let model = LongTargetModel {
-            hmm: &self.hmm,
-            gm: &self.profile,
-            om: &self.optimized,
-            bg: &self.background,
-        };
-        let run = |strand_sq: &Sequence, is_complement: bool| {
-            search_sequence(
+        let model = self.model();
+        let block_length = self
+            .options
+            .block_length
+            .unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH);
+        let run = |strand_sq: &Sequence, is_complement: bool| -> HmmerResult<Vec<Hit>> {
+            let strand_counters = LongTargetCounters::default();
+            let hits = search_sequence(
                 strand_sq,
                 &model,
-                &self.long_target,
+                cfg,
                 is_complement,
-                &counters,
+                &strand_counters,
                 None,
                 None,
             )
-            .map_err(HmmerError::General)
+            .map_err(HmmerError::General)?;
+            // nhmmer reads long targets in blocks and counts the residues
+            // passing MSV per block, which the statistics report.
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if !cfg.do_max && strand_sq.n > block_length {
+                let count = c_style_blocked_msv_residue_count(
+                    strand_sq,
+                    &self.hmm,
+                    &self.optimized,
+                    &self.background,
+                    cfg.max_length,
+                    cfg.f1,
+                    block_length,
+                );
+                strand_counters.msv.store(count, Ordering::Relaxed);
+            }
+            counters.merge(&strand_counters);
+            Ok(hits)
         };
 
-        if matches!(opts.strands, Strands::Both | Strands::Forward) {
+        if self.options.strands.forward() {
             out.hits.extend(run(sq, false)?);
         }
-        if matches!(opts.strands, Strands::Both | Strands::Reverse) {
+        if self.options.strands.reverse() {
             let mut rc = sq.clone();
             self.alphabet.revcomp(&mut rc.dsq, rc.n);
             let mut rc_hits = run(&rc, true)?;
@@ -330,11 +630,55 @@ impl NucleotideSearcher {
         for hit in &mut out.hits {
             hit.seqidx = seqidx;
         }
-        out.past_msv = counters.msv.load(Ordering::Relaxed);
-        out.past_bias = counters.bias.load(Ordering::Relaxed);
-        out.past_viterbi = counters.vit.load(Ordering::Relaxed);
-        out.past_forward = counters.fwd.load(Ordering::Relaxed);
+        out.take_counts(&counters);
         Ok(out)
+    }
+
+    /// E-values, duplicate removal, thresholds and sorting.
+    ///
+    /// C: p7_tophits_ComputeNhmmerEvalues, p7_tophits_SortBySeqidxAndAlipos,
+    /// p7_tophits_RemoveDuplicates, p7_tophits_SortBySortkey and
+    /// p7_tophits_Threshold, as nhmmer.c calls them.
+    fn finish_results(
+        &self,
+        hits: Vec<Hit>,
+        stats: NucleotideSearchStats,
+        strands: u64,
+        f1: f64,
+    ) -> NucleotideSearchResults {
+        let searched = (stats.residues * strands.max(1)) as f64;
+        let evalue_residues = self
+            .options
+            .pipeline
+            .database_size
+            .map_or(searched, |z| z * strands.max(1) as f64);
+
+        // nhmmer E-values: lnP += log(N / W), then E = exp(lnP). Same f32
+        // arithmetic as C p7_tophits_ComputeNhmmerEvalues: dcl[0].lnP is set,
+        // other domains and pre_lnP/sum_lnP are untouched.
+        let ln_nw = c_log_f64(((evalue_residues as f32) / (self.hmm.max_length as f32)) as f64);
+        let mut th = TopHits::new();
+        th.hits = hits;
+        for hit in &mut th.hits {
+            hit.lnp += ln_nw;
+            hit.sortkey = hit.lnp;
+            if let Some(dom0) = hit.dcl.first_mut() {
+                dom0.lnp = hit.lnp;
+            }
+        }
+        th.sort_by_seqidx_and_alipos();
+        th.remove_duplicates();
+        th.sort_by_sortkey();
+        th.threshold(&self.pipeline, 1.0, 1.0);
+
+        NucleotideSearchResults {
+            hits: th,
+            residues_searched: searched,
+            stats,
+            filters: [f1, self.pipeline.f2, self.pipeline.f3],
+            query: self.hmm.clone(),
+            profile: self.profile.clone(),
+        }
     }
 }
 
@@ -347,6 +691,15 @@ struct TargetOutcome {
     past_forward: u64,
 }
 
+impl TargetOutcome {
+    fn take_counts(&mut self, counters: &LongTargetCounters) {
+        self.past_msv = counters.msv.load(Ordering::Relaxed);
+        self.past_bias = counters.bias.load(Ordering::Relaxed);
+        self.past_viterbi = counters.vit.load(Ordering::Relaxed);
+        self.past_forward = counters.fwd.load(Ordering::Relaxed);
+    }
+}
+
 /// An unfinished streaming search; obtain results with [`Self::finish`].
 ///
 /// [`Self::add`] copies the target, so the caller's buffer can be reused at
@@ -355,6 +708,7 @@ struct TargetOutcome {
 #[must_use = "add targets and call finish() to obtain search results"]
 pub struct NucleotideSearchSession<'s> {
     searcher: &'s NucleotideSearcher,
+    long_target: LongTargetConfig,
     pending: Vec<(i64, Sequence)>,
     pending_residues: usize,
     hits: Vec<Hit>,
@@ -390,26 +744,20 @@ impl NucleotideSearchSession<'_> {
             return Ok(());
         }
         let s = self.searcher;
+        let cfg = &self.long_target;
         let batch = std::mem::take(&mut self.pending);
         self.pending_residues = 0;
         // `collect` keeps input order, so results match a serial search.
-        let work = || -> Vec<HmmerResult<TargetOutcome>> {
+        let outcomes: Vec<HmmerResult<TargetOutcome>> = s.install(|| {
             batch
                 .par_iter()
-                .map(|(idx, sq)| s.search_target(*idx, sq))
+                .map(|(idx, sq)| s.search_target(*idx, sq, cfg))
                 .collect()
-        };
-        let outcomes = match &s.pool {
-            Some(pool) => pool.install(work),
-            None => work(),
-        };
+        });
         for outcome in outcomes {
             let o = outcome?;
+            self.stats.add(&o);
             self.hits.extend(o.hits);
-            self.stats.past_msv += o.past_msv;
-            self.stats.past_bias += o.past_bias;
-            self.stats.past_viterbi += o.past_viterbi;
-            self.stats.past_forward += o.past_forward;
         }
         Ok(())
     }
@@ -419,35 +767,12 @@ impl NucleotideSearchSession<'_> {
     pub fn finish(mut self) -> HmmerResult<NucleotideSearchResults> {
         self.flush()?;
         let s = self.searcher;
-        let strands = s.options.strands.count() as f64;
-        let per_strand = s
-            .options
-            .database_residues
-            .unwrap_or(self.stats.residues as f64);
-        let searched = per_strand * strands;
-
-        // nhmmer E-values: lnP += log(N / W), then E = exp(lnP).
-        // Same f32 arithmetic as C p7_tophits_ComputeNhmmerEvalues.
-        let ln_nw = c_log_f64(((searched as f32) / (s.long_target.max_length as f32)) as f64);
-        let mut th = TopHits::new();
-        th.hits = std::mem::take(&mut self.hits);
-        for hit in &mut th.hits {
-            hit.lnp += ln_nw;
-            hit.sortkey = hit.lnp;
-            if let Some(dom0) = hit.dcl.first_mut() {
-                dom0.lnp = hit.lnp;
-            }
-        }
-        th.sort_by_seqidx_and_alipos();
-        th.remove_duplicates();
-        th.sort_by_sortkey();
-        th.threshold(&s.pipeline, 1.0, 1.0);
-
-        Ok(NucleotideSearchResults {
-            hits: th,
-            residues_searched: searched,
-            stats: self.stats,
-        })
+        Ok(s.finish_results(
+            std::mem::take(&mut self.hits),
+            self.stats,
+            s.options.strands.count(),
+            self.long_target.f1,
+        ))
     }
 }
 
@@ -455,9 +780,9 @@ impl NucleotideSearchSession<'_> {
 /// summed over strands, as in nhmmer's statistics block.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NucleotideSearchStats {
-    /// Number of added targets, including empty ones.
+    /// Number of targets, including empty ones.
     pub targets: u64,
-    /// Residues added (one strand), excluding sentinels.
+    /// Residues of all targets (one strand), excluding sentinels.
     pub residues: u64,
     pub past_msv: u64,
     pub past_bias: u64,
@@ -465,12 +790,37 @@ pub struct NucleotideSearchStats {
     pub past_forward: u64,
 }
 
-/// Final hits of a nucleotide search.
-#[derive(Debug)]
+impl NucleotideSearchStats {
+    fn add(&mut self, o: &TargetOutcome) {
+        self.past_msv += o.past_msv;
+        self.past_bias += o.past_bias;
+        self.past_viterbi += o.past_viterbi;
+        self.past_forward += o.past_forward;
+    }
+}
+
+/// Final hits of a nucleotide search, and the writers for nhmmer's reports.
 pub struct NucleotideSearchResults {
     hits: TopHits,
     residues_searched: f64,
     stats: NucleotideSearchStats,
+    /// F1 (as used for this target type), F2, F3, for the statistics.
+    filters: [f64; 3],
+    /// The query, with its window length.
+    query: Hmm,
+    /// The configured profile, for `--aliscoresout`.
+    profile: Profile,
+}
+
+impl std::fmt::Debug for NucleotideSearchResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NucleotideSearchResults")
+            .field("query", &self.query.name)
+            .field("hits", &self.hits.hits.len())
+            .field("residues_searched", &self.residues_searched)
+            .field("stats", &self.stats)
+            .finish()
+    }
 }
 
 impl NucleotideSearchResults {
@@ -492,7 +842,8 @@ impl NucleotideSearchResults {
             .filter_map(NucleotideHit::new)
     }
 
-    /// Residues the E-values were computed over (all searched strands).
+    /// Residues searched, over all searched strands (the statistics'
+    /// "residues searched"; E-values use this unless a database size is set).
     pub fn residues_searched(&self) -> f64 {
         self.residues_searched
     }
@@ -504,6 +855,130 @@ impl NucleotideSearchResults {
     /// The underlying hit list, for callers that need every field.
     pub fn top_hits(&self) -> &TopHits {
         &self.hits
+    }
+
+    /// Write this query's complete `nhmmer` text report: the `Query:` header,
+    /// the hit list and annotation with alignments, the pipeline statistics,
+    /// and the closing `//`. The banner `nhmmer` prints once is not included.
+    pub fn write_report<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        options: &ReportOptions,
+    ) -> io::Result<()> {
+        report::write_model_query_header(
+            out,
+            &self.query.name,
+            self.query.m,
+            self.query.acc.as_deref(),
+            self.query.desc.as_deref(),
+        )?;
+        self.write_report_body(out, options)?;
+        writeln!(out, "//")
+    }
+
+    /// The hit list, annotation and statistics of [`Self::write_report`].
+    pub(crate) fn write_report_body<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        options: &ReportOptions,
+    ) -> io::Result<()> {
+        report::write_nhmmer_hits_report(
+            out,
+            &self.hits,
+            &self.query.name,
+            self.query.m,
+            self.query.cs.as_deref(),
+            options.textw(),
+            options.show_accessions,
+            !options.alignments,
+        )?;
+        writeln!(out)?;
+        writeln!(out)?;
+        report::write_pipeline_statistics(
+            out,
+            &report::PipelineStatistics {
+                mode: report::StatsMode::SearchSeqs,
+                long_targets: true,
+                nmodels: 1,
+                nnodes: self.query.m as u64,
+                nseqs: self.stats.targets,
+                nres: self.residues_searched as u64,
+                past_msv: self.stats.past_msv,
+                past_bias: self.stats.past_bias,
+                past_vit: self.stats.past_viterbi,
+                past_fwd: self.stats.past_forward,
+                n_output: self.hits.nreported as u64,
+                pos_output: report::long_target_pos_output(&self.hits),
+                f1: self.filters[0],
+                f2: self.filters[1],
+                f3: self.filters[2],
+                z: 0.0,
+                domz: 0.0,
+                z_set_by_option: false,
+                domz_set_by_option: false,
+            },
+        )
+    }
+
+    /// Write the hit table (`--tblout`) rows, with column headings when
+    /// `header` is true (the CLI writes them before the first query only).
+    /// End the file with [`report::write_table_footer`].
+    pub fn write_tblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
+        report::write_nhmmer_tblout(
+            out,
+            &self.query.name,
+            self.query.acc.as_deref(),
+            &self.hits,
+            header,
+            None,
+            1.0,
+            " sq len",
+        )
+    }
+
+    /// Write the Dfam-format hit table (`--dfamtblout`).
+    pub fn write_dfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        let qacc = report::search_dfam_query_accession(self.query.acc.as_deref());
+        report::write_nhmmer_dfamtblout(
+            out,
+            &self.query.name,
+            Some(qacc),
+            "sq-len",
+            &self.hits,
+            1.0,
+        )
+    }
+
+    /// Write per-position alignment scores (`--aliscoresout`).
+    pub fn write_aliscoresout<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        report::write_nhmmer_aliscoresout(
+            out,
+            &self.query.name,
+            &self.hits,
+            &self.profile,
+            &Alphabet::new(self.query.abc_type),
+        )
+    }
+
+    /// The alignment of every included hit to the model, as `nhmmer -A`
+    /// saves it (consensus columns no hit uses are dropped; author
+    /// `nhmmer (HMMER 3.4)`), or `None` when no hit is included. Write it
+    /// with [`crate::msa::write_msa`].
+    pub fn included_alignment(&self) -> Option<Msa> {
+        let abc = Alphabet::new(self.query.abc_type);
+        // p7_DEFAULT (nhmmer.c): unused consensus columns are dropped.
+        let mut msa = crate::tophits::included_alignment(
+            &self.hits,
+            &abc,
+            self.query.m,
+            None,
+            false,
+            &self.query.name,
+        )?;
+        msa.acc = self.query.acc.clone();
+        msa.desc = self.query.desc.clone();
+        msa.author = Some("nhmmer (HMMER 3.4)".to_string());
+        Some(msa)
     }
 }
 
