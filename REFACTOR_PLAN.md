@@ -351,6 +351,21 @@ Progress:
   → write. `tests/hmmpress_api.rs`: in-memory bytes equal the CLI's four
   files; files and bytes read back to the same database; key errors.
   `examples/hmmpress.rs`.
+- [x] Row 5 hmmscan (2026-11-29). `scan.rs`: `ScanOptions { pipeline, threads }`,
+  `Scanner::with_options(HmmDatabase, ..)` (owns the database: the serial
+  path reconfigures the pressed profiles in place, as C; `into_database()`
+  gives it back), all model cutoffs checked up front (`MissingCutoff` names
+  the model), `scan(&Sequence) -> ScanResults` with `write_report`,
+  `write_tblout`, `write_domtblout`, `write_pfamtblout`, E-value accessors.
+  The domain-annotation writer now takes each hit's model CS line (results
+  no longer need the model list). `HmmDatabase::from_pressed_parts` keeps the
+  CLI's separate read-error messages. CLI: one behaviour change in an error
+  path only: an empty pressed database is now reported before the banner
+  rather than after it. Output and instruction counts equal the baseline.
+  `tests/hmmscan_api.rs` (in-memory and on-disk pressed DB vs CLI; `--cut_ga`
+  with threads 1/0/2); `examples/hmmscan.rs` (presses in memory).
+  Perf follow-up (unchanged from before): the parallel path clones each
+  model's profiles per query.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

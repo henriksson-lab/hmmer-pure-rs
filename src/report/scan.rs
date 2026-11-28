@@ -103,7 +103,7 @@ pub(crate) fn write_hmmscan_domain_annotation(
     qname: &str,
     qacc: &str,
     qlen: usize,
-    hmms: &[crate::Hmm],
+    model_cs: &[Option<Vec<u8>>],
     prefer_acc: bool,
     noali: bool,
     textw: usize,
@@ -126,7 +126,7 @@ pub(crate) fn write_hmmscan_domain_annotation(
         return Ok(());
     }
 
-    for hit in &th.hits {
+    for (hit_idx, hit) in th.hits.iter().enumerate() {
         if hit.flags & P7_IS_REPORTED == 0 {
             continue;
         }
@@ -189,7 +189,7 @@ pub(crate) fn write_hmmscan_domain_annotation(
 
         if !noali {
             writeln!(out, "  Alignments for each domain:")?;
-            let model_cs = hmmscan_model_cs_for_hit(hmms, hit);
+            let model_cs = model_cs.get(hit_idx).and_then(|cs| cs.as_deref());
             let mut reported_idx = 0usize;
             for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
                 reported_idx += 1;
@@ -403,19 +403,4 @@ pub(crate) fn write_nhmmscan_stdout_hits(
         }
     }
     Ok(())
-}
-
-pub(crate) fn hmmscan_model_cs_for_hit<'a>(
-    hmms: &'a [crate::Hmm],
-    hit: &crate::tophits::Hit,
-) -> Option<&'a [u8]> {
-    hmms.iter()
-        .find(|hmm| {
-            hmm.name == hit.name
-                || hmm
-                    .acc
-                    .as_deref()
-                    .is_some_and(|acc| !hit.acc.is_empty() && acc == hit.acc)
-        })
-        .and_then(|hmm| hmm.cs.as_deref())
 }

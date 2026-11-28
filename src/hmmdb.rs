@@ -97,6 +97,12 @@ impl HmmDatabase {
         Ok(Self { hmms, profiles })
     }
 
+    /// A database from models and their pressed profiles, checked to agree.
+    pub(crate) fn from_pressed_parts(hmms: Vec<Hmm>, profiles: Vec<OProfile>) -> HmmerResult<Self> {
+        pressed::validate_pressed_oprofiles_match_hmms(&hmms, &profiles)?;
+        Ok(Self { hmms, profiles })
+    }
+
     /// Read a pressed database from the contents of its `.h3m`, `.h3f` and
     /// `.h3p` files (for bytes in memory, wrap each in `std::io::Cursor`).
     /// The `.h3i` index is not needed.
@@ -170,6 +176,12 @@ impl HmmDatabase {
     /// The optimized profiles, in the same order as [`Self::hmms`].
     pub fn profiles(&self) -> &[OProfile] {
         &self.profiles
+    }
+
+    /// Models and mutable profiles (a serial scan reconfigures each profile's
+    /// length model in place, as C hmmscan does).
+    pub(crate) fn parts_mut(&mut self) -> (&[Hmm], &mut [OProfile]) {
+        (&self.hmms, &mut self.profiles)
     }
 
     /// The models, consuming the database.

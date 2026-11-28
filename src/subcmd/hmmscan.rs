@@ -3,23 +3,21 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use crate::report::*;
 use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
 
 use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
+use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::output::fmt_g;
-use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
+use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
+use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
-use hmmer_pure_rs::simd::oprofile::OProfile;
-use hmmer_pure_rs::tophits::TopHits;
+use hmmer_pure_rs::{HmmDatabase, ScanOptions, Scanner};
 
 #[derive(Parser)]
 #[command(
@@ -293,28 +291,33 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error reading HMM database: {}", e);
         std::process::exit(1);
     });
-    let mut pressed_oprofiles = pressed::read_pressed_oprofiles(&args.hmmdb).unwrap_or_else(|e| {
+    let pressed_oprofiles = pressed::read_pressed_oprofiles(&args.hmmdb).unwrap_or_else(|e| {
         eprintln!("Error reading pressed optimized profiles: {}", e);
         std::process::exit(1);
     });
-    if let Err(e) = pressed::validate_pressed_oprofiles_match_hmms(&hmms, &pressed_oprofiles) {
+    let db = HmmDatabase::from_pressed_parts(hmms, pressed_oprofiles).unwrap_or_else(|e| {
         eprintln!("Error reading pressed optimized profiles: {}", e);
         std::process::exit(1);
+    });
+    let options = ScanOptions {
+        pipeline: pipeline_options(&args),
+        // `--cpu 0/1` scores the models on this thread; otherwise on the
+        // global pool built above.
+        threads: if use_parallel { 0 } else { 1 },
+        ..ScanOptions::default()
     };
-    let base_pli = Pipeline::from_options(&pipeline_options(&args), false);
-    if base_pli.use_bit_cutoffs != BitCutoff::None {
-        for hmm in &hmms {
-            let mut pli = base_pli.worker();
-            if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
-                eprintln!(
-                    "Error: {} for model {}",
-                    crate::subcmd::error_detail(&e),
-                    hmm.name
-                );
-                std::process::exit(1);
+    let mut scanner = Scanner::with_options(db, options).unwrap_or_else(|e| {
+        match e {
+            HmmerError::MissingCutoff(_) => {
+                eprintln!("Error: {}", crate::subcmd::error_detail(&e))
             }
+            e => eprintln!(
+                "Error reading HMM database: {}",
+                crate::subcmd::error_detail(&e)
+            ),
         }
-    }
+        std::process::exit(1);
+    });
 
     let mut tblout_file = args.tblout.as_ref().map(|p| {
         crate::subcmd::hmmsearch::create_output_file_or_exit(
@@ -424,21 +427,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     .unwrap();
     writeln!(out).unwrap();
 
-    // For each query sequence, search all HMMs
-    let abc = alphabet_from_hmms(&hmms).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM database: {}", e);
-        std::process::exit(1);
-    });
-    let bg = Bg::new(&abc);
-    let mut profiles: Vec<Profile> = hmms
-        .iter()
-        .map(|hmm| {
-            let mut gm = Profile::new(hmm.m, &abc);
-            profile::profile_config(hmm, &bg, &mut gm, 100, P7_LOCAL);
-            gm
-        })
-        .collect();
-
+    let report_options = ReportOptions {
+        show_accessions: args.acc,
+        alignments: !args.noali,
+        line_width: (!args.notextw).then(|| args.textw.unwrap_or(120)),
+        ..ReportOptions::default()
+    };
+    let abc = scanner.alphabet().clone();
     let mut sqf =
         open_query_seq_file(&args.seqfile, &abc, args.qformat.as_deref()).unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
@@ -452,129 +447,39 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }) {
         query_idx += 1;
-        writeln!(out, "Query:       {}  [L={}]", sq.name, sq.n).unwrap();
-        if !sq.acc.is_empty() {
-            writeln!(out, "Accession:   {}", sq.acc).unwrap();
-        }
-        if !sq.desc.is_empty() {
-            writeln!(out, "Description: {}", sq.desc).unwrap();
-        }
+        crate::report::write_sequence_query_header(
+            out,
+            &sq.name,
+            sq.n,
+            Some(&sq.acc),
+            Some(&sq.desc),
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        let scored: Vec<(Option<hmmer_pure_rs::tophits::Hit>, PipelineStats)> = if !use_parallel {
-            hmms.iter()
-                .zip(pressed_oprofiles.iter_mut())
-                .zip(profiles.iter_mut())
-                .enumerate()
-                .map(|(idx, ((hmm, oprofile), profile))| {
-                    score_hmmscan_model(hmm, profile, oprofile, &bg, &sq, &base_pli, idx)
-                })
-                .collect()
-        } else {
-            use rayon::prelude::*;
-            hmms.par_iter()
-                .enumerate()
-                .map(|(idx, hmm)| {
-                    let mut profile = profiles[idx].clone();
-                    let mut oprofile = pressed_oprofiles[idx].clone();
-                    score_hmmscan_model(hmm, &mut profile, &mut oprofile, &bg, &sq, &base_pli, idx)
-                })
-                .collect()
-        };
-
-        let mut th = TopHits::new();
-        let mut stats = PipelineStats::default();
-        th.hits = scored
-            .into_iter()
-            .filter_map(|(hit, s)| {
-                stats.n_past_msv += s.n_past_msv;
-                stats.n_past_bias += s.n_past_bias;
-                stats.n_past_vit += s.n_past_vit;
-                stats.n_past_fwd += s.n_past_fwd;
-                hit
-            })
-            .collect();
-        let z = args.z_value.unwrap_or(hmms.len() as f64);
-        th.sort_by_sortkey();
-        let output_pli = base_pli.worker();
-        {
-            th.threshold(&output_pli, z, z);
-        }
-        let domz = args.domz_value.unwrap_or(th.nreported as f64);
-        if domz != z {
-            th.threshold(&output_pli, z, domz);
-        }
+        let results = scanner.scan(&sq).unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
 
         if let Some(ref mut f) = tblout_file {
-            crate::report::write_tblout(f, &sq.name, Some(&sq.acc), &th, z, query_idx == 1)
+            results
+                .write_tblout(f, query_idx == 1)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = domtblout_file {
-            crate::report::write_domtblout(
-                f,
-                &sq.name,
-                Some(&sq.acc),
-                sq.n,
-                &th,
-                z,
-                domz,
-                query_idx == 1,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            results
+                .write_domtblout(f, query_idx == 1)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = pfamtblout_file {
-            crate::report::write_pfamtblout_with_pipeline(
-                f,
-                &sq.name,
-                Some(&sq.acc),
-                sq.n,
-                &th,
-                &output_pli,
-                z,
-                domz,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            results
+                .write_pfamtblout(f)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-
-        let textw = if args.notextw {
-            0
-        } else {
-            args.textw.unwrap_or(120)
-        };
-        write_hmmscan_score_table(out, &th, z, args.acc, textw)
+        results
+            .write_report_body(out, &report_options)
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        write_hmmscan_domain_annotation(
-            out, &th, z, domz, &sq.name, &sq.acc, sq.n, &hmms, args.acc, args.noali, textw,
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(out).unwrap();
-        crate::report::write_pipeline_statistics(
-            out,
-            &crate::report::PipelineStatistics {
-                mode: crate::report::StatsMode::ScanModels,
-                long_targets: false,
-                nmodels: hmms.len() as u64,
-                nnodes: hmms.iter().map(|hmm| hmm.m as u64).sum(),
-                nseqs: 1,
-                nres: sq.n as u64,
-                past_msv: stats.n_past_msv,
-                past_bias: stats.n_past_bias,
-                past_vit: stats.n_past_vit,
-                past_fwd: stats.n_past_fwd,
-                n_output: 0,
-                pos_output: 0,
-                f1: base_pli.f1,
-                f2: base_pli.f2,
-                f3: base_pli.f3,
-                z,
-                domz,
-                z_set_by_option: args.z_value.is_some(),
-                domz_set_by_option: args.domz_value.is_some(),
-            },
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(out, "//").unwrap();
-
-        sq.reuse();
+        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     if let Some(ref mut f) = tblout_file {
@@ -802,65 +707,6 @@ fn open_query_seq_file(
     }
 }
 
-fn score_hmmscan_model(
-    hmm: &hmmer_pure_rs::Hmm,
-    gm: &mut Profile,
-    oprofile: &mut OProfile,
-    bg: &Bg,
-    sq: &Sequence,
-    base_pli: &Pipeline,
-    model_idx: usize,
-) -> (Option<hmmer_pure_rs::tophits::Hit>, PipelineStats) {
-    let mut local_bg = bg.clone();
-    local_bg.set_filter(hmm.m, &hmm.compo);
-    local_bg.set_length(sq.n);
-
-    // C: p7_pli_NewModel + p7_pli_NewModelThresholds per model (hmmscan.c).
-    let mut pli = base_pli.worker();
-    pli.new_model(gm);
-    if pli.use_bit_cutoffs != BitCutoff::None && pli.new_model_thresholds(&hmm.cutoff).is_err() {
-        return (None, PipelineStats::default());
-    }
-    pli.n_targets = model_idx as u64;
-
-    let mut th = TopHits::new();
-    let hit = if pli.run(gm, oprofile, &local_bg, hmm, sq, &mut th) {
-        th.hits.into_iter().next().map(|mut hit| {
-            hit.name = hmm.name.clone();
-            hit.acc = hmm.acc.clone().unwrap_or_default();
-            hit.desc = hmm.desc.clone().unwrap_or_default();
-            hit.n = hmm.m;
-            hit
-        })
-    } else {
-        None
-    };
-    (
-        hit,
-        PipelineStats {
-            n_past_msv: pli.n_past_msv,
-            n_past_bias: pli.n_past_bias,
-            n_past_vit: pli.n_past_vit,
-            n_past_fwd: pli.n_past_fwd,
-        },
-    )
-}
-
-#[derive(Default)]
-struct PipelineStats {
-    n_past_msv: u64,
-    n_past_bias: u64,
-    n_past_vit: u64,
-    n_past_fwd: u64,
-}
-
-fn alphabet_from_hmms(hmms: &[hmmer_pure_rs::Hmm]) -> Result<Alphabet, String> {
-    let hmm = hmms
-        .first()
-        .ok_or_else(|| "pressed HMM database contains no models".to_string())?;
-    Ok(Alphabet::new(hmm.abc_type))
-}
-
 /// Pipeline options from the hmmscan command line (C: the `go` options read by
 /// `p7_pipeline_Create`).
 fn pipeline_options(args: &Args) -> PipelineOptions {
@@ -906,8 +752,6 @@ mod tests {
         let args = Args::try_parse_from(["hmmscan", "db.hmm", "q.fa"]).unwrap();
         assert_eq!(pipeline_options(&args), PipelineOptions::hmmscan());
     }
-    use hmmer_pure_rs::alphabet::AlphabetType;
-    use hmmer_pure_rs::Hmm;
 
     #[test]
     fn hmmscan_positionals_match_c_order() {
@@ -1058,12 +902,5 @@ mod tests {
         assert_eq!(args.f1, -0.5);
         assert_eq!(args.f2, -1e-3);
         assert_eq!(args.f3, -2.0);
-    }
-
-    #[test]
-    fn hmmscan_uses_pressed_database_alphabet() {
-        let hmms = vec![Hmm::new(4, AlphabetType::Dna, 4)];
-        let abc = alphabet_from_hmms(&hmms).unwrap();
-        assert_eq!(abc.abc_type, AlphabetType::Dna);
     }
 }

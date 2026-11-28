@@ -96,6 +96,7 @@ pub mod pressed;
 pub mod prior;
 pub mod profile;
 pub mod report;
+pub mod scan;
 pub mod search;
 pub mod seqmodel;
 pub mod sequence;
@@ -120,6 +121,7 @@ pub use nucleotide_search::{
 };
 pub use pipeline::Pipeline;
 pub use profile::{Profile, SearchMode};
+pub use scan::{ScanOptions, ScanResults, ScanStats, Scanner};
 pub use search::{SearchOptions, SearchResults, SearchSession, SearchStats, Searcher};
 pub use sequence::Sequence;
 pub use sequence_query::{ScoreMatrixSource, SequenceModelBuilder, SequenceScoring};
