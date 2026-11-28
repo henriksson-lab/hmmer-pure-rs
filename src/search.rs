@@ -122,9 +122,11 @@ impl QueryInfo {
         }
     }
 
-    /// Query length for `--domtblout` (`qlen`).
+    /// Query length for `--domtblout` (`qlen`): the model length, which
+    /// for a phmmer query (one match state per residue) is the sequence
+    /// length, and for later jackhmmer rounds the rebuilt model's length.
     fn table_len(&self) -> usize {
-        self.sequence.as_ref().map_or(self.m, |sq| sq.len)
+        self.m
     }
 }
 
@@ -184,6 +186,17 @@ impl Searcher {
     ) -> HmmerResult<Self> {
         options.validate()?;
         let hmm = models.build(query)?;
+        Self::for_sequence_model(hmm, query, options)
+    }
+
+    /// A search with `hmm` as the model of query sequence `query` (phmmer;
+    /// jackhmmer rounds): reports describe the sequence; cutoffs are not
+    /// loaded.
+    pub(crate) fn for_sequence_model(
+        hmm: Hmm,
+        query: &Sequence,
+        options: SearchOptions,
+    ) -> HmmerResult<Self> {
         let mut info = QueryInfo::from_hmm(&hmm);
         info.sequence = Some(SequenceQueryInfo {
             name: query.name.clone(),
@@ -488,6 +501,7 @@ impl SearchSession<'_> {
             },
             query: self.searcher.query.clone(),
             pipeline,
+            hit_status: false,
         })
     }
 }
@@ -555,6 +569,8 @@ pub struct SearchResults {
     /// The session's pipeline: thresholds (some writers apply them again)
     /// and final counters.
     pipeline: Pipeline,
+    /// Mark new and dropped hits in the hit list (jackhmmer rounds).
+    hit_status: bool,
 }
 
 impl std::fmt::Debug for SearchResults {
@@ -589,6 +605,15 @@ impl SearchResults {
     /// Borrow the complete candidate collection, including unreported hits.
     pub fn top_hits(&self) -> &TopHits {
         &self.hits
+    }
+
+    /// Hits, for an iterative search to flag new ones.
+    pub(crate) fn hits_mut(&mut self) -> &mut TopHits {
+        &mut self.hits
+    }
+
+    pub(crate) fn set_hit_status(&mut self, on: bool) {
+        self.hit_status = on;
     }
 
     /// Consume the results to recover the underlying hit collection.
@@ -682,7 +707,7 @@ impl SearchResults {
             options.textw(),
             options.show_accessions,
             !options.alignments,
-            false,
+            self.hit_status,
         )?;
         report::write_pipeline_statistics(out, &self.pipeline_statistics())
     }

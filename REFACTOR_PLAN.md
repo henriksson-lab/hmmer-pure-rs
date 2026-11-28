@@ -376,6 +376,20 @@ Progress:
   `--bgfile` is now read before the banner (error-path order only). Output
   identical to the baseline; 4% fewer instructions. `tests/nhmmscan_api.rs`,
   `examples/nhmmscan.rs`.
+- [x] Row 7 jackhmmer (2026-11-29). `iterative.rs`: `IterativeSearchOptions {
+  search, scoring, weighting, effective_seqs, prior, fragment_threshold,
+  max_rounds }` (jackhmmer defaults: incE 0.001, batches of 256),
+  `IterativeSearch::{new, with_models, begin_round, run_round, state}`,
+  `Round::{number, hmm, write_banner, begin_search, search, complete}`,
+  `RoundResults::{results, alignment, new_targets, converged, write_report,
+  write_alignment}`, `IterationState`. Targets are streamed per round through
+  the ordinary `SearchSession`. `Searcher::for_sequence_model` (crate) and
+  `SearchResults` hit-status marking; domtblout `qlen` is the model length
+  (equal to the query length for phmmer). New-hit marking and the
+  convergence test are C's (per-hit name comparison;
+  `nnew == 0 && nseq <= prev`). The jackhmmer CLI loop uses it; output, tables,
+  `-A` and `--chkali` files identical to the baseline; +0.5% instructions.
+  `tests/jackhmmer_api.rs`, `examples/jackhmmer.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

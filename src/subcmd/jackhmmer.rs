@@ -8,19 +8,19 @@ use std::path::{Path, PathBuf};
 use clap::{ArgAction, Parser};
 
 use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
+
 use hmmer_pure_rs::builder;
-use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa::Msa;
-use hmmer_pure_rs::pipeline::{Pipeline, PipelineOptions, Threshold};
+use hmmer_pure_rs::pipeline::{PipelineOptions, Threshold};
 use hmmer_pure_rs::prior::PriorStrategy;
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
+use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
-use hmmer_pure_rs::simd::oprofile::OProfile;
-use hmmer_pure_rs::tophits::{Hit, TopHits};
-use hmmer_pure_rs::trace::{State, Trace};
+use hmmer_pure_rs::{
+    IterationState, IterativeSearch, IterativeSearchOptions, RoundResults, ScoreMatrixSource,
+    SequenceModelBuilder, SequenceScoring,
+};
 
 const TARGET_BATCH_SIZE: usize = 256;
 
@@ -474,7 +474,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args = Args::parse_from(&args);
     let pipeline_opts = pipeline_options(&args);
     // Filter thresholds as the pipeline applies them, for the statistics block.
-    let filter_thresholds = Pipeline::from_options(&pipeline_opts, false);
     if args.cut_ga {
         println!("Failed to parse command line: jackhmmer does not accept a --cut-ga option");
         std::process::exit(1);
@@ -566,20 +565,45 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
 
     let abc = Alphabet::amino();
-    let bg = Bg::new(&abc);
 
     // p7_builder_Create() + p7_builder_{Set,Load}ScoreSystem(),
     // jackhmmer.c:938-939.
-    let mut builder = Builder::new(abc.abc_type).with_seed(args.seed);
-    let score_system = if let Some(mxfile) = args.mxfile.as_ref() {
-        builder.set_score_system(Some(mxfile), args.popen, args.pextend, &bg, &abc)
-    } else {
-        builder.load_score_system(&args.matrix, args.popen, args.pextend, &bg, &abc)
+    let mut scoring = SequenceScoring::protein();
+    scoring.matrix = match args.mxfile.as_ref() {
+        Some(mxfile) => ScoreMatrixSource::File(mxfile.clone()),
+        None => ScoreMatrixSource::Builtin(args.matrix.clone()),
     };
-    if let Err(e) = score_system {
-        eprintln!("\nError: Failed to set single query seq score system:\n{e}\n");
+    scoring.popen = args.popen;
+    scoring.pextend = args.pextend;
+    // bld->EmL .. bld->Eft (p7_builder.c:113-119).
+    scoring.calibration = CalibrationConfig {
+        em_l: args.em_l,
+        em_n: args.em_n,
+        ev_l: args.ev_l,
+        ev_n: args.ev_n,
+        ef_l: args.ef_l,
+        ef_n: args.ef_n,
+        eft: args.eft,
+    };
+    let models = SequenceModelBuilder::new(abc.abc_type, &scoring, args.seed).unwrap_or_else(|e| {
+        eprintln!(
+            "\nError: Failed to set single query seq score system:\n{}\n",
+            crate::subcmd::error_detail(&e)
+        );
         std::process::exit(1);
-    }
+    });
+    let mut search_options = IterativeSearchOptions::default();
+    search_options.search.pipeline = pipeline_opts.clone();
+    // jackhmmer searches in parallel batches of 256 targets on the global
+    // pool (sized by --cpu above).
+    search_options.search.threads = 0;
+    search_options.search.batch_size = TARGET_BATCH_SIZE;
+    search_options.scoring = scoring;
+    search_options.weighting = rebuild_weighting;
+    search_options.effective_seqs = rebuild_effn;
+    search_options.prior = rebuild_prior;
+    search_options.fragment_threshold = args.fragthresh;
+    search_options.max_rounds = args.max_iterations;
 
     let mut output_file = args.output.as_ref().map(|p| {
         crate::subcmd::hmmsearch::create_output_file_or_exit(
@@ -714,7 +738,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .unwrap();
     }
     write_jackhmmer_option_header(&mut out, &args, &cmdline);
-    let textw = if args.notextw { 0 } else { args.textw };
+    let report_options = ReportOptions {
+        show_accessions: args.show_acc,
+        alignments: !args.noali,
+        line_width: (!args.notextw).then_some(args.textw),
+        ..ReportOptions::default()
+    };
     if args.notextw {
         writeln!(out, "# max ASCII text line length:      unlimited").unwrap();
     } else if args.textw != 120 {
@@ -821,18 +850,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     writeln!(out).unwrap();
 
     let table_cmdline = normalize_jackhmmer_table_cmdline(&cmdline);
-    let calibration_config = CalibrationConfig {
-        em_l: args.em_l,
-        em_n: args.em_n,
-        ev_l: args.ev_l,
-        ev_n: args.ev_n,
-        ef_l: args.ef_l,
-        ef_n: args.ef_n,
-        eft: args.eft,
-    };
-    // bld->EmL .. bld->Eft (p7_builder.c:113-119).
-    builder.calibration = calibration_config;
-
     // Read query sequences. C jackhmmer runs the full iterative search once
     // for each FASTA record and keeps the outer report/footer shared.
     let mut query_sqf = open_sequence_file(&args.seqfile, &abc, args.qformat.as_deref())
@@ -867,404 +884,105 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
         writeln!(out).unwrap();
 
-        let query_tr = exact_match_query_trace(query_sq.n);
-
-        let mut prev_included_names: Vec<String> = Vec::new();
-        let mut prev_msa_nseq = 1usize;
-        let mut prev_hmm: Option<hmmer_pure_rs::hmm::Hmm> = None;
-        let mut final_hits: Option<TopHits> = None;
-        let mut final_z: Option<f64> = None;
-        let mut final_domz: Option<f64> = None;
-        let mut final_model_len: Option<usize> = None;
-        // MSA of included hits from the previous round. Built once at the
-        // bottom of each iteration (matching C jackhmmer.c:683) and reused at
-        // the top of the next iteration to rebuild the HMM, by `--chkali` at
-        // the bottom of the current iteration, and (after the loop) by `-A`.
-        // C builds the same `msa` once per round (jackhmmer.c:683-691, 723).
-        let mut final_msa: Option<Msa> = None;
-
-        for iteration in 1..=args.max_iterations {
-            // Build HMM for this iteration
-            let hmm = if iteration == 1 {
-                // First iteration: single-sequence HMM (phmmer-style)
-                // p7_SingleBuilder(), jackhmmer.c:1020.
-                builder
-                    .single_builder(&query_sq.name, &query_sq.dsq, query_sq.n, &abc, &bg)
-                    .unwrap_or_else(|e| {
-                        eprintln!("\nError: build failed: {e}");
-                        std::process::exit(1);
-                    })
-            } else {
-                // C jackhmmer.c:683 builds the round's MSA once at end of
-                // iteration; the same `msa` object is then handed to
-                // `p7_Builder` at the top of the next round (line 605) and
-                // freed at line 620. Mirror that: the MSA built at end of
-                // the prior iteration is stashed in `final_msa`; take it
-                // here so the rebuild consumes it and the storage is freed
-                // before the new round's pipeline allocates `all_hits`.
-                let msa = final_msa.take();
-                // Match C jackhmmer.c:595's "destroy info->th at top of round":
-                // the prior round's tophits (with all alidisplay payloads) is
-                // no longer needed once its MSA has been materialized. Drop it
-                // before the new round's all_hits accumulator and pipeline
-                // scratch start growing.
-                final_hits = None;
-
-                let Some(msa) = msa else {
-                    writeln!(out, "@@ No hits to build MSA from. Stopping.").unwrap();
+        let mut search = IterativeSearch::with_models(&query_sq, &models, search_options.clone())
+            .unwrap_or_else(|e| {
+                eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+                std::process::exit(1);
+            });
+        let mut last: Option<RoundResults> = None;
+        loop {
+            let mut round = match search.begin_round() {
+                Ok(Some(round)) => round,
+                Ok(None) => {
+                    if search.state() == IterationState::NoAlignment {
+                        // C frees the previous round's hits before finding
+                        // there is nothing to build from.
+                        last = None;
+                        writeln!(out, "@@ No hits to build MSA from. Stopping.").unwrap();
+                    }
                     break;
-                };
-                let prev_included_count = prev_included_names.len();
-                let _ = prev_hmm
-                    .as_ref()
-                    .expect("jackhmmer rebuild requested without previous-round HMM");
-                let mut hmm = builder::build_hmm_from_msa_with_prior(
-                    &msa,
-                    &abc,
-                    &bg,
-                    0.5,
-                    args.fragthresh,
-                    true,
-                    rebuild_weighting,
-                    rebuild_effn,
-                    rebuild_prior,
-                    // jackhmmer.c uses one P7_BUILDER (created once with the
-                    // user's --EmL/--EmN/--EvL/--EvN/--EfL/--EfN/--Eft) for
-                    // every round, so round 2+ rebuilds must calibrate with
-                    // the same config as round 1, not Easel defaults.
-                    calibration_config,
-                    args.seed,
-                )
-                // jackhmmer.c:683 does not check p7_Builder's status, but
-                // p7_Calibrate's failure is fatal in every driver that does;
-                // report it the same way rather than search with bad STATS.
+                }
+                Err(e) => {
+                    eprintln!("\nError: build failed: {}", crate::subcmd::error_detail(&e));
+                    std::process::exit(1);
+                }
+            };
+            // jackhmmer.c:595: the previous round's hits are freed here.
+            drop(last.take());
+            round
+                .write_banner(&mut out)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            if let Some(prefix) = &args.chkhmm {
+                write_hmm_checkpoint(prefix, round.number(), round.hmm());
+            }
+
+            let mut sqf = open_sequence_file(&args.seqdb, &abc, args.tformat.as_deref())
                 .unwrap_or_else(|e| {
-                    eprintln!("\nError: build failed: {e}");
+                    eprintln!("Error: {}", e);
                     std::process::exit(1);
                 });
-                // Stash counts needed for the header banner, then drop the
-                // MSA — C does the equivalent at jackhmmer.c:620 right after
-                // the builder consumes it.
-                let msa_nseq_for_banner = msa.nseq;
-                drop(msa);
-                if !query_sq.desc.is_empty() {
-                    hmm.desc = Some(query_sq.desc.clone());
-                    hmm.flags |= hmmer_pure_rs::hmm::P7H_DESC;
-                }
-                writeln!(out, "@@").unwrap();
-                writeln!(out, "@@ Round:                  {}", iteration).unwrap();
-                writeln!(
-                out,
-                "@@ Included in MSA:        {} subsequences (query + {} subseqs from {} targets)",
-                msa_nseq_for_banner,
-                msa_nseq_for_banner.saturating_sub(1),
-                prev_included_count
-            )
-                .unwrap();
-                writeln!(out, "@@ Model size:             {} positions", hmm.m).unwrap();
-                writeln!(out, "@@").unwrap();
-                writeln!(out).unwrap();
-                hmm
-            };
-
-            if let Some(prefix) = &args.chkhmm {
-                write_hmm_checkpoint(prefix, iteration, &hmm);
-            }
-
-            // Configure profile and search
-            let mut local_bg = bg.clone();
-            local_bg.set_filter(hmm.m, &hmm.compo);
-            let mut gm = Profile::new(hmm.m, &abc);
-            profile::profile_config(&hmm, &local_bg, &mut gm, 400, P7_LOCAL);
-            let om = OProfile::convert(&gm);
-
-            // Search the target DB in bounded batches so RSS scales with
-            // the batch size instead of the full database size.
-            use rayon::prelude::*;
-            let mut all_hits = Vec::new();
-            let mut z = 0usize;
-            let mut total_residues = 0u64;
-            let mut stats = PipelineStats::default();
-            {
-                let mut sqf = open_sequence_file(&args.seqdb, &abc, args.tformat.as_deref())
-                    .unwrap_or_else(|e| {
+            let mut session = round.begin_search();
+            let mut sq = Sequence::new();
+            loop {
+                match sqf.read(&mut sq) {
+                    Ok(true) => session.add(&sq).unwrap_or_else(|e| {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }),
+                    Ok(false) => break,
+                    Err(e) => {
                         eprintln!("Error: {}", e);
                         std::process::exit(1);
-                    });
-                let mut sq = Sequence::new();
-                let mut batch: Vec<(u64, Sequence)> = Vec::with_capacity(TARGET_BATCH_SIZE);
-
-                loop {
-                    while batch.len() < TARGET_BATCH_SIZE {
-                        match sqf.read(&mut sq) {
-                            Ok(true) => {
-                                z += 1;
-                                total_residues += sq.n as u64;
-                                batch.push((z as u64, sq.clone()));
-                                sq.reuse();
-                            }
-                            Ok(false) => break,
-                            Err(e) => {
-                                eprintln!("Error: {}", e);
-                                std::process::exit(1);
-                            }
-                        }
                     }
-
-                    if batch.is_empty() {
-                        break;
-                    }
-
-                    let batch_hits: Vec<(Option<Hit>, u64, u64, u64, u64)> = batch
-                        .par_iter()
-                        .map_init(
-                            || {
-                                hmmer_pure_rs::util::simd_env::init();
-                                let lb = local_bg.clone();
-                                let lgm = gm.clone();
-                                let lom = om.clone();
-                                let mut lpli = Pipeline::from_options(&pipeline_opts, false);
-                                lpli.new_model(&lgm);
-                                (lb, lgm, lom, lpli)
-                            },
-                            |(lb, lgm, lom, lpli), (target_idx, sq)| {
-                                // Mirror C's `p7_pipeline_Reuse`: zero the per-target
-                                // counters before each target so the returned counts
-                                // reflect only this sequence (the outer loop sums them
-                                // into `stats`). DP scratch / profile / oprofile / bg
-                                // are reused across all of this worker's targets.
-                                lpli.n_targets = target_idx.saturating_sub(1);
-                                lpli.reset_counts();
-
-                                lb.set_length(sq.n);
-
-                                let mut lth = TopHits::new();
-                                let hit = if lpli.run(lgm, lom, lb, &hmm, sq, &mut lth) {
-                                    lth.hits.into_iter().next()
-                                } else {
-                                    None
-                                };
-                                (
-                                    hit,
-                                    lpli.n_past_msv,
-                                    lpli.n_past_bias,
-                                    lpli.n_past_vit,
-                                    lpli.n_past_fwd,
-                                )
-                            },
-                        )
-                        .collect();
-                    for (hit, msv, bias, vit, fwd) in batch_hits {
-                        stats.n_past_msv += msv;
-                        stats.n_past_bias += bias;
-                        stats.n_past_vit += vit;
-                        stats.n_past_fwd += fwd;
-                        if let Some(hit) = hit {
-                            all_hits.push(hit);
-                        }
-                    }
-                    batch.clear();
                 }
             }
-
-            let mut th = TopHits::new();
-            th.hits = all_hits;
-            let n_targets = z as u64;
-            let z = args.z_value.unwrap_or(n_targets as f64);
-            final_z = Some(z);
-            th.sort_by_sortkey();
-            {
-                let tmp_pli = Pipeline::from_options(&pipeline_opts, false);
-                th.threshold(&tmp_pli, z, z);
-                let domz = args.domz_value.unwrap_or(th.nreported as f64);
-                if domz != z {
-                    th.threshold(&tmp_pli, z, domz);
-                }
-                final_domz = Some(domz);
+            let results = session
+                .finish()
+                .and_then(|r| round.complete(r))
+                .unwrap_or_else(|e| {
+                    eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+                    std::process::exit(1);
+                });
+            results
+                .write_report(&mut out, &report_options)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            if let (Some(prefix), Some(msa)) = (&args.chkali, results.alignment()) {
+                write_msa_checkpoint(prefix, results.number(), msa);
             }
-            for hit in &mut th.hits {
-                if hit.flags & hmmer_pure_rs::tophits::P7_IS_INCLUDED != 0
-                    && !prev_included_names.iter().any(|prev| prev == &hit.name)
-                {
-                    hit.flags |= hmmer_pure_rs::tophits::P7_IS_NEW;
-                } else {
-                    hit.flags &= !hmmer_pure_rs::tophits::P7_IS_NEW;
-                }
-            }
-            crate::report::write_standard_stdout_tables(
-                &mut out,
-                &th,
-                &hmm.name,
-                hmm.acc.as_deref().unwrap_or(""),
-                hmm.m,
-                hmm.cs.as_deref(),
-                z,
-                final_domz.unwrap_or(z),
-                textw,
-                args.show_acc,
-                args.noali,
-                true,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-            crate::report::write_pipeline_statistics(
-                &mut out,
-                &crate::report::PipelineStatistics {
-                    mode: crate::report::StatsMode::SearchSeqs,
-                    long_targets: false,
-                    nmodels: 1,
-                    nnodes: hmm.m as u64,
-                    nseqs: n_targets,
-                    nres: total_residues,
-                    past_msv: stats.n_past_msv,
-                    past_bias: stats.n_past_bias,
-                    past_vit: stats.n_past_vit,
-                    past_fwd: stats.n_past_fwd,
-                    n_output: 0,
-                    pos_output: 0,
-                    f1: filter_thresholds.f1,
-                    f2: filter_thresholds.f2,
-                    f3: filter_thresholds.f3,
-                    z,
-                    domz: final_domz.unwrap_or(z),
-                    z_set_by_option: args.z_value.is_some(),
-                    domz_set_by_option: args.domz_value.is_some(),
-                },
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-            writeln!(out).unwrap();
-            let new_included_names: Vec<String> = th
-                .hits
-                .iter()
-                .filter(|hit| hit.flags & hmmer_pure_rs::tophits::P7_IS_INCLUDED != 0)
-                .map(|hit| hit.name.clone())
-                .collect();
-            let msa_nseq = th
-                .hits
-                .iter()
-                .filter(|hit| hit.flags & hmmer_pure_rs::tophits::P7_IS_INCLUDED != 0)
-                .map(|hit| hit.dcl.iter().filter(|dom| dom.is_included).count())
-                .sum::<usize>()
-                + 1;
-            final_hits = Some(th);
-            final_model_len = Some(hmm.m);
-            prev_hmm = Some(hmm.clone());
-
-            // Build the round MSA ONCE (matching C jackhmmer.c:683's single
-            // `p7_tophits_Alignment` call per round). The same object is then
-            // reused by `--chkali` below, by the next iteration's HMM build
-            // (taken via `final_msa.take()` at the top of the loop), and by
-            // `-A` after the loop ends. The previous round's MSA was either
-            // consumed by this round's rebuild or dropped at the top of this
-            // iteration, so the stash holds at most one MSA at a time.
-            let msa = hmmer_pure_rs::tophits::included_alignment(
-                final_hits.as_ref().unwrap(),
-                &abc,
-                hmm.m,
-                Some((&query_sq, &query_tr)),
-                true, // p7_ALL_CONSENSUS_COLS (jackhmmer.c:683)
-                &format!("{}-i{}", query_sq.name, iteration),
-            )
-            .map(|mut msa| {
-                if !query_sq.desc.is_empty() {
-                    msa.desc = Some(query_sq.desc.clone());
-                }
-                msa.author = Some("jackhmmer (HMMER 3.4)".to_string());
-                msa
-            });
-
-            if let (Some(prefix), Some(ref msa)) = (&args.chkali, &msa) {
-                write_msa_checkpoint(prefix, iteration, msa);
-            }
-
-            final_msa = msa;
-
-            // Check convergence
-            let n_new = new_included_names
-                .iter()
-                .filter(|name| !prev_included_names.iter().any(|prev| prev == *name))
-                .count();
-            writeln!(out, "@@ New targets included:   {}", n_new).unwrap();
-            writeln!(
-                out,
-                "@@ New alignment includes: {} subseqs (was {}), including original query",
-                msa_nseq, prev_msa_nseq
-            )
-            .unwrap();
-
-            // Convergence test, faithful to jackhmmer.c serial_master() line 702:
-            //   `if (nnew_targets == 0 && msa->nseq <= prv_msa_nseq)`.
-            // C compares the new MSA's subsequence count against the previous
-            // round's; it has no `iteration > 1` guard (round 1 with no
-            // included hits converges immediately, msa->nseq==1<=prv==1).
-            if n_new == 0 && msa_nseq <= prev_msa_nseq {
-                writeln!(out, "@@").unwrap();
-                writeln!(out, "@@ CONVERGED (in {} rounds). ", iteration).unwrap();
-                writeln!(out, "@@").unwrap();
-                writeln!(out).unwrap();
-                break;
-            }
-
-            if iteration < args.max_iterations {
-                writeln!(out, "@@ Continuing to next round.").unwrap();
-                writeln!(out).unwrap();
-            }
-
-            prev_included_names = new_included_names;
-            prev_msa_nseq = msa_nseq;
+            last = Some(results);
         }
 
-        if let Some(ref mut f) = tblout_file {
-            if let (Some(ref th), Some(z)) = (&final_hits, final_z) {
-                let show_header = !wrote_tblout_header;
-                crate::report::write_tblout(
-                    f,
-                    &query_sq.name,
-                    Some(&query_sq.acc),
-                    th,
-                    z,
-                    show_header,
-                )
+        if let (Some(f), Some(last)) = (tblout_file.as_mut(), last.as_ref()) {
+            last.results()
+                .write_tblout(f, !wrote_tblout_header)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-                wrote_tblout_header = true;
-            }
+            wrote_tblout_header = true;
         }
-        if let Some(ref mut f) = domtblout_file {
-            if let (Some(ref th), Some(z), Some(domz), Some(qlen)) =
-                (&final_hits, final_z, final_domz, final_model_len)
-            {
-                let show_header = !wrote_domtblout_header;
-                crate::report::write_domtblout(
-                    f,
-                    &query_sq.name,
-                    Some(&query_sq.acc),
-                    qlen,
-                    th,
-                    z,
-                    domz,
-                    show_header,
-                )
+        if let (Some(f), Some(last)) = (domtblout_file.as_mut(), last.as_ref()) {
+            last.results()
+                .write_domtblout(f, !wrote_domtblout_header)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-                wrote_domtblout_header = true;
-            }
+            wrote_domtblout_header = true;
         }
         if let Some(ref mut f) = ali_file {
-            // Reuse the MSA already built at the end of the final iteration
-            // (matching C jackhmmer.c:723's reuse of the single per-round
-            // `msa`). When no rounds ran or no hits were found, `final_msa`
-            // is None and no `-A` block is emitted.
-            if let Some(ref msa) = final_msa {
-                // jackhmmer.c:723-724: Stockholm if textw > 0, else Pfam.
-                write_stockholm_msa_for_textw(f, msa, textw)
+            // jackhmmer.c:723-724: the final round's alignment, Stockholm if
+            // textw > 0, else Pfam.
+            if let Some(msa) = last.as_ref().and_then(|l| l.alignment()) {
+                last.as_ref()
+                    .map_or(Ok(()), |l| l.write_alignment(f, report_options.line_width))
                     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                 writeln!(
                     out,
                     "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",
                     msa.nseq,
-                    args.ali_outfile.as_ref().unwrap().display()
+                    args.ali_outfile
+                        .as_ref()
+                        .map_or_else(String::new, |p| p.display().to_string())
                 )
-                .unwrap();
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             }
-            f.flush().unwrap();
+            f.flush()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
 
         writeln!(out, "//").unwrap();
@@ -1481,29 +1199,9 @@ fn open_sequence_file(
     }
 }
 
-#[derive(Default)]
-struct PipelineStats {
-    n_past_msv: u64,
-    n_past_bias: u64,
-    n_past_vit: u64,
-    n_past_fwd: u64,
-}
-
 /// Build a degenerate trace for the round-1 single-sequence query that simply
 /// walks B -> M1..Mn -> E. Used so the query can be re-included verbatim when
 /// constructing the included-hit MSA for the next round.
-fn exact_match_query_trace(model_len: usize) -> Trace {
-    let mut tr = Trace::new();
-    tr.append(State::B, 0, 0);
-    for i in 1..=model_len {
-        tr.append(State::M, i, i);
-    }
-    tr.append(State::E, 0, 0);
-    tr.m = model_len;
-    tr.l = model_len;
-    tr
-}
-
 /// Write the HMM produced at `iteration` to `<prefix>-<iteration>.hmm`.
 fn write_hmm_checkpoint(prefix: &Path, iteration: usize, hmm: &hmmer_pure_rs::hmm::Hmm) {
     let path = checkpoint_path(prefix, iteration, "hmm");
