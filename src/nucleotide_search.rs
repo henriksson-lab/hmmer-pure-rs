@@ -24,7 +24,7 @@ use crate::pipeline::{Pipeline, PipelineOptions, Threshold};
 use crate::profile::{self, hmm_average_match_composition, Profile, P7_LOCAL};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
-use crate::subcmd::nhmmer::{
+use crate::longtarget::{
     nhmmer_max_length, search_sequence, NhmmerBiasWindowLengths, NhmmerThresholdConfig,
 };
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};

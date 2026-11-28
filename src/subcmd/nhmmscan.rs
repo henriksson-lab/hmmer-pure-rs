@@ -480,8 +480,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 }
             }
             let threshold_config =
-                crate::subcmd::nhmmer::NhmmerThresholdConfig::from_pipeline(&threshold_pli);
-            let bias_windows = crate::subcmd::nhmmer::NhmmerBiasWindowLengths {
+                crate::longtarget::NhmmerThresholdConfig::from_pipeline(&threshold_pli);
+            let bias_windows = crate::longtarget::NhmmerBiasWindowLengths {
                 b1: args.b1,
                 b2: args.b2,
                 b3: args.b3,
@@ -514,7 +514,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     l: sq.l,
                     taxid: -1,
                 };
-                let mut rc_hits = crate::subcmd::nhmmer::search_sequence(
+                let mut rc_hits = crate::longtarget::search_sequence(
                     &rc_sq,
                     &search_hmm,
                     &gm,
@@ -543,7 +543,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             }
 
             if do_watson {
-                hits.extend(crate::subcmd::nhmmer::search_sequence(
+                hits.extend(crate::longtarget::search_sequence(
                     &sq,
                     &search_hmm,
                     &gm,
