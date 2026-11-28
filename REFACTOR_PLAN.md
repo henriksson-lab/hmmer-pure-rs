@@ -258,13 +258,13 @@ Groundwork tasks:
   - nhmmer resets F1 to its method default after creation, also under `--max` (nhmmer.c:1020);
   - phmmer's hidden `--cut_*` behaviour (`from_options` sets the four bit thresholds to 0.0, as C).
 
-### 1b. Long-target pipeline and FM seeding out of `subcmd/nhmmer.rs`
-- [ ] **Move the long-target pipeline** into `src/longtarget.rs`:
+### 1b. Long-target pipeline and FM seeding out of `subcmd/nhmmer.rs` — moves done 2026-11-28
+- [x] **Move the long-target pipeline** into `src/longtarget.rs`:
   - `p7_pipeline_longtarget`, `search_sequence`, `NhmmerThresholdConfig`, `NhmmerBiasWindowLengths`, `NhmmerCandidateWindow`;
   - `nhmmer_max_length` and `c_style_blocked_msv_residue_count`;
   - the crick coordinate flip (shared by nhmmer, nhmmscan and `NucleotideSearcher`; nhmmscan has `convert_crick_hits_to_forward`).
-- [ ] **Bundle the arguments.** Replace the 22-argument `search_sequence` signature with a `LongTargetConfig` struct.
-- [ ] **Move the FM code** into `src/fm_search.rs`:
+- [x] **Bundle the arguments.** `search_sequence` / `p7_pipeline_longtarget` take `LongTargetModel`, `LongTargetConfig` (built by `LongTargetConfig::from_pipeline`) and `LongTargetCounters`. The crick flip is one shared `complement_hits_to_forward`.
+- [x] **Move the FM code** into `src/fm_search.rs` (the FM unit tests still live in `subcmd/nhmmer.rs`; move them with the `FmDatabase` work):
   - `NhmmerTargetDb`, `NhmmerFmIndexRecord`, `NhmmerFmSequenceMeta`, `NhmmerSearchFmContext`, `NhmmerFmSeedConfig`;
   - `parse_makehmmerdb_target_database`, `precompute_c_faithful_fm_windows`, `fm_seed_candidate_windows_with_config` and their helpers.
 - [ ] **In-memory FM storage.** Add a `Vec`/owned-bytes variant to `MmapStorage` (or confirm the existing `mapped = None` path copies), so an `FmDatabase` can come from `&[u8]`.

@@ -519,7 +519,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     None,
                     None,
                 )?;
-                convert_crick_hits_to_forward(&mut rc_hits, sq.n);
+                crate::longtarget::complement_hits_to_forward(&mut rc_hits, sq.n, 0);
                 hits.extend(rc_hits);
             }
 
@@ -1162,27 +1162,6 @@ fn pipeline_options(args: &Args) -> PipelineOptions {
     opts.seed = args.seed;
     opts.bias_windows = [args.b1, args.b2, args.b3];
     opts
-}
-
-fn convert_crick_hits_to_forward(hits: &mut [hmmer_pure_rs::tophits::Hit], n: usize) {
-    for hit in hits {
-        for dom in &mut hit.dcl {
-            let ali_hi = n as i64 - dom.iali + 1;
-            let ali_lo = n as i64 - dom.jali + 1;
-            dom.iali = ali_hi;
-            dom.jali = ali_lo;
-            let env_hi = n as i64 - dom.ienv + 1;
-            let env_lo = n as i64 - dom.jenv + 1;
-            dom.ienv = env_hi;
-            dom.jenv = env_lo;
-            if let Some(ref mut ad) = dom.ad {
-                let ad_hi = n.saturating_sub(ad.sqfrom) + 1;
-                let ad_lo = n.saturating_sub(ad.sqto) + 1;
-                ad.sqfrom = ad_hi;
-                ad.sqto = ad_lo;
-            }
-        }
-    }
 }
 
 #[cfg(test)]

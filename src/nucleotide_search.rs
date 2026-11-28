@@ -25,7 +25,7 @@ use crate::profile::{self, hmm_average_match_composition, Profile, P7_LOCAL};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
 use crate::longtarget::{
-    nhmmer_max_length, search_sequence, LongTargetConfig, LongTargetCounters, LongTargetModel,
+    complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig, LongTargetCounters, LongTargetModel,
 };
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::{c_exp_f64, c_log_f64};
@@ -323,19 +323,7 @@ impl NucleotideSearcher {
             let mut rc_hits = run(&rc, true)?;
             // Back to forward-strand coordinates; minus-strand hits keep
             // start > end, as in nhmmer output.
-            let n = sq.n as i64;
-            for hit in &mut rc_hits {
-                for dom in &mut hit.dcl {
-                    dom.iali = n - dom.iali + 1;
-                    dom.jali = n - dom.jali + 1;
-                    dom.ienv = n - dom.ienv + 1;
-                    dom.jenv = n - dom.jenv + 1;
-                    if let Some(ad) = dom.ad.as_mut() {
-                        ad.sqfrom = sq.n.saturating_sub(ad.sqfrom) + 1;
-                        ad.sqto = sq.n.saturating_sub(ad.sqto) + 1;
-                    }
-                }
-            }
+            complement_hits_to_forward(&mut rc_hits, sq.n, 0);
             out.hits.extend(rc_hits);
         }
         for hit in &mut out.hits {

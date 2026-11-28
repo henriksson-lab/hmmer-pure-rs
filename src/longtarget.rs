@@ -118,6 +118,40 @@ pub(crate) struct LongTargetCounters {
     pub(crate) fwd: std::sync::atomic::AtomicU64,
 }
 
+/// C: part of p7_pli_postViterbi_LongTarget (hmmer/src/p7_pipeline.c), strand flip
+///
+/// Convert hits found on the reverse complement of a length-`n` target back to
+/// forward-strand coordinates. As in nhmmer output, minus-strand hits then have
+/// start > end. `fm_adjust` is 1 for FM-index targets (whose reverse strand
+/// coordinates are off by one, as in C) and 0 otherwise.
+///
+/// C folds the flip, the sequence start and the window start into one
+/// expression (`iali = seq_start - (window_start + iali) + 2`); here the window
+/// offset is applied inside `p7_pipeline_longtarget`, and targets are whole
+/// sequences (seq_start = 1), which makes the two forms identical.
+pub(crate) fn complement_hits_to_forward(hits: &mut [crate::tophits::Hit], n: usize, fm_adjust: i64) {
+    let n_i = n as i64;
+    let adj_u = fm_adjust as usize;
+    for hit in hits {
+        for dom in &mut hit.dcl {
+            let ali_hi = n_i - dom.iali + 1 - fm_adjust;
+            let ali_lo = n_i - dom.jali + 1 - fm_adjust;
+            dom.iali = ali_hi;
+            dom.jali = ali_lo;
+            let env_hi = n_i - dom.ienv + 1 - fm_adjust;
+            let env_lo = n_i - dom.jenv + 1 - fm_adjust;
+            dom.ienv = env_hi;
+            dom.jenv = env_lo;
+            if let Some(ref mut ad) = dom.ad {
+                let ad_hi = n.saturating_sub(ad.sqfrom) + 1 - adj_u;
+                let ad_lo = n.saturating_sub(ad.sqto) + 1 - adj_u;
+                ad.sqfrom = ad_hi;
+                ad.sqto = ad_lo;
+            }
+        }
+    }
+}
+
 impl LongTargetCounters {
     /// Add `other`'s counts to these.
     pub(crate) fn merge(&self, other: &Self) {

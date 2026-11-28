@@ -1595,27 +1595,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     // the currently-green crick coordinate parity, so the
                     // verified-equivalent two-step form is kept deliberately.
                     let fm_complement_adjust = i64::from(!target_db.fm_index_records.is_empty());
-                    for hit in &mut rc_hits {
-                        for dom in &mut hit.dcl {
-                            // Both forward coords; ali higher first, lower second.
-                            let ali_hi = sq.n as i64 - dom.iali + 1 - fm_complement_adjust;
-                            let ali_lo = sq.n as i64 - dom.jali + 1 - fm_complement_adjust;
-                            dom.iali = ali_hi;
-                            dom.jali = ali_lo;
-                            let env_hi = sq.n as i64 - dom.ienv + 1 - fm_complement_adjust;
-                            let env_lo = sq.n as i64 - dom.jenv + 1 - fm_complement_adjust;
-                            dom.ienv = env_hi;
-                            dom.jenv = env_lo;
-                            if let Some(ref mut ad) = dom.ad {
-                                let ad_hi = sq.n.saturating_sub(ad.sqfrom) + 1
-                                    - fm_complement_adjust as usize;
-                                let ad_lo = sq.n.saturating_sub(ad.sqto) + 1
-                                    - fm_complement_adjust as usize;
-                                ad.sqfrom = ad_hi;
-                                ad.sqto = ad_lo;
-                            }
-                        }
-                    }
+                    complement_hits_to_forward(&mut rc_hits, sq.n, fm_complement_adjust);
                     hits.extend(rc_hits);
                 }
 
