@@ -159,6 +159,27 @@ pub struct SeqFile<R: Read> {
     at_eof: bool,
 }
 
+impl<'a> SeqFile<&'a [u8]> {
+    /// Read sequences from text in memory (FASTA, UniProt, GenBank, EMBL or
+    /// Stockholm, detected as for files), digitized with `abc`.
+    ///
+    /// ```
+    /// use hmmer_pure_rs::{sequence::SeqFile, Alphabet, Sequence};
+    /// let abc = Alphabet::amino();
+    /// let mut file = SeqFile::from_bytes(b">s1\nACDEF\n>s2\nGHIK\n", abc);
+    /// let mut seq = Sequence::new();
+    /// let mut names = Vec::new();
+    /// while file.read(&mut seq)? {
+    ///     names.push(seq.name.clone());
+    /// }
+    /// assert_eq!(names, ["s1", "s2"]);
+    /// # Ok::<(), hmmer_pure_rs::errors::HmmerError>(())
+    /// ```
+    pub fn from_bytes(bytes: &'a [u8], abc: Alphabet) -> Self {
+        Self::new(bytes, abc)
+    }
+}
+
 impl<R: Read> SeqFile<R> {
     /// Wrap a `Read` source as a buffered sequence file using alphabet `abc`.
     /// Format autodetection happens on the first line of [`Self::read`].

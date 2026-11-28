@@ -288,10 +288,10 @@ Groundwork tasks:
 - [x] **Single entry point.** `msa::write_msa(out, &Msa, MsaFormat, is_amino)` covers Stockholm, Pfam, A2M, PSIBLAST, AFA, Clustal, ClustalLike, SELEX, PHYLIP and PHYLIPS.
 - [ ] **Alphabet guessing.** `guess_alphabet(&Msa)` and `guess_alphabet_from_sequences` go in `alphabet.rs`. The copies to remove are in hmmbuild :1395, alimask :616, nhmmer and makehmmerdb :400. (Checked 2026-11-28: hmmbuild and alimask are identical, but nhmmer's and makehmmerdb's differ — verify each against C `esl_msa_GuessAlphabet` / `esl_sq_GuessAlphabet` before merging; do it with Phase 2 rows 3 and 8.)
 
-### 1e. In-memory readers
-- [ ] **HMM files.** `read_hmms_from_bytes(&[u8])` / `read_hmms_from_reader(impl Read)` with format and gzip auto-detection, matching what the path versions do.
-- [ ] **Sequence files.** `SeqFile::from_bytes(&[u8], abc)` as a convenience.
-- [ ] **Score matrices.** Make `ScoreMatrix::read(text, ..)` the documented path; `Builder::set_score_system` should not need a file.
+### 1e. In-memory readers — done 2026-11-28
+- [x] **HMM files.** (`hmmfile::HmmReader` streams records from a path, any `Read` or bytes, detecting gzip and ASCII/binary from the leading bytes; `read_hmms_from_bytes` / `read_hmms_from_reader` collect them.) `read_hmms_from_bytes(&[u8])` / `read_hmms_from_reader(impl Read)` with format and gzip auto-detection, matching what the path versions do.
+- [x] **Sequence files.** `SeqFile::from_bytes(&[u8], abc)` as a convenience.
+- [x] **Score matrices.** `ScoreMatrix::read(text, ..)` parses from text and `Builder::set_score_system_from_matrix` takes the parsed matrix; no file needed.
 
 ## Phase 2: high-level API, one command at a time
 

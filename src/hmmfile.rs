@@ -232,6 +232,174 @@ pub fn read_hmms<R: Read>(reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
     Ok(hmms)
 }
 
+/// Streaming reader of HMM records from any source: a file, a reader or bytes
+/// in memory.
+///
+/// Detects gzip compression and the ASCII or binary save format from the
+/// leading bytes, then yields one HMM at a time, so a large database (Pfam)
+/// never has to be held in memory as a whole. As with the file readers, all
+/// records must share an alphabet, and ASCII records must share a HMMER3
+/// format version unless [`Self::allow_mixed_formats`] is set.
+///
+/// ```no_run
+/// use hmmer_pure_rs::hmmfile::HmmReader;
+/// for hmm in HmmReader::open(std::path::Path::new("Pfam-A.hmm.gz"))? {
+///     let hmm = hmm?;
+///     println!("{} M={}", hmm.name, hmm.m);
+/// }
+/// # Ok::<(), hmmer_pure_rs::errors::HmmerError>(())
+/// ```
+pub struct HmmReader<'a> {
+    source: HmmSource<'a>,
+    expected_abc: Option<AlphabetType>,
+    expected_format: Option<String>,
+    allow_mixed_formats: bool,
+    nread: usize,
+    failed: bool,
+}
+
+enum HmmSource<'a> {
+    Ascii(CappedLineReader<BufReader<Box<dyn Read + 'a>>>),
+    Binary(BufReader<Box<dyn Read + 'a>>),
+}
+
+/// Read up to `n` bytes (fewer only at end of input).
+fn read_prefix(reader: &mut dyn Read, n: usize) -> HmmerResult<Vec<u8>> {
+    let mut prefix = vec![0u8; n];
+    let mut got = 0;
+    while got < n {
+        match reader.read(&mut prefix[got..]).map_err(HmmerError::Io)? {
+            0 => break,
+            k => got += k,
+        }
+    }
+    prefix.truncate(got);
+    Ok(prefix)
+}
+
+impl<'a> HmmReader<'a> {
+    /// Read HMMs from `reader`, which may be gzip-compressed.
+    pub fn new<R: Read + 'a>(reader: R) -> HmmerResult<Self> {
+        let mut reader: Box<dyn Read + 'a> = Box::new(reader);
+        let prefix = read_prefix(&mut reader, 4)?;
+        let mut reader: Box<dyn Read + 'a> = Box::new(Cursor::new(prefix.clone()).chain(reader));
+        let mut prefix = prefix;
+        if prefix.starts_with(&[0x1f, 0x8b]) {
+            let mut gz: Box<dyn Read + 'a> = Box::new(flate2::read::MultiGzDecoder::new(reader));
+            prefix = read_prefix(&mut gz, 4)?;
+            reader = Box::new(Cursor::new(prefix.clone()).chain(gz));
+        }
+        let is_binary = prefix.len() == 4
+            && crate::hmmfile_binary::is_binary_hmm_magic(u32::from_ne_bytes([
+                prefix[0], prefix[1], prefix[2], prefix[3],
+            ]));
+        let reader = BufReader::new(reader);
+        let source = if is_binary {
+            HmmSource::Binary(reader)
+        } else {
+            HmmSource::Ascii(CappedLineReader::new(reader))
+        };
+        Ok(Self {
+            source,
+            expected_abc: None,
+            expected_format: None,
+            allow_mixed_formats: false,
+            nread: 0,
+            failed: false,
+        })
+    }
+
+    /// Read HMMs from bytes in memory (ASCII, binary, or gzip of either).
+    pub fn from_bytes(bytes: &'a [u8]) -> HmmerResult<Self> {
+        Self::new(bytes)
+    }
+
+    /// Accept ASCII records of different HMMER3 format versions (3/a-3/f) in
+    /// one stream. Alphabets must still match.
+    pub fn allow_mixed_formats(mut self, allow: bool) -> Self {
+        self.allow_mixed_formats = allow;
+        self
+    }
+
+    /// Read the next HMM, or `None` at the end of the input.
+    pub fn read(&mut self) -> HmmerResult<Option<Hmm>> {
+        let (hmm, format) = match &mut self.source {
+            HmmSource::Ascii(lines) => match read_one_hmm_with_format(lines)? {
+                Some((hmm, format)) => (hmm, Some(format)),
+                None => return Ok(None),
+            },
+            HmmSource::Binary(reader) => match crate::hmmfile_binary::read_binary_hmm(reader)? {
+                Some(hmm) => (hmm, None),
+                None => return Ok(None),
+            },
+        };
+        let kind = if format.is_some() { "ASCII" } else { "Binary" };
+        if let Some(format) = format {
+            match self.expected_format.as_deref() {
+                Some(expected) if !self.allow_mixed_formats && format != expected => {
+                    return Err(HmmerError::Format(format!(
+                        "ASCII HMM file contains mixed HMMER3 format versions: first record is {expected}, record {} is {format}",
+                        self.nread + 1
+                    )));
+                }
+                Some(_) => {}
+                None => self.expected_format = Some(format),
+            }
+        }
+        match self.expected_abc {
+            Some(expected) if hmm.abc_type != expected => {
+                return Err(HmmerError::Format(format!(
+                    "{kind} HMM file contains mixed alphabets: first record is {:?}, record {} is {:?}",
+                    expected,
+                    self.nread + 1,
+                    hmm.abc_type
+                )));
+            }
+            Some(_) => {}
+            None => self.expected_abc = Some(hmm.abc_type),
+        }
+        self.nread += 1;
+        Ok(Some(hmm))
+    }
+}
+
+impl HmmReader<'static> {
+    /// Open an HMM file (ASCII, binary, or gzip-compressed).
+    pub fn open(path: &Path) -> HmmerResult<Self> {
+        let file = std::fs::File::open(path).map_err(HmmerError::Io)?;
+        Self::new(file)
+    }
+}
+
+impl Iterator for HmmReader<'_> {
+    type Item = HmmerResult<Hmm>;
+
+    /// Yields each HMM; after an error, iteration ends.
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        match self.read() {
+            Ok(Some(hmm)) => Some(Ok(hmm)),
+            Ok(None) => None,
+            Err(e) => {
+                self.failed = true;
+                Some(Err(e))
+            }
+        }
+    }
+}
+
+/// Read every HMM from bytes in memory (ASCII, binary, or gzip of either).
+pub fn read_hmms_from_bytes(bytes: &[u8]) -> HmmerResult<Vec<Hmm>> {
+    HmmReader::from_bytes(bytes)?.collect()
+}
+
+/// Read every HMM from a reader (ASCII, binary, or gzip of either).
+pub fn read_hmms_from_reader<R: Read>(reader: R) -> HmmerResult<Vec<Hmm>> {
+    HmmReader::new(reader)?.collect()
+}
+
 /// Outcome of a sequential single-key fetch over an HMM file.
 pub enum FetchOutcome {
     /// The requested key was found; this is the matching HMM record.
@@ -363,61 +531,13 @@ pub fn read_first_hmm<R: Read>(reader: BufReader<R>) -> HmmerResult<Hmm> {
         .ok_or_else(|| HmmerError::Format("No HMM records found".to_string()))
 }
 
-/// Read all HMMs from an open stream, auto-dispatching ASCII vs binary from
-/// the first four bytes. The prefix is chained back into the selected parser.
+/// Read all HMMs from an open stream, detecting gzip compression and the ASCII
+/// or binary format from the leading bytes (see [`HmmReader`]).
 ///
 /// Returns records in input order; empty input returns an empty vector.
 /// Mixed alphabets are rejected, as are mixed ASCII format versions.
-/// Native-endian binary formats 3/a through 3/f are supported. Compression
-/// is not detected here: pass an already decompressed reader when needed.
-#[allow(
-    clippy::unreachable,
-    reason = "TODO(no-panic): return an error instead"
-)]
-pub fn read_hmms_auto<R: Read>(mut reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
-    let mut prefix = Vec::with_capacity(4);
-    while prefix.len() < 4 {
-        let mut byte = [0u8; 1];
-        match reader.read(&mut byte).map_err(HmmerError::Io)? {
-            0 => break,
-            1 => prefix.push(byte[0]),
-            _ => unreachable!(),
-        }
-    }
-
-    let is_binary = prefix.len() == 4
-        && crate::hmmfile_binary::is_binary_hmm_magic(u32::from_ne_bytes([
-            prefix[0], prefix[1], prefix[2], prefix[3],
-        ]));
-    let chained = Cursor::new(prefix).chain(reader);
-    if !is_binary {
-        return read_hmms(BufReader::new(chained));
-    }
-
-    let mut reader = BufReader::new(chained);
-    let mut hmms = Vec::new();
-    let mut expected_abc = None;
-    loop {
-        match crate::hmmfile_binary::read_binary_hmm(&mut reader)? {
-            Some(hmm) => {
-                if let Some(expected) = expected_abc {
-                    if hmm.abc_type != expected {
-                        return Err(HmmerError::Format(format!(
-                            "Binary HMM file contains mixed alphabets: first record is {:?}, record {} is {:?}",
-                            expected,
-                            hmms.len() + 1,
-                            hmm.abc_type
-                        )));
-                    }
-                } else {
-                    expected_abc = Some(hmm.abc_type);
-                }
-                hmms.push(hmm);
-            }
-            None => break,
-        }
-    }
-    Ok(hmms)
+pub fn read_hmms_auto<R: Read>(reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
+    read_hmms_from_reader(reader)
 }
 
 /// Parse one HMMER3 ASCII HMM record from a line iterator (port of `read_asc30hmm`).
@@ -1710,6 +1830,53 @@ fn fmt_prob(p: f32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hmm_reader_reads_plain_gzip_and_binary_bytes_alike() {
+        use std::io::Write as _;
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/hmmer/tutorial/globins4.hmm"
+        ));
+        let ascii = std::fs::read(path).unwrap();
+        let from_file = read_hmm_file_auto(path).unwrap();
+        let serialize = |hmms: &[Hmm]| {
+            let mut out = Vec::new();
+            for hmm in hmms {
+                write_hmm(&mut out, hmm).unwrap();
+            }
+            out
+        };
+        let expected = serialize(&from_file);
+
+        assert_eq!(serialize(&read_hmms_from_bytes(&ascii).unwrap()), expected);
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&ascii).unwrap();
+        let gz = gz.finish().unwrap();
+        assert_eq!(serialize(&read_hmms_from_bytes(&gz).unwrap()), expected);
+
+        let mut binary = Vec::new();
+        for hmm in &from_file {
+            crate::hmmfile_binary::write_binary_hmm(&mut binary, hmm).unwrap();
+        }
+        assert_eq!(serialize(&read_hmms_from_bytes(&binary).unwrap()), expected);
+
+        let streamed: Vec<Hmm> = HmmReader::from_bytes(&ascii)
+            .unwrap()
+            .collect::<HmmerResult<_>>()
+            .unwrap();
+        assert_eq!(serialize(&streamed), expected);
+        assert!(read_hmms_from_bytes(b"").unwrap().is_empty());
+    }
+
+    #[test]
+    fn hmm_reader_stops_after_an_error() {
+        let mut reader =
+            HmmReader::from_bytes(b"HMMER3/f [3.4 | Aug 2023]\nNAME x\nLENG oops\n").unwrap();
+        assert!(reader.next().unwrap().is_err());
+        assert!(reader.next().is_none());
+    }
     use std::io::{BufReader, Cursor};
     use std::path::Path;
 
