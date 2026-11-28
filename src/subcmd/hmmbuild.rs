@@ -943,21 +943,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             // builder's seed/config and set max_length from w_len/w_beta.
         } else if popen_was_requested || pextend_was_requested {
             apply_window_length_options(&mut hmm, abc.abc_type, args.w_length, args.w_beta);
+            // C (hmmbuild.c:1047) overrides the gap parameters after p7_Builder
+            // has already calibrated the model and does not recalibrate, so the
+            // STATS lines describe the model before the override. Match that.
             apply_fixed_gap_params(
                 &mut hmm,
                 popen_was_requested.then_some(args.popen),
                 pextend_was_requested.then_some(args.pextend),
             );
-            if let Err(e) = hmmer_pure_rs::calibrate::calibrate_with_config(
-                &mut hmm,
-                &abc,
-                &bg,
-                args.seed,
-                calibration_config,
-            ) {
-                eprintln!("\nError: build failed: {e}");
-                std::process::exit(1);
-            }
         } else {
             apply_window_length_options(&mut hmm, abc.abc_type, args.w_length, args.w_beta);
         }

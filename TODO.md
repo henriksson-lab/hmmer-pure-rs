@@ -7,6 +7,33 @@ benchmark, or failed experiment changes the next useful target.
 Preserve evidence for active parity/speed claims until each item has regression
 coverage.
 
+## High-level API refactor findings - 2026-11-28
+
+Found while checking parity questions for REFACTOR_PLAN.md.
+
+Fixed:
+
+- **hmmbuild `--popen`/`--pextend` without `--singlemx` recalibrated the
+  model.** C applies the fixed gap parameters after `p7_Builder` has
+  calibrated and does not recalibrate (hmmbuild.c:1047), so its STATS lines
+  are those of the model before the override. Rust recalibrated, giving
+  different STATS (e.g. fn3 `--popen 0.1`: C Viterbi mu -9.6475, Rust
+  -11.9049). Transitions were already identical. The existing test that
+  asserted recalibration was inverted, and
+  `hmmbuild_fixed_gap_params_keep_c_calibration` compares full models with C.
+
+Open:
+
+- **hmmbuild does not name an unnamed alignment after its file.** C's
+  `set_msa_name` (hmmbuild.c:1354) uses `-n`, else the alignment's `#=GF ID`,
+  else the file name without suffix for the first alignment; a multi-MSA file
+  needs names on every alignment ("Oops. Wait. I need name annotation on each
+  alignment in a multi MSA file"). Rust writes an empty `NAME` line for
+  `hmmer/tutorial/globins4.sto` (C: `NAME  globins4`) and has no multi-MSA
+  check. The `build_c_and_rust` parity helper strips `NAME`, which is why
+  this went unnoticed. To be fixed when hmmbuild moves into the library
+  build API (REFACTOR_PLAN.md, Phase 2 row 8), with a NAME-sensitive test.
+
 ## Post-merge parity pass after PR #2 - 2026-09-19 (release 0.8.0)
 
 Follow-up to the single-sequence builder merge. Every item below was verified

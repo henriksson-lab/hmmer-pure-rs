@@ -8821,10 +8821,12 @@ fn hmmbuild_applies_fixed_gap_options_after_normal_msa_builds() {
     );
     let fixed_text = std::fs::read_to_string(hmm_out).unwrap();
     let default_text = std::fs::read_to_string(default_hmm_out).unwrap();
-    assert_ne!(
+    // C overrides the gap parameters after calibration and does not
+    // recalibrate (hmmbuild.c:1047), so STATS equal those of the default build.
+    assert_eq!(
         extract_hmm_stats(&fixed_text),
         extract_hmm_stats(&default_text),
-        "fixed gap probabilities must recalibrate serialized STATS"
+        "fixed gap probabilities must not recalibrate serialized STATS (C parity)"
     );
 }
 
@@ -13767,6 +13769,23 @@ fn hmmbuild_pnone_effn_matches_c() {
         (c_effn - r_effn).abs() < 1e-4,
         "--pnone EFFN mismatch: C={c_effn} R={r_effn}"
     );
+}
+
+/// `--popen`/`--pextend` without `--singlemx`: C overrides the gap parameters
+/// after calibration and does not recalibrate, so STATS keep the values of the
+/// model before the override (hmmbuild.c:1047). Rust used to recalibrate.
+#[test]
+fn hmmbuild_fixed_gap_params_keep_c_calibration() {
+    for opts in [
+        &["--popen", "0.1", "--seed", "42"][..],
+        &["--pextend", "0.6", "--seed", "42"][..],
+        &["--popen", "0.1", "--pextend", "0.6", "--seed", "42"][..],
+    ] {
+        for msa in ["hmmer/tutorial/fn3.sto", "hmmer/tutorial/MADE1.sto"] {
+            let (c_body, r_body) = build_c_and_rust(opts, msa);
+            assert_eq!(c_body, r_body, "{opts:?} on {msa} diverges from C");
+        }
+    }
 }
 
 /// Non-regression: the default amino build stays byte-identical to C.

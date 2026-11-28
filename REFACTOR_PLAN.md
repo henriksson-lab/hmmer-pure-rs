@@ -229,8 +229,10 @@ Groundwork tasks:
 - [ ] **Error groundwork.** Revise the error type and switch on the clippy panic lints with the current sites temporarily allowed, so no new panics get in; see "Error handling".
 - [ ] **Remove the existing panic sites module by module** while each area is refactored. All must be gone before the release.
 - [ ] **Debug hooks.** Remove the `NHMMER_DEBUG_IN` env hooks (`domaindef.rs:1808, 2495`) or put them behind a cfg.
-- [ ] **Parity question 1: `Searcher` profile setup.** `Searcher` builds its profile with `Profile::from_hmm(.., L=0, ..)` and derives a missing composition. hmmsearch uses `profile_config(.., 100, ..)` and `hmm.compo`. Verify that the results are identical; if not, align `Searcher` to the CLI.
-- [ ] **Parity question 2: hmmbuild gap options.** hmmbuild applies `--popen/--pextend` without `--singlemx` (`apply_fixed_gap_params`, about :944). Check this against C before extracting.
+- [x] **Parity question 1: `Searcher` profile setup.** Resolved 2026-11-28: on 10 Pfam models × 2,000 human Swiss-Prot sequences (3,619 hits), `Searcher` reports exactly the same hits, order, scores, biases and E-values as `hmmsearch`. The per-target length reconfiguration makes the initial L irrelevant; no change needed.
+  Original question: `Searcher` builds its profile with `Profile::from_hmm(.., L=0, ..)` and derives a missing composition. hmmsearch uses `profile_config(.., 100, ..)` and `hmm.compo`. Verify that the results are identical; if not, align `Searcher` to the CLI.
+- [x] **Parity question 2: hmmbuild gap options.** Resolved 2026-11-28: C does not recalibrate after applying them; Rust did. Fixed, with tests (TODO.md).
+  Original question: hmmbuild applies `--popen/--pextend` without `--singlemx` (`apply_fixed_gap_params`, about :944). Check this against C before extracting.
 
 ## Phase 1: library layer (mirrors C's library files)
 
@@ -305,7 +307,7 @@ thin, adding its example, and adding an API test.
 | 5 | hmmscan | `Scanner::with_options(&HmmDatabase, ScanOptions)`; `scan(&Sequence) -> ScanResults` (wraps `score_hmmscan_model` + thresholding); own rayon pool | M | profiles at L=100 with unfiltered `Bg`; hit name/acc/desc taken from model; avoid per-model Profile/OProfile clones per query (perf only) |
 | 6 | nhmmscan | `NucleotideScanner` over `HmmDatabase` | M | MAXL == -1 check; `--crick` still counts 2 strands in stats; tblout header uses raw cmdline, footer uses normalised |
 | 7 | jackhmmer | `IterativeSearch::new(query, IterativeOptions{search, build, max_rounds})`; `next_round(&targets) -> RoundResult{hmm, hits, msa, converged}`; checkpoints are values | M | name-keyed `P7_IS_NEW`; MSA fold-inserts; seed reproducibility across rounds |
-| 8 | hmmbuild | `build_hmm(&Msa, &BuildOptions) -> Hmm`, `build_hmms`, `build_hmm_single(&Sequence, ..)`, `processed_msa` (`-O`) | M | `--hand` needs RF; A2M RF semantics (`force_hand_arch`); calibration reseeding; `-n` renaming; Stockholm cutoffs copied into the HMM |
+| 8 | hmmbuild | `build_hmm(&Msa, &BuildOptions) -> Hmm`, `build_hmms`, `build_hmm_single(&Sequence, ..)`, `processed_msa` (`-O`) | M | `--hand` needs RF; A2M RF semantics (`force_hand_arch`); calibration reseeding; `-n` renaming; Stockholm cutoffs copied into the HMM; **port C `set_msa_name` (unnamed alignment → file name; multi-MSA name check), currently missing (TODO.md 2026-11-28)**; fixed gap params are applied after calibration without recalibrating (C parity, fixed 2026-11-28) |
 | 9 | hmmalign | `align(&Hmm, &[Sequence], &AlignOptions{trim, mapali: Option<&Msa>}) -> Msa` (real `Msa` with rf/pp/pp_cons) | M–L | mapali checksum errors become `Err`; SIMD vs generic paths; dedupe the tracealign helpers in builder.rs :836-992 |
 | 10 | hmmemit | `emit(&Hmm, &EmitOptions{mode, n}, &mut Rng) -> Vec<Sequence>` (or an alignment), `consensus(&Hmm, Option<(minl, minu)>)` | S | seed 0 = arbitrary (`resolve_seed`) |
 | 11 | alimask | `mask(&mut Msa, &MaskOptions)`, `ali_model_map(&Msa, ..)` | S–M | the reports print to stdout today; return values instead |
