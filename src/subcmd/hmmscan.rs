@@ -5,6 +5,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use crate::report::*;
 
 use clap::Parser;
 
@@ -12,14 +13,13 @@ use hmmer_pure_rs::alphabet::Alphabet;
 use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
-use hmmer_pure_rs::output::{fmt_g, fmt_width5_1};
+use hmmer_pure_rs::output::fmt_g;
 use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::simd::oprofile::OProfile;
 use hmmer_pure_rs::tophits::TopHits;
-use hmmer_pure_rs::util::cmath::c_exp_f64;
 
 #[derive(Parser)]
 #[command(
@@ -509,7 +509,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
 
         if let Some(ref mut f) = tblout_file {
-            crate::subcmd::hmmsearch::write_tblout(
+            crate::report::write_tblout(
                 f,
                 &sq.name,
                 Some(&sq.acc),
@@ -519,7 +519,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             );
         }
         if let Some(ref mut f) = domtblout_file {
-            crate::subcmd::hmmsearch::write_domtblout(
+            crate::report::write_domtblout(
                 f,
                 &sq.name,
                 Some(&sq.acc),
@@ -531,7 +531,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             );
         }
         if let Some(ref mut f) = pfamtblout_file {
-            crate::subcmd::hmmsearch::write_pfamtblout_with_pipeline(
+            crate::report::write_pfamtblout_with_pipeline(
                 f,
                 &sq.name,
                 Some(&sq.acc),
@@ -572,7 +572,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
 
     if let Some(ref mut f) = tblout_file {
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "hmmscan",
             "SCAN",
@@ -582,7 +582,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
     }
     if let Some(ref mut f) = domtblout_file {
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "hmmscan",
             "SCAN",
@@ -597,7 +597,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         // tblout/domtblout tails above which use p7_SCAN_MODELS -> "SCAN".
         // Verified byte-for-byte against the bundled C binary. Do NOT "fix"
         // this to SCAN — that would break C parity.
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "hmmscan",
             "SEARCH",
@@ -629,14 +629,6 @@ fn normalize_hmmscan_table_cmdline(cmdline: &str) -> String {
             }
         }
         _ => cmdline.to_string(),
-    }
-}
-
-fn display_name(hit: &hmmer_pure_rs::tophits::Hit, prefer_acc: bool) -> &str {
-    if prefer_acc && !hit.acc.is_empty() {
-        &hit.acc
-    } else {
-        &hit.name
     }
 }
 
@@ -793,261 +785,6 @@ fn open_query_seq_file(
     } else {
         sequence::open_seq_file(path, abc)
     }
-}
-
-fn truncate_for_textw(s: &str, width: usize) -> String {
-    if width == 0 || s.chars().count() <= width {
-        return s.to_string();
-    }
-    s.chars().take(width).collect()
-}
-
-fn write_hmmscan_score_table<W: Write + ?Sized>(
-    out: &mut W,
-    th: &TopHits,
-    z: f64,
-    prefer_acc: bool,
-    textw: usize,
-) {
-    use hmmer_pure_rs::tophits::P7_IS_REPORTED;
-
-    let model_namew = th
-        .hits
-        .iter()
-        .map(|hit| display_name(hit, prefer_acc).len())
-        .max()
-        .unwrap_or(0)
-        .max(8);
-    let descw = if textw > 0 {
-        textw.saturating_sub(model_namew + 61).max(32)
-    } else {
-        0
-    };
-
-    writeln!(
-        out,
-        "Scores for complete sequence (score includes all domains):"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "   --- full sequence ---   --- best 1 domain ---    -#dom-"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    E-value  score  bias    E-value  score  bias    exp  N  {:<model_namew$} Description",
-        "Model"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    ------- ------ -----    ------- ------ -----   ---- --  {:<model_namew$} -----------",
-        "--------"
-    )
-    .unwrap();
-
-    let mut any_reported = false;
-    let mut have_printed_incthresh = false;
-    for hit in &th.hits {
-        if hit.flags & P7_IS_REPORTED == 0 {
-            continue;
-        }
-        if hit.flags & hmmer_pure_rs::tophits::P7_IS_INCLUDED == 0 && !have_printed_incthresh {
-            writeln!(out, "  ------ inclusion threshold ------").unwrap();
-            have_printed_incthresh = true;
-        }
-        any_reported = true;
-        let evalue = z * c_exp_f64(hit.lnp);
-        let best_dom = crate::subcmd::hmmsearch::best_domain(hit);
-        let dom_evalue = best_dom.map(|d| z * c_exp_f64(d.lnp)).unwrap_or(evalue);
-        let dom_score = best_dom.map(|d| d.bitscore).unwrap_or(hit.score);
-        let dom_bias = best_dom.map(|d| d.dombias).unwrap_or(hit.bias);
-        writeln!(
-            out,
-            "  {} {} {}  {} {} {}  {} {:2}  {:<model_namew$}  {}",
-            hmmer_pure_rs::output::fmt_evalue(evalue),
-            hmmer_pure_rs::output::fmt_score(hit.score),
-            hmmer_pure_rs::output::fmt_bias(hit.bias),
-            hmmer_pure_rs::output::fmt_evalue(dom_evalue),
-            hmmer_pure_rs::output::fmt_score(dom_score),
-            hmmer_pure_rs::output::fmt_bias(dom_bias),
-            fmt_width5_1(hit.nexpected as f64),
-            hit.nreported,
-            display_name(hit, prefer_acc),
-            truncate_for_textw(&hit.desc, descw),
-        )
-        .unwrap();
-    }
-
-    if !any_reported {
-        writeln!(
-            out,
-            "\n   [No hits detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
-    }
-}
-
-fn write_hmmscan_domain_annotation(
-    out: &mut dyn Write,
-    th: &TopHits,
-    z: f64,
-    domz: f64,
-    qname: &str,
-    qacc: &str,
-    qlen: usize,
-    hmms: &[hmmer_pure_rs::Hmm],
-    prefer_acc: bool,
-    noali: bool,
-    textw: usize,
-) {
-    use hmmer_pure_rs::tophits::P7_IS_REPORTED;
-
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
-    if noali {
-        writeln!(out, "Domain annotation for each model:").unwrap();
-    } else {
-        writeln!(out, "Domain annotation for each model (and alignments):").unwrap();
-    }
-
-    if !th.hits.iter().any(|hit| hit.flags & P7_IS_REPORTED != 0) {
-        writeln!(
-            out,
-            "\n   [No targets detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
-        return;
-    }
-
-    for hit in &th.hits {
-        if hit.flags & P7_IS_REPORTED == 0 {
-            continue;
-        }
-
-        writeln!(out, ">> {}  {}", display_name(hit, prefer_acc), hit.desc).unwrap();
-        if hit.nreported == 0 {
-            writeln!(
-                out,
-                "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
-            )
-            .unwrap();
-            writeln!(out).unwrap();
-            continue;
-        }
-
-        writeln!(out, "   #    score  bias  c-Evalue  i-Evalue hmmfrom  hmm to    alifrom  ali to    envfrom  env to     acc").unwrap();
-        writeln!(out, " ---   ------ ----- --------- --------- ------- -------    ------- -------    ------- -------    ----").unwrap();
-
-        let mut reported_idx = 0usize;
-        for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
-            reported_idx += 1;
-            let indicator = if dom.is_included { '!' } else { '?' };
-            let (hf, ht) = if let Some(ref ad) = dom.ad {
-                (ad.hmmfrom, ad.hmmto)
-            } else {
-                (1, hit.n)
-            };
-            let hmm_left = if hf == 1 { '[' } else { '.' };
-            let hmm_right = if ht == hit.n { ']' } else { '.' };
-            let ali_left = if dom.iali == 1 { '[' } else { '.' };
-            let ali_right = if dom.jali == qlen as i64 { ']' } else { '.' };
-            let env_left = if dom.ienv == 1 { '[' } else { '.' };
-            let env_right = if dom.jenv == qlen as i64 { ']' } else { '.' };
-            let acc = dom.oasc / (1.0 + (dom.jenv - dom.ienv).abs() as f32);
-            writeln!(
-                out,
-                " {:3} {} {} {} {:>9} {:>9} {:7} {:7} {}{} {:7} {:7} {}{} {:7} {:7} {}{} {}",
-                reported_idx,
-                indicator,
-                hmmer_pure_rs::output::fmt_score(dom.bitscore),
-                hmmer_pure_rs::output::fmt_bias(dom.dombias),
-                hmmer_pure_rs::output::fmt_evalue(domz * c_exp_f64(dom.lnp)),
-                hmmer_pure_rs::output::fmt_evalue(z * c_exp_f64(dom.lnp)),
-                hf,
-                ht,
-                hmm_left,
-                hmm_right,
-                dom.iali,
-                dom.jali,
-                ali_left,
-                ali_right,
-                dom.ienv,
-                dom.jenv,
-                env_left,
-                env_right,
-                hmmer_pure_rs::output::fmt_fixed2(acc as f64),
-            )
-            .unwrap();
-        }
-        writeln!(out).unwrap();
-
-        if !noali {
-            writeln!(out, "  Alignments for each domain:").unwrap();
-            let model_cs = hmmscan_model_cs_for_hit(hmms, hit);
-            let mut reported_idx = 0usize;
-            for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
-                reported_idx += 1;
-                writeln!(
-                    out,
-                    "  == domain {}  score: {} bits;  conditional E-value: {}",
-                    reported_idx,
-                    hmmer_pure_rs::output::fmt_fixed1(dom.bitscore as f64),
-                    hmmer_pure_rs::output::fmt_evalue(domz * c_exp_f64(dom.lnp)).trim()
-                )
-                .unwrap();
-
-                if let Some(ref ad) = dom.ad {
-                    let cs_line = model_cs.map(|cs| {
-                        let mut s = String::with_capacity(ad.model.len());
-                        let mut cs_idx = ad.hmmfrom;
-                        for ch in ad.model.chars() {
-                            if ch == '.' {
-                                s.push('.');
-                            } else {
-                                s.push(if cs_idx < cs.len() {
-                                    cs[cs_idx] as char
-                                } else {
-                                    ' '
-                                });
-                                cs_idx += 1;
-                            }
-                        }
-                        s
-                    });
-                    hmmer_pure_rs::tophits::print_alidisplay_blocks_acc(
-                        out,
-                        &hit.name,
-                        &hit.acc,
-                        qname,
-                        qacc,
-                        ad,
-                        cs_line.as_deref(),
-                        textw,
-                        prefer_acc,
-                    );
-                }
-                writeln!(out).unwrap();
-            }
-        }
-    }
-    writeln!(out).unwrap();
-}
-
-fn hmmscan_model_cs_for_hit<'a>(
-    hmms: &'a [hmmer_pure_rs::Hmm],
-    hit: &hmmer_pure_rs::tophits::Hit,
-) -> Option<&'a [u8]> {
-    hmms.iter()
-        .find(|hmm| {
-            hmm.name == hit.name
-                || hmm
-                    .acc
-                    .as_deref()
-                    .is_some_and(|acc| !hit.acc.is_empty() && acc == hit.acc)
-        })
-        .and_then(|hmm| hmm.cs.as_deref())
 }
 
 fn score_hmmscan_model(

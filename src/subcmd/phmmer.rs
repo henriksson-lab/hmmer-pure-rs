@@ -927,7 +927,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         let domz = args.domz_value.unwrap_or(th.nreported as f64);
         let output_pli = base_pli.worker();
 
-        crate::subcmd::hmmsearch::write_standard_stdout_tables(
+        crate::report::write_standard_stdout_tables(
             &mut out,
             &th,
             &hmm.name,
@@ -959,7 +959,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         writeln!(out, "//").unwrap();
 
         if let Some(ref mut f) = tblout_file {
-            crate::subcmd::hmmsearch::write_tblout(
+            crate::report::write_tblout(
                 f,
                 &query_sq.name,
                 Some(&query_sq.acc),
@@ -969,7 +969,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             );
         }
         if let Some(ref mut f) = domtblout_file {
-            crate::subcmd::hmmsearch::write_domtblout(
+            crate::report::write_domtblout(
                 f,
                 &query_sq.name,
                 Some(&query_sq.acc),
@@ -981,7 +981,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             );
         }
         if let Some(ref mut f) = pfamtblout_file {
-            crate::subcmd::hmmsearch::write_pfamtblout_with_pipeline(
+            crate::report::write_pfamtblout_with_pipeline(
                 f,
                 &query_sq.name,
                 Some(&query_sq.acc),
@@ -996,7 +996,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             // C phmmer.c:620-638: build the included-domain MSA (named after the
             // model/query, with the query's acc/desc when present), write it,
             // then echo the confirmation line carrying the MSA's nseq.
-            let nseq = crate::subcmd::hmmsearch::write_ali_output(
+            let nseq = crate::report::write_ali_output(
                 f,
                 &abc,
                 hmm.m,
@@ -1032,7 +1032,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     let table_cmdline = normalize_phmmer_table_cmdline(&cmdline);
     if let Some(ref mut f) = tblout_file {
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "phmmer",
             "SEARCH",
@@ -1042,7 +1042,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
     }
     if let Some(ref mut f) = domtblout_file {
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "phmmer",
             "SEARCH",
@@ -1052,7 +1052,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
     }
     if let Some(ref mut f) = pfamtblout_file {
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "phmmer",
             "SEARCH",

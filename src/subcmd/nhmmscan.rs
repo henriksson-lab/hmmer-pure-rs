@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use crate::report::*;
 
 use clap::Parser;
 
@@ -11,13 +12,12 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::builder::{self, DEFAULT_WINDOW_BETA};
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
-use hmmer_pure_rs::output::{fmt_bias, fmt_fixed0, fmt_g, fmt_score};
+use hmmer_pure_rs::output::{fmt_fixed0, fmt_g};
 use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::tophits::TopHits;
-use hmmer_pure_rs::util::cmath::c_exp_f64;
 
 #[derive(Parser)]
 #[command(
@@ -609,7 +609,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
 
         if let Some(ref mut f) = tblout_file {
-            crate::subcmd::nhmmer::write_nhmmer_tblout(
+            crate::report::write_nhmmer_tblout(
                 f,
                 "nhmmscan",
                 "SCAN",
@@ -626,7 +626,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             );
         }
         if let Some(ref mut f) = dfamtblout_file {
-            crate::subcmd::nhmmer::write_nhmmer_dfamtblout(
+            crate::report::write_nhmmer_dfamtblout(
                 f,
                 &sq.name,
                 None,
@@ -675,7 +675,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
 
     if let Some(ref mut f) = tblout_file {
-        crate::subcmd::hmmsearch::write_table_footer(
+        crate::report::write_table_footer(
             f,
             "nhmmscan",
             "SCAN",
@@ -686,14 +686,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
     writeln!(out, "[ok]").unwrap();
     std::process::ExitCode::SUCCESS
-}
-
-fn display_name(hit: &hmmer_pure_rs::tophits::Hit, prefer_acc: bool) -> &str {
-    if prefer_acc && !hit.acc.is_empty() {
-        &hit.acc
-    } else {
-        &hit.name
-    }
 }
 
 fn write_nhmmscan_option_header(out: &mut dyn Write, args: &Args, cmdline: &str) {
@@ -851,179 +843,6 @@ struct PipelineStats {
 struct ScanModelResult {
     hits: Vec<hmmer_pure_rs::tophits::Hit>,
     stats: PipelineStats,
-}
-
-fn write_nhmmscan_stdout_hits(
-    out: &mut dyn Write,
-    th: &TopHits,
-    z: f64,
-    qname: &str,
-    prefer_acc: bool,
-    noali: bool,
-    textw: usize,
-) {
-    use hmmer_pure_rs::tophits::{P7_IS_INCLUDED, P7_IS_REPORTED};
-
-    writeln!(out, "Scores for complete hit:").unwrap();
-    writeln!(
-        out,
-        "    E-value  score  bias  Model     start    end  Description"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    ------- ------ -----  --------  -----  -----  -----------"
-    )
-    .unwrap();
-
-    let mut have_printed_incthresh = false;
-    let mut any_reported = false;
-    for hit in &th.hits {
-        if hit.flags & P7_IS_REPORTED == 0 {
-            continue;
-        }
-        any_reported = true;
-        if hit.flags & P7_IS_INCLUDED == 0 && !have_printed_incthresh {
-            writeln!(out, "  ------ inclusion threshold ------").unwrap();
-            have_printed_incthresh = true;
-        }
-        let best_dom = hit
-            .dcl
-            .iter()
-            .max_by(|a, b| a.bitscore.total_cmp(&b.bitscore));
-        let (start, end) = best_dom.map(|d| (d.iali, d.jali)).unwrap_or((0, 0));
-        writeln!(
-            out,
-            "  {:>9} {} {}  {:<8} {:>6} {:>6} {}",
-            hmmer_pure_rs::output::fmt_evalue(z * c_exp_f64(hit.lnp)),
-            fmt_score(hit.score),
-            fmt_bias(hit.bias),
-            display_name(hit, prefer_acc),
-            start,
-            end,
-            if hit.desc.is_empty() { "" } else { &hit.desc },
-        )
-        .unwrap();
-    }
-
-    if !any_reported {
-        writeln!(
-            out,
-            "   [No hits detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
-    }
-
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
-    writeln!(
-        out,
-        "Annotation for each hit{}:",
-        if noali { " " } else { "  (and alignments)" }
-    )
-    .unwrap();
-    if !any_reported {
-        writeln!(
-            out,
-            "\n   [No targets detected that satisfy reporting thresholds]"
-        )
-        .unwrap();
-        return;
-    }
-
-    for hit in &th.hits {
-        if hit.flags & P7_IS_REPORTED == 0 {
-            continue;
-        }
-        writeln!(
-            out,
-            ">> {}  {}",
-            display_name(hit, prefer_acc),
-            if hit.desc.is_empty() { "" } else { &hit.desc }
-        )
-        .unwrap();
-        if hit.nreported == 0 {
-            writeln!(
-                out,
-                "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
-            )
-            .unwrap();
-            writeln!(out).unwrap();
-            continue;
-        }
-        writeln!(
-            out,
-            "    score  bias    Evalue   hmmfrom    hmm to     alifrom    ali to      envfrom    env to      mod len      acc"
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "   ------ ----- ---------   -------   -------    --------- ---------    --------- ---------    ---------    ----"
-        )
-        .unwrap();
-        for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
-            let (hmmfrom, hmmto) = dom
-                .ad
-                .as_ref()
-                .map(|ad| (ad.hmmfrom, ad.hmmto))
-                .unwrap_or((0, 0));
-            let indicator = if dom.is_included { "!" } else { "?" };
-            let hmm_left = if hmmfrom == 1 { '[' } else { '.' };
-            let hmm_right = if hmmto == hit.n { ']' } else { '.' };
-            let ali_left = '.';
-            let ali_right = '.';
-            let env_left = '.';
-            let env_right = '.';
-            let acc = dom.oasc / (1.0 + (dom.jenv - dom.ienv).abs() as f32);
-            writeln!(
-                out,
-                " {} {} {} {:>9}   {:>7}   {:>7} {}{} {:>9} {:>9} {}{} {:>9} {:>9} {}{} {:>9}    {}",
-                indicator,
-                hmmer_pure_rs::output::fmt_score(dom.bitscore),
-                hmmer_pure_rs::output::fmt_bias(dom.dombias),
-                hmmer_pure_rs::output::fmt_evalue(z * c_exp_f64(dom.lnp)),
-                hmmfrom,
-                hmmto,
-                hmm_left,
-                hmm_right,
-                dom.iali,
-                dom.jali,
-                ali_left,
-                ali_right,
-                dom.ienv,
-                dom.jenv,
-                env_left,
-                env_right,
-                hit.n,
-                hmmer_pure_rs::output::fmt_fixed2(acc as f64),
-            )
-            .unwrap();
-        }
-        writeln!(out).unwrap();
-
-        if !noali {
-            writeln!(out, "  Alignment:").unwrap();
-            for dom in hit.dcl.iter().filter(|dom| dom.is_reported) {
-                writeln!(
-                    out,
-                    "  score: {} bits",
-                    hmmer_pure_rs::output::fmt_fixed1(dom.bitscore as f64)
-                )
-                .unwrap();
-                if let Some(ref ad) = dom.ad {
-                    hmmer_pure_rs::tophits::print_alidisplay_blocks(
-                        out,
-                        display_name(hit, prefer_acc),
-                        qname,
-                        ad,
-                        None,
-                        textw,
-                    );
-                }
-                writeln!(out).unwrap();
-            }
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
