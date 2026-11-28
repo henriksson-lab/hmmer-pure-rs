@@ -1004,6 +1004,10 @@ impl<'a> NucleotideHit<'a> {
         hit.dcl.first().map(|domain| Self { hit, domain })
     }
 
+    pub(crate) fn from_hit(hit: &'a Hit) -> Option<Self> {
+        Self::new(hit)
+    }
+
     pub fn target_name(&self) -> &'a str {
         &self.hit.name
     }

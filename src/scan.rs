@@ -507,3 +507,450 @@ impl ScanResults {
         )
     }
 }
+
+/// Settings for [`NucleotideScanner`]; `Default` equals the `nhmmscan`
+/// defaults.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct NucleotideScanOptions {
+    /// Thresholds, filters, seed and bias windows (default
+    /// [`PipelineOptions::nhmmscan`]). The database sizes and domain
+    /// thresholds are not used: E-values are over the number of models and
+    /// the query length, as in nhmmscan.
+    pub pipeline: PipelineOptions,
+    /// Strands of the query to search (default both; `--watson`, `--crick`).
+    pub strands: crate::Strands,
+    /// Background residue frequencies (`--bgfile`); `None` uses the default.
+    pub background: Option<Bg>,
+    /// Worker threads, as in [`ScanOptions::threads`].
+    pub threads: usize,
+}
+
+impl Default for NucleotideScanOptions {
+    fn default() -> Self {
+        Self {
+            pipeline: PipelineOptions::nhmmscan(),
+            strands: crate::Strands::Both,
+            background: None,
+            threads: 0,
+        }
+    }
+}
+
+/// A pressed DNA/RNA model database ready to scan query sequences, as
+/// `nhmmscan` does: each model searches both strands of the query with the
+/// long-target pipeline.
+pub struct NucleotideScanner {
+    db: HmmDatabase,
+    alphabet: Alphabet,
+    background: Bg,
+    /// Long-target mode (C nhmmscan.c creates it so; `--max` sets F1 = 0.3).
+    pipeline: Pipeline,
+    options: NucleotideScanOptions,
+    pool: Option<rayon::ThreadPool>,
+}
+
+impl NucleotideScanner {
+    /// Prepare a scan with `nhmmscan` defaults.
+    pub fn new(db: HmmDatabase) -> HmmerResult<Self> {
+        Self::with_options(db, NucleotideScanOptions::default())
+    }
+
+    /// Prepare a scan with explicit options.
+    ///
+    /// Errors as [`Scanner::with_options`], plus a protein database
+    /// ([`HmmerError::Alphabet`]) and a database whose first model has no
+    /// window length (`MAXL`; models from HMMER before 3.1,
+    /// [`HmmerError::Format`]), as nhmmscan.
+    pub fn with_options(db: HmmDatabase, options: NucleotideScanOptions) -> HmmerResult<Self> {
+        options.pipeline.validate()?;
+        let Some(first) = db.hmms().first() else {
+            return Err(HmmerError::Format(
+                "pressed HMM database contains no models".into(),
+            ));
+        };
+        // nhmmscan.c:360: the first model must carry a window length.
+        if first.max_length == -1 {
+            return Err(HmmerError::Format(
+                "No MAXL field in model(s); is this an old model format?\nnhmmer/hmmscan require HMMER 3.1 models or later.".into(),
+            ));
+        }
+        let alphabet = match first.abc_type {
+            crate::alphabet::AlphabetType::Dna => Alphabet::dna(),
+            crate::alphabet::AlphabetType::Rna => Alphabet::rna(),
+            other => {
+                return Err(HmmerError::Alphabet(format!(
+                    "nhmmscan requires a DNA or RNA HMM database; found {other:?}"
+                )))
+            }
+        };
+        let pipeline = Pipeline::from_options(&options.pipeline, true);
+        if pipeline.use_bit_cutoffs != BitCutoff::None {
+            for hmm in db.hmms() {
+                pipeline
+                    .worker()
+                    .new_model_thresholds(&hmm.cutoff)
+                    .map_err(|e| match e {
+                        HmmerError::MissingCutoff(m) => {
+                            HmmerError::MissingCutoff(format!("{m} for model {}", hmm.name))
+                        }
+                        e => e,
+                    })?;
+            }
+        }
+        let background = match &options.background {
+            Some(bg) if bg.f.len() < alphabet.k => {
+                return Err(HmmerError::Alphabet(
+                    "background does not match the database alphabet".into(),
+                ))
+            }
+            Some(bg) => bg.clone(),
+            None => Bg::new(&alphabet),
+        };
+        if !crate::simd::sse::available() {
+            return Err(HmmerError::Unsupported(
+                "nucleotide scans require x86_64 (SSE2) or aarch64 (NEON)".into(),
+            ));
+        }
+        let pool = if options.threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(options.threads)
+                    .start_handler(|_| crate::util::simd_env::init())
+                    .build()
+                    .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
+            )
+        } else {
+            None
+        };
+        Ok(Self {
+            db,
+            alphabet,
+            background,
+            pipeline,
+            options,
+            pool,
+        })
+    }
+
+    /// Alphabet query sequences must be digitized with.
+    pub fn alphabet(&self) -> &Alphabet {
+        &self.alphabet
+    }
+
+    /// The database being scanned.
+    pub fn database(&self) -> &HmmDatabase {
+        &self.db
+    }
+
+    /// Give the database back.
+    pub fn into_database(self) -> HmmDatabase {
+        self.db
+    }
+
+    /// Search both requested strands of `query` with every model.
+    ///
+    /// C: the per-query body of `serial_master` (hmmer/src/nhmmscan.c).
+    pub fn scan(&self, query: &Sequence) -> HmmerResult<NucleotideScanResults> {
+        crate::search::validate_target(query, &self.alphabet)?;
+        crate::util::simd_env::init();
+        let search_space_ln = crate::util::cmath::c_log_f64(self.db.len() as f64);
+        let score = |idx: usize, hmm: &Hmm| self.scan_model(idx, hmm, query, search_space_ln);
+        let results: Vec<HmmerResult<(Vec<Hit>, [u64; 4])>> = if self.options.threads == 1 {
+            self.db
+                .hmms()
+                .iter()
+                .enumerate()
+                .map(|(i, h)| score(i, h))
+                .collect()
+        } else {
+            let work = || {
+                self.db
+                    .hmms()
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, h)| score(i, h))
+                    .collect()
+            };
+            match &self.pool {
+                Some(pool) => pool.install(work),
+                None => work(),
+            }
+        };
+        let mut past = [0u64; 4];
+        let mut th = TopHits::new();
+        for result in results {
+            let (hits, counts) = result?;
+            for (total, n) in past.iter_mut().zip(counts) {
+                *total += n;
+            }
+            th.hits.extend(hits);
+        }
+        // C nhmmscan.c: SortByModelnameAndAlipos, RemoveDuplicates,
+        // SortBySortkey, Threshold (E-values already include the search space).
+        th.sort_by_modelname_and_alipos();
+        th.remove_duplicates();
+        th.sort_by_sortkey();
+        let pipeline = self.pipeline.worker();
+        th.threshold(&pipeline, 1.0, 1.0);
+        // nhmmscan counts two strands in the statistics unless --watson.
+        let stat_strands = if self.options.strands == crate::Strands::Forward {
+            1
+        } else {
+            2
+        };
+        Ok(NucleotideScanResults {
+            hits: th,
+            stats: ScanStats {
+                models: self.db.len() as u64,
+                nodes: self.db.hmms().iter().map(|h| h.m as u64).sum(),
+                residues: (query.n * stat_strands) as u64,
+                past_msv: past[0],
+                past_bias: past[1],
+                past_viterbi: past[2],
+                past_forward: past[3],
+            },
+            query: QueryInfo {
+                name: query.name.clone(),
+                acc: query.acc.clone(),
+                desc: query.desc.clone(),
+                len: query.n,
+            },
+            filters: [pipeline.f1, pipeline.f2, pipeline.f3],
+        })
+    }
+
+    /// C: the per-model body of nhmmscan.c `serial_loop`: configure the
+    /// profile for the query length, run the long-target pipeline on each
+    /// strand, add the search-space term to the P-values and label the hits
+    /// with the model.
+    fn scan_model(
+        &self,
+        idx: usize,
+        hmm: &Hmm,
+        sq: &Sequence,
+        search_space_ln: f64,
+    ) -> HmmerResult<(Vec<Hit>, [u64; 4])> {
+        use crate::longtarget::{
+            complement_hits_to_forward, search_sequence, LongTargetConfig, LongTargetCounters,
+            LongTargetModel,
+        };
+        crate::util::simd_env::init();
+        let abc = &self.alphabet;
+        let mut bg = self.background.clone();
+        bg.set_filter(hmm.m, &hmm.compo);
+        bg.set_length(sq.n);
+        let mut gm = Profile::new(hmm.m, abc);
+        profile::profile_config(hmm, &bg, &mut gm, sq.n as i32, P7_LOCAL);
+        let Some(om) = self.db.profiles().get(idx) else {
+            return Err(HmmerError::Internal("model without a profile".into()));
+        };
+        let uses_cutoffs = self.pipeline.use_bit_cutoffs != BitCutoff::None;
+        let mut pli = self.pipeline.worker();
+        pli.new_model(&gm);
+        if uses_cutoffs && pli.new_model_thresholds(&hmm.cutoff).is_err() {
+            return Ok((Vec::new(), [0; 4]));
+        }
+        // C nhmmscan parses --w_length/--w_beta but scans with each pressed
+        // model's MAXL.
+        let max_length = if hmm.max_length > 0 {
+            hmm.max_length
+        } else {
+            crate::builder::max_length_from_beta(hmm, crate::builder::DEFAULT_WINDOW_BETA)
+        };
+        let mut search_hmm = hmm.clone();
+        search_hmm.max_length = max_length;
+        let cfg =
+            LongTargetConfig::from_pipeline(&pli, max_length, self.options.pipeline.bias_windows);
+        let model = LongTargetModel {
+            hmm: &search_hmm,
+            gm: &gm,
+            om,
+            bg: &bg,
+        };
+        let strands = self.options.strands;
+        let counters = LongTargetCounters::default();
+        let mut hits = Vec::new();
+        if strands != crate::Strands::Forward {
+            let mut rc = sq.clone();
+            abc.revcomp(&mut rc.dsq, rc.n);
+            rc.taxid = -1;
+            let mut rc_hits = search_sequence(&rc, &model, &cfg, true, &counters, None, None)
+                .map_err(HmmerError::General)?;
+            complement_hits_to_forward(&mut rc_hits, sq.n, 0);
+            hits.extend(rc_hits);
+        }
+        if strands != crate::Strands::Reverse {
+            hits.extend(
+                search_sequence(sq, &model, &cfg, false, &counters, None, None)
+                    .map_err(HmmerError::General)?,
+            );
+        }
+        let nstrands = usize::from(strands != crate::Strands::Reverse)
+            + usize::from(strands != crate::Strands::Forward);
+        let seq_len = sq.n * nstrands.max(1);
+        let ln_adjust =
+            crate::util::cmath::c_log_f64(((seq_len as f32) / (max_length as f32)) as f64)
+                + search_space_ln;
+        for hit in &mut hits {
+            hit.lnp += ln_adjust;
+            hit.sortkey = hit.lnp;
+            if let Some(dom0) = hit.dcl.first_mut() {
+                dom0.lnp = hit.lnp;
+            }
+            hit.name = hmm.name.clone();
+            hit.acc = hmm.acc.clone().unwrap_or_default();
+            hit.desc = hmm.desc.clone().unwrap_or_default();
+            hit.n = hmm.m;
+        }
+        if uses_cutoffs {
+            let mut local = TopHits::new();
+            local.hits = hits;
+            let mut tmp = self.pipeline.worker();
+            if tmp.new_model_thresholds(&hmm.cutoff).is_ok() {
+                local.threshold(&tmp, 1.0, 1.0);
+            }
+            hits = local.hits;
+        }
+        let load = |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+        Ok((
+            hits,
+            [
+                load(&counters.msv),
+                load(&counters.bias),
+                load(&counters.vit),
+                load(&counters.fwd),
+            ],
+        ))
+    }
+}
+
+/// The model hits on one query sequence, and the writers for nhmmscan's
+/// reports. E-values already include the search space (number of models
+/// and query length), so [`Self::evalue`] is `exp(lnP)`.
+pub struct NucleotideScanResults {
+    hits: TopHits,
+    stats: ScanStats,
+    query: QueryInfo,
+    filters: [f64; 3],
+}
+
+impl std::fmt::Debug for NucleotideScanResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NucleotideScanResults")
+            .field("query", &self.query.name)
+            .field("hits", &self.hits.hits.len())
+            .field("stats", &self.stats)
+            .finish()
+    }
+}
+
+impl NucleotideScanResults {
+    /// Hits (one aligned region of one model each) passing the reporting
+    /// threshold, best first. Coordinates are on the query's forward strand;
+    /// minus-strand hits have start > end.
+    pub fn reported_hits(&self) -> impl Iterator<Item = crate::NucleotideHit<'_>> {
+        self.hits
+            .hits
+            .iter()
+            .filter(|h| h.flags & P7_IS_REPORTED != 0)
+            .filter_map(crate::nucleotide_search::NucleotideHit::from_hit)
+    }
+
+    /// Hits passing the inclusion threshold, best first.
+    pub fn included_hits(&self) -> impl Iterator<Item = crate::NucleotideHit<'_>> {
+        self.hits
+            .hits
+            .iter()
+            .filter(|h| h.flags & P7_IS_INCLUDED != 0)
+            .filter_map(crate::nucleotide_search::NucleotideHit::from_hit)
+    }
+
+    pub fn top_hits(&self) -> &TopHits {
+        &self.hits
+    }
+
+    pub fn stats(&self) -> &ScanStats {
+        &self.stats
+    }
+
+    /// Write this query's complete `nhmmscan` text report: the `Query:`
+    /// line, hits with alignments, the pipeline statistics and `//`.
+    pub fn write_report<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        options: &ReportOptions,
+    ) -> io::Result<()> {
+        // nhmmscan prints only the name and length of the query.
+        writeln!(
+            out,
+            "Query:       {}  [L={}]",
+            self.query.name, self.query.len
+        )?;
+        self.write_report_body(out, options)?;
+        writeln!(out, "//")
+    }
+
+    /// The hits and statistics of [`Self::write_report`].
+    pub(crate) fn write_report_body<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        options: &ReportOptions,
+    ) -> io::Result<()> {
+        report::write_nhmmscan_stdout_hits(
+            &mut &mut *out,
+            &self.hits,
+            1.0,
+            &self.query.name,
+            options.show_accessions,
+            !options.alignments,
+            options.textw(),
+        )?;
+        writeln!(out)?;
+        writeln!(out)?;
+        report::write_pipeline_statistics(
+            out,
+            &report::PipelineStatistics {
+                mode: report::StatsMode::ScanModels,
+                long_targets: true,
+                nmodels: self.stats.models,
+                nnodes: self.stats.nodes,
+                nseqs: 1,
+                nres: self.stats.residues,
+                past_msv: self.stats.past_msv,
+                past_bias: self.stats.past_bias,
+                past_vit: self.stats.past_viterbi,
+                past_fwd: self.stats.past_forward,
+                n_output: self.hits.nreported as u64,
+                pos_output: report::long_target_pos_output(&self.hits),
+                f1: self.filters[0],
+                f2: self.filters[1],
+                f3: self.filters[2],
+                z: 0.0,
+                domz: 0.0,
+                z_set_by_option: false,
+                domz_set_by_option: false,
+            },
+        )
+    }
+
+    /// Write the hit table (`--tblout`) rows, with column headings when
+    /// `header` is true. End the file with [`report::write_table_footer`].
+    pub fn write_tblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
+        report::write_nhmmer_tblout(
+            out,
+            &self.query.name,
+            Some(&self.query.acc),
+            &self.hits,
+            header,
+            None,
+            1.0,
+            " modlen",
+        )
+    }
+
+    /// Write the Dfam-format hit table (`--dfamtblout`).
+    pub fn write_dfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        report::write_nhmmer_dfamtblout(out, &self.query.name, None, "modlen", &self.hits, 1.0)
+    }
+}

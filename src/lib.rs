@@ -121,7 +121,10 @@ pub use nucleotide_search::{
 };
 pub use pipeline::Pipeline;
 pub use profile::{Profile, SearchMode};
-pub use scan::{ScanOptions, ScanResults, ScanStats, Scanner};
+pub use scan::{
+    NucleotideScanOptions, NucleotideScanResults, NucleotideScanner, ScanOptions, ScanResults,
+    ScanStats, Scanner,
+};
 pub use search::{SearchOptions, SearchResults, SearchSession, SearchStats, Searcher};
 pub use sequence::Sequence;
 pub use sequence_query::{ScoreMatrixSource, SequenceModelBuilder, SequenceScoring};

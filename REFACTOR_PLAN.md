@@ -366,6 +366,16 @@ Progress:
   with threads 1/0/2); `examples/hmmscan.rs` (presses in memory).
   Perf follow-up (unchanged from before): the parallel path clones each
   model's profiles per query.
+- [x] Row 6 nhmmscan (2026-11-29). `NucleotideScanOptions { pipeline, strands,
+  background, threads }`, `NucleotideScanner::with_options(HmmDatabase, ..)`
+  (MAXL check, then DNA/RNA, then cutoffs, as nhmmscan), `scan(&Sequence) ->
+  NucleotideScanResults` (`reported_hits()` as `NucleotideHit`s,
+  `write_report`, `write_tblout`, `write_dfamtblout`). Quirks kept: query
+  header is the name and length only; `--w_length`/`--w_beta`/`-Z` do not
+  affect scanning; statistics count two strands unless `--watson`. CLI:
+  `--bgfile` is now read before the banner (error-path order only). Output
+  identical to the baseline; 4% fewer instructions. `tests/nhmmscan_api.rs`,
+  `examples/nhmmscan.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

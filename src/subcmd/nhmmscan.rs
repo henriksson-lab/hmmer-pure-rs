@@ -1,7 +1,6 @@
 //! nhmmscan — search sequence(s) against an HMM database.
 //! Reverses hmmsearch: query=sequences, targets=HMMs.
 
-use crate::report::*;
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -9,15 +8,15 @@ use clap::Parser;
 
 use hmmer_pure_rs::alphabet::Alphabet;
 use hmmer_pure_rs::bg::Bg;
-use hmmer_pure_rs::builder::{self, DEFAULT_WINDOW_BETA};
+use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::output::{fmt_fixed0, fmt_g};
-use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
+use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
+use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
-use hmmer_pure_rs::tophits::TopHits;
+use hmmer_pure_rs::{HmmDatabase, NucleotideScanOptions, NucleotideScanner, Strands};
 
 #[derive(Parser)]
 #[command(
@@ -278,35 +277,44 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error reading pressed optimized profiles: {}", e);
         std::process::exit(1);
     });
-    if let Err(e) = pressed::validate_pressed_oprofiles_match_hmms(&hmms, &pressed_oprofiles) {
+    let db = HmmDatabase::from_pressed_parts(hmms, pressed_oprofiles).unwrap_or_else(|e| {
         eprintln!("Error reading pressed optimized profiles: {}", e);
         std::process::exit(1);
-    };
-    // nhmmscan.c:360: C reads the first optimized profile up front and refuses
-    // the database if it carries no window length.
-    if hmms.first().is_some_and(|hmm| hmm.max_length == -1) {
-        eprintln!(
-            "\nError: No MAXL field in model(s); is this an old model format?\nnhmmer/hmmscan require HMMER 3.1 models or later."
-        );
-        std::process::exit(1);
-    }
-    // C nhmmscan.c:459 creates the pipeline in long-target mode (so --max
-    // sets F1 = 0.3).
-    let base_pli = Pipeline::from_options(&pipeline_options(&args), true);
-    let uses_model_cutoffs = base_pli.use_bit_cutoffs != BitCutoff::None;
-    if uses_model_cutoffs {
-        for hmm in &hmms {
-            let mut pli = base_pli.worker();
-            if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
-                eprintln!(
-                    "Error: {} for model {}",
-                    crate::subcmd::error_detail(&e),
-                    hmm.name
-                );
-                std::process::exit(1);
-            }
+    });
+    // --bgfile is read with the database's alphabet.
+    let background = args.bgfile.as_ref().and_then(|path| {
+        let abc_type = db.hmms().first()?.abc_type;
+        let abc = Alphabet::new(abc_type);
+        let mut bg = Bg::new(&abc);
+        if let Err(e) = bg.read_file(&abc, path) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
         }
-    }
+        Some(bg)
+    });
+    let mut options = NucleotideScanOptions::default();
+    options.pipeline = pipeline_options(&args);
+    options.strands = match (args.watson, args.crick) {
+        (true, false) => Strands::Forward,
+        (false, true) => Strands::Reverse,
+        _ => Strands::Both,
+    };
+    options.background = background;
+    // `--cpu 0` scores the models on this thread; otherwise on the global
+    // pool built above.
+    options.threads = if args.cpu == 0 { 1 } else { 0 };
+    let scanner = NucleotideScanner::with_options(db, options).unwrap_or_else(|e| {
+        let detail = crate::subcmd::error_detail(&e);
+        match e {
+            HmmerError::MissingCutoff(_) => eprintln!("Error: {detail}"),
+            // nhmmscan.c:360: the MAXL check.
+            HmmerError::Format(_) if detail.starts_with("No MAXL") => {
+                eprintln!("\nError: {detail}")
+            }
+            _ => eprintln!("Error reading HMM database: {detail}"),
+        }
+        std::process::exit(1);
+    });
 
     let mut tblout_file = args.tblout.as_ref().map(|p| {
         std::fs::File::create(p).unwrap_or_else(|e| {
@@ -435,19 +443,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     .unwrap();
     writeln!(out).unwrap();
 
-    // For each query sequence, search all HMMs
-    let abc = nucleotide_alphabet_from_hmms(&hmms).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM database: {}", e);
-        std::process::exit(1);
-    });
-    let mut bg = Bg::new(&abc);
-    if let Some(path) = &args.bgfile {
-        if let Err(e) = bg.read_file(&abc, path) {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-    }
-
+    let report_options = ReportOptions {
+        show_accessions: args.acc,
+        alignments: !args.noali,
+        line_width: (!args.notextw).then(|| args.textw.unwrap_or(120)),
+        ..ReportOptions::default()
+    };
+    let abc = scanner.alphabet().clone();
     let mut sqf =
         open_query_seq_file(&args.seqfile, &abc, args.qformat.as_deref()).unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
@@ -456,215 +458,31 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     let mut sq = Sequence::new();
     let mut query_idx = 0usize;
-    let search_space_ln = hmmer_pure_rs::util::cmath::c_log_f64(hmms.len() as f64);
     while sqf.read(&mut sq).unwrap_or_else(|e| {
         eprintln!("Error reading sequence file: {}", e);
         std::process::exit(1);
     }) {
         query_idx += 1;
-        writeln!(out, "Query:       {}  [L={}]", sq.name, sq.n).unwrap();
-
-        let scan_model = |idx: usize, hmm: &hmmer_pure_rs::hmm::Hmm| {
-            hmmer_pure_rs::util::simd_env::init();
-            let mut local_bg = bg.clone();
-            local_bg.set_filter(hmm.m, &hmm.compo);
-            local_bg.set_length(sq.n);
-
-            let mut gm = Profile::new(hmm.m, &abc);
-            profile::profile_config(hmm, &local_bg, &mut gm, sq.n as i32, P7_LOCAL);
-            let om = pressed_oprofiles[idx].clone();
-            let mut threshold_pli = base_pli.worker();
-            threshold_pli.new_model(&gm);
-            if uses_model_cutoffs {
-                if threshold_pli.new_model_thresholds(&hmm.cutoff).is_err() {
-                    return Ok(ScanModelResult {
-                        hits: Vec::new(),
-                        stats: PipelineStats::default(),
-                    });
-                }
-            }
-            let max_length = nhmmscan_max_length(hmm, args.w_length, args.w_beta);
-            let mut search_hmm = hmm.clone();
-            search_hmm.max_length = max_length;
-            let lt_cfg = crate::longtarget::LongTargetConfig::from_pipeline(
-                &threshold_pli,
-                max_length,
-                [args.b1, args.b2, args.b3],
-            );
-            let lt_model = crate::longtarget::LongTargetModel {
-                hmm: &search_hmm,
-                gm: &gm,
-                om: &om,
-                bg: &local_bg,
-            };
-            let do_watson = !args.crick;
-            let do_crick = !args.watson;
-            let mut hits = Vec::new();
-            let counters = crate::longtarget::LongTargetCounters::default();
-
-            if do_crick && abc.complement.is_some() {
-                let mut rc_dsq = sq.dsq.clone();
-                abc.revcomp(&mut rc_dsq, sq.n);
-                let rc_sq = Sequence {
-                    name: sq.name.clone(),
-                    acc: sq.acc.clone(),
-                    desc: sq.desc.clone(),
-                    dsq: rc_dsq,
-                    n: sq.n,
-                    l: sq.l,
-                    taxid: -1,
-                };
-                let mut rc_hits = crate::longtarget::search_sequence(
-                    &rc_sq, &lt_model, &lt_cfg, true, &counters, None, None,
-                )?;
-                crate::longtarget::complement_hits_to_forward(&mut rc_hits, sq.n, 0);
-                hits.extend(rc_hits);
-            }
-
-            if do_watson {
-                hits.extend(crate::longtarget::search_sequence(
-                    &sq, &lt_model, &lt_cfg, false, &counters, None, None,
-                )?);
-            }
-
-            let strands_searched = (do_watson as usize) + (do_crick as usize);
-            let seq_len = sq.n * strands_searched.max(1);
-            let nhmmscan_ln =
-                nhmmscan_long_target_ln_adjustment(seq_len, max_length, search_space_ln);
-            for hit in &mut hits {
-                hit.lnp += nhmmscan_ln;
-                hit.sortkey = hit.lnp;
-                if let Some(dom0) = hit.dcl.first_mut() {
-                    dom0.lnp = hit.lnp;
-                }
-                hit.name = hmm.name.clone();
-                hit.acc = hmm.acc.clone().unwrap_or_default();
-                hit.desc = hmm.desc.clone().unwrap_or_default();
-                hit.n = hmm.m;
-            }
-            if uses_model_cutoffs {
-                let mut local_th = TopHits::new();
-                local_th.hits = hits;
-                let mut tmp_pli = base_pli.worker();
-                if tmp_pli.new_model_thresholds(&hmm.cutoff).is_ok() {
-                    local_th.threshold(&tmp_pli, 1.0, 1.0);
-                }
-                hits = local_th.hits;
-            }
-            Ok(ScanModelResult {
-                hits,
-                stats: PipelineStats {
-                    n_past_msv: counters.msv.load(std::sync::atomic::Ordering::Relaxed),
-                    n_past_bias: counters.bias.load(std::sync::atomic::Ordering::Relaxed),
-                    n_past_vit: counters.vit.load(std::sync::atomic::Ordering::Relaxed),
-                    n_past_fwd: counters.fwd.load(std::sync::atomic::Ordering::Relaxed),
-                },
-            })
-        };
-        let scan_results: Vec<Result<ScanModelResult, String>> = if args.cpu == 0 {
-            hmms.iter()
-                .enumerate()
-                .map(|(idx, hmm)| scan_model(idx, hmm))
-                .collect()
-        } else {
-            use rayon::prelude::*;
-            hmms.par_iter()
-                .enumerate()
-                .map(|(idx, hmm)| scan_model(idx, hmm))
-                .collect()
-        };
-        let mut stats = PipelineStats::default();
-        let all_hits: Vec<hmmer_pure_rs::tophits::Hit> = scan_results
-            .into_iter()
-            .flat_map(|result| {
-                let result = result.unwrap_or_else(|err| {
-                    eprintln!("Error: {err}");
-                    std::process::exit(1);
-                });
-                stats.n_past_msv += result.stats.n_past_msv;
-                stats.n_past_bias += result.stats.n_past_bias;
-                stats.n_past_vit += result.stats.n_past_vit;
-                stats.n_past_fwd += result.stats.n_past_fwd;
-                result.hits
-            })
-            .collect();
-
-        let mut th = TopHits::new();
-        th.hits = all_hits;
-        let evalue_scale = 1.0;
-        th.sort_by_modelname_and_alipos();
-        th.remove_duplicates();
-        th.sort_by_sortkey();
-        {
-            let tmp_pli = base_pli.worker();
-            th.threshold(&tmp_pli, evalue_scale, evalue_scale);
-        }
-
-        if let Some(ref mut f) = tblout_file {
-            crate::report::write_nhmmer_tblout(
-                f,
-                &sq.name,
-                Some(&sq.acc),
-                &th,
-                query_idx == 1,
-                None,
-                evalue_scale,
-                " modlen",
-            )
+        writeln!(out, "Query:       {}  [L={}]", sq.name, sq.n)
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
-        if let Some(ref mut f) = dfamtblout_file {
-            crate::report::write_nhmmer_dfamtblout(f, &sq.name, None, "modlen", &th, evalue_scale)
+        let results = scanner.scan(&sq).unwrap_or_else(|e| {
+            eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+            std::process::exit(1);
+        });
+        if let Some(ref mut f) = tblout_file {
+            results
+                .write_tblout(f, query_idx == 1)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-
-        let textw = if args.notextw {
-            0
-        } else {
-            args.textw.unwrap_or(120)
-        };
-        write_nhmmscan_stdout_hits(
-            out,
-            &th,
-            evalue_scale,
-            &sq.name,
-            args.acc,
-            args.noali,
-            textw,
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        let stats_residue_multiplier = if args.watson { 1 } else { 2 };
-        let pos_output = reported_aligned_residues(&th);
-        writeln!(out).unwrap();
-        writeln!(out).unwrap();
-        crate::report::write_pipeline_statistics(
-            out,
-            &crate::report::PipelineStatistics {
-                mode: crate::report::StatsMode::ScanModels,
-                long_targets: true,
-                nmodels: hmms.len() as u64,
-                nnodes: hmms.iter().map(|hmm| hmm.m as u64).sum(),
-                nseqs: 1,
-                nres: (sq.n * stats_residue_multiplier) as u64,
-                past_msv: stats.n_past_msv,
-                past_bias: stats.n_past_bias,
-                past_vit: stats.n_past_vit,
-                past_fwd: stats.n_past_fwd,
-                n_output: th.nreported as u64,
-                pos_output,
-                f1: base_pli.f1,
-                f2: base_pli.f2,
-                f3: base_pli.f3,
-                z: 0.0,
-                domz: 0.0,
-                z_set_by_option: false,
-                domz_set_by_option: false,
-            },
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(out, "//").unwrap();
-
-        sq.reuse();
+        if let Some(ref mut f) = dfamtblout_file {
+            results
+                .write_dfamtblout(f)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        }
+        results
+            .write_report_body(out, &report_options)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     if query_idx == 0 {
@@ -810,66 +628,6 @@ fn open_query_seq_file(
     }
 }
 
-fn nhmmscan_max_length(
-    hmm: &hmmer_pure_rs::hmm::Hmm,
-    _w_length: Option<i32>,
-    _w_beta: Option<f64>,
-) -> i32 {
-    // C nhmmscan parses and reports --w_beta/--w_length, but the scan path
-    // searches pressed profiles with their serialized MAXL unchanged.
-    if hmm.max_length > 0 {
-        hmm.max_length
-    } else {
-        builder::max_length_from_beta(hmm, DEFAULT_WINDOW_BETA)
-    }
-}
-
-fn nhmmscan_long_target_ln_adjustment(
-    seq_len: usize,
-    max_length: i32,
-    search_space_ln: f64,
-) -> f64 {
-    let nw_ratio = (seq_len as f32) / (max_length as f32);
-    hmmer_pure_rs::util::cmath::c_log_f64(nw_ratio as f64) + search_space_ln
-}
-
-#[derive(Default)]
-struct PipelineStats {
-    n_past_msv: u64,
-    n_past_bias: u64,
-    n_past_vit: u64,
-    n_past_fwd: u64,
-}
-
-struct ScanModelResult {
-    hits: Vec<hmmer_pure_rs::tophits::Hit>,
-    stats: PipelineStats,
-}
-
-fn reported_aligned_residues(th: &TopHits) -> u64 {
-    th.hits
-        .iter()
-        .filter(|hit| hit.flags & hmmer_pure_rs::tophits::P7_IS_REPORTED != 0)
-        .flat_map(|hit| hit.dcl.iter())
-        .filter(|dom| dom.is_reported)
-        .map(|dom| ((dom.jali - dom.iali).abs() + 1) as u64)
-        .sum()
-}
-
-fn nucleotide_alphabet_from_hmms(hmms: &[hmmer_pure_rs::Hmm]) -> Result<Alphabet, String> {
-    let hmm = hmms
-        .first()
-        .ok_or_else(|| "pressed HMM database contains no models".to_string())?;
-    match hmm.abc_type {
-        hmmer_pure_rs::alphabet::AlphabetType::Dna => Ok(Alphabet::dna()),
-        hmmer_pure_rs::alphabet::AlphabetType::Rna => Ok(Alphabet::rna()),
-        other => Err(format!(
-            "nhmmscan requires a DNA or RNA HMM database; found {:?}",
-            other
-        )),
-    }
-}
-
 /// Pipeline options from the nhmmscan command line (C: the `go` options read by
 /// `p7_pipeline_Create`).
 fn pipeline_options(args: &Args) -> PipelineOptions {
@@ -913,8 +671,6 @@ mod tests {
         let args = Args::try_parse_from(["nhmmscan", "db.hmm", "q.fa"]).unwrap();
         assert_eq!(pipeline_options(&args), PipelineOptions::nhmmscan());
     }
-    use hmmer_pure_rs::alphabet::AlphabetType;
-    use hmmer_pure_rs::Hmm;
 
     #[test]
     fn nhmmscan_positionals_match_c_order() {
@@ -1006,28 +762,5 @@ mod tests {
         assert_eq!(args.f1, -0.5);
         assert_eq!(args.f2, -1e-3);
         assert_eq!(args.f3, -2.0);
-    }
-
-    #[test]
-    fn nhmmscan_long_target_adjustment_folds_model_search_space_into_lnp() {
-        let search_space_ln = hmmer_pure_rs::util::cmath::c_log_f64(12.0);
-        let got = nhmmscan_long_target_ln_adjustment(800, 200, search_space_ln);
-        let expected = hmmer_pure_rs::util::cmath::c_log_f64(48.0);
-
-        assert!((got - expected).abs() < 1e-12);
-    }
-
-    #[test]
-    fn nhmmscan_uses_pressed_database_rna_alphabet() {
-        let hmms = vec![Hmm::new(4, AlphabetType::Rna, 4)];
-        let abc = nucleotide_alphabet_from_hmms(&hmms).unwrap();
-        assert_eq!(abc.abc_type, AlphabetType::Rna);
-    }
-
-    #[test]
-    fn nhmmscan_rejects_protein_pressed_database_alphabet() {
-        let hmms = vec![Hmm::new(4, AlphabetType::Amino, 20)];
-        let err = nucleotide_alphabet_from_hmms(&hmms).unwrap_err();
-        assert!(err.contains("requires a DNA or RNA HMM database"));
     }
 }
