@@ -576,22 +576,26 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     if let Some(ref mut f) = tblout_file {
         crate::report::write_table_footer(
             f,
-            "hmmscan",
-            "SCAN",
-            &args.seqfile,
-            &args.hmmdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "hmmscan",
+                "SCAN",
+                &args.seqfile,
+                &args.hmmdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
         crate::report::write_table_footer(
             f,
-            "hmmscan",
-            "SCAN",
-            &args.seqfile,
-            &args.hmmdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "hmmscan",
+                "SCAN",
+                &args.seqfile,
+                &args.hmmdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
@@ -603,11 +607,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         // this to SCAN — that would break C parity.
         crate::report::write_table_footer(
             f,
-            "hmmscan",
-            "SEARCH",
-            &args.seqfile,
-            &args.hmmdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "hmmscan",
+                "SEARCH",
+                &args.seqfile,
+                &args.hmmdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }

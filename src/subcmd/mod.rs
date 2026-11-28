@@ -41,3 +41,25 @@ pub(crate) fn exit_on_write_error(e: std::io::Error) -> ! {
     eprintln!("Error: write failed: {e}");
     std::process::exit(1);
 }
+
+/// The provenance footer for tabular output files, with the working directory
+/// and date of this run (C `p7_tophits_TabularTail` looks them up itself).
+pub(crate) fn table_tail(
+    program: &str,
+    pipeline_mode: &str,
+    query_file: &std::path::Path,
+    target_file: &std::path::Path,
+    cmdline: &str,
+) -> crate::report::TableTail {
+    crate::report::TableTail {
+        program: program.to_string(),
+        pipeline_mode: pipeline_mode.to_string(),
+        query_file: query_file.display().to_string(),
+        target_file: target_file.display().to_string(),
+        cmdline: cmdline.to_string(),
+        current_dir: std::env::current_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        date: crate::output::format_hmmer_date(std::time::SystemTime::now()),
+    }
+}

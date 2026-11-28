@@ -1507,7 +1507,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                                 ad,
                                 cs_line.as_deref(),
                                 linewidth,
-                            );
+                            )
+                            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                         }
                     }
                 }
@@ -1563,18 +1564,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
         // Tblout
         if let Some(ref mut f) = tblout_file {
+            let tail = (query_idx + 1 == hmms.len()).then(|| {
+                crate::subcmd::table_tail(
+                    "nhmmer",
+                    "SEARCH",
+                    &args.hmmfile,
+                    &args.seqdb,
+                    &table_cmdline,
+                )
+            });
             write_nhmmer_tblout(
                 f,
-                "nhmmer",
-                "SEARCH",
                 &hmm.name,
                 hmm.acc.as_deref(),
                 &th,
-                &args.hmmfile,
-                &args.seqdb,
-                &table_cmdline,
                 query_idx == 0,
-                query_idx + 1 == hmms.len(),
+                tail.as_ref(),
                 1.0,
                 " sq len",
             )

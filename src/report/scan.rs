@@ -229,7 +229,7 @@ pub(crate) fn write_hmmscan_domain_annotation(
                         cs_line.as_deref(),
                         textw,
                         prefer_acc,
-                    );
+                    )?;
                 }
                 writeln!(out)?;
             }
@@ -396,7 +396,7 @@ pub(crate) fn write_nhmmscan_stdout_hits(
                         ad,
                         None,
                         textw,
-                    );
+                    )?;
                 }
                 writeln!(out)?;
             }

@@ -18,7 +18,7 @@ use crate::util::cmath::c_exp_f64;
 /// `cs_line` optionally supplies structure annotation, and `linewidth`
 /// is the desired total character width (the minimum alignment block may
 /// make output wider). Display rows and optional annotations must align.
-/// Panics if writing to `out` fails.
+/// Write errors are returned.
 pub fn print_alidisplay_blocks(
     out: &mut dyn std::io::Write,
     hmm_name: &str,
@@ -26,11 +26,11 @@ pub fn print_alidisplay_blocks(
     ad: &AliDisplay,
     cs_line: Option<&str>,
     linewidth: usize,
-) {
+) -> std::io::Result<()> {
     // Back-compat wrapper: never prefers accessions (no --acc handling).
     print_alidisplay_blocks_acc(
         out, hmm_name, "", seq_name, "", ad, cs_line, linewidth, false,
-    );
+    )
 }
 
 /// Like [`print_alidisplay_blocks`] but honors the `--acc` option
@@ -39,12 +39,8 @@ pub fn print_alidisplay_blocks(
 /// corresponding accession is non-empty, the accession is shown in place of
 /// the name and `namewidth` is derived from the chosen strings.
 /// All other arguments follow [`print_alidisplay_blocks`]. Empty accession
-/// strings fall back to the corresponding names. Panics on output errors.
+/// strings fall back to the corresponding names. Write errors are returned.
 #[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::unwrap_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 pub fn print_alidisplay_blocks_acc(
     out: &mut dyn std::io::Write,
     hmm_name: &str,
@@ -55,10 +51,10 @@ pub fn print_alidisplay_blocks_acc(
     cs_line: Option<&str>,
     linewidth: usize,
     show_accessions: bool,
-) {
+) -> std::io::Result<()> {
     let n = ad.model.chars().count();
     if n == 0 {
-        return;
+        return Ok(());
     }
     // Mirror C p7_alidisplay.c:1176-1180: with --acc, prefer the accession
     // when one is present; otherwise fall back to the name. namewidth is then
@@ -107,7 +103,7 @@ pub fn print_alidisplay_blocks_acc(
     let mut pos = 0;
     while pos < n {
         if !first_block {
-            writeln!(out).unwrap();
+            writeln!(out)?;
         }
         first_block = false;
         let end = (pos + aliwidth).min(n);
@@ -126,11 +122,11 @@ pub fn print_alidisplay_blocks_acc(
 
         if let Some(ref cs) = cs_chars {
             let chunk: String = cs[pos..end.min(cs.len())].iter().collect();
-            writeln!(out, "  {:>indent_w$} {} CS", "", chunk, indent_w = indent_w).unwrap();
+            writeln!(out, "  {:>indent_w$} {} CS", "", chunk, indent_w = indent_w)?;
         }
         if !rf_chars.is_empty() {
             let chunk: String = rf_chars[pos..end.min(rf_chars.len())].iter().collect();
-            writeln!(out, "  {:>indent_w$} {} RF", "", chunk, indent_w = indent_w).unwrap();
+            writeln!(out, "  {:>indent_w$} {} RF", "", chunk, indent_w = indent_w)?;
         }
         {
             let chunk: String = model_chars[pos..end].iter().collect();
@@ -143,14 +139,13 @@ pub fn print_alidisplay_blocks_acc(
                 k2,
                 nw = namewidth,
                 cw = coordwidth
-            )
-            .unwrap();
+            )?;
         }
         {
             let chunk: String = mline_chars[pos..end.min(mline_chars.len())]
                 .iter()
                 .collect();
-            writeln!(out, "  {:>indent_w$} {}", "", chunk, indent_w = indent_w).unwrap();
+            writeln!(out, "  {:>indent_w$} {}", "", chunk, indent_w = indent_w)?;
         }
         if ni > 0 {
             let chunk: String = aseq_chars[pos..end].iter().collect();
@@ -163,8 +158,7 @@ pub fn print_alidisplay_blocks_acc(
                 i2,
                 nw = namewidth,
                 cw = coordwidth
-            )
-            .unwrap();
+            )?;
         } else {
             let chunk: String = aseq_chars[pos..end].iter().collect();
             writeln!(
@@ -176,12 +170,11 @@ pub fn print_alidisplay_blocks_acc(
                 "-",
                 nw = namewidth,
                 cw = coordwidth
-            )
-            .unwrap();
+            )?;
         }
         if !pp_chars.is_empty() {
             let chunk: String = pp_chars[pos..end.min(pp_chars.len())].iter().collect();
-            writeln!(out, "  {:>indent_w$} {} PP", "", chunk, indent_w = indent_w).unwrap();
+            writeln!(out, "  {:>indent_w$} {} PP", "", chunk, indent_w = indent_w)?;
         }
 
         k1 += nk;
@@ -192,6 +185,7 @@ pub fn print_alidisplay_blocks_acc(
         }
         pos = end;
     }
+    Ok(())
 }
 
 /// Alignment display data for one domain.

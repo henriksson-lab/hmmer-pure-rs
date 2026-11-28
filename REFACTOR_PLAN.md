@@ -279,8 +279,8 @@ Groundwork tasks:
   - from nhmmscan: `write_nhmmscan_stdout_hits`;
   - [x] one pipeline-stats writer, merging the copies in phmmer :1419, jackhmmer :1480, hmmscan :1128 and nhmmscan :1072 (done: `report::write_pipeline_statistics`, a port of `p7_pli_Statistics`, also replacing the inline hmmsearch and nhmmer blocks);
   - the option-header writers, which take a list of (option, value) pairs rather than `Args`.
-- [ ] **No environment reads.** The footer and header take `program`, `cmdline`, `date` and `cwd` from `ReportOptions`. The CLI fills them from the environment; library callers can omit them.
-- [ ] **Alignment display.** Make `tophits.rs` alignment display (`print_alidisplay_blocks*`) return `io::Result`.
+- [x] **No environment reads.** (Done for table footers: `report::TableTail` + `write_table_footer`, a port of `p7_tophits_TabularTail`; the CLI fills cwd/date via `subcmd::table_tail`.) The footer and header take `program`, `cmdline`, `date` and `cwd` from `ReportOptions`. The CLI fills them from the environment; library callers can omit them.
+- [x] **Alignment display.** Make `tophits.rs` alignment display (`print_alidisplay_blocks*`) return `io::Result`.
 
 ### 1d. MSA construction and writing
 - [ ] **`Msa::from_rows`.** Add `Msa::from_rows(name, Vec<(String, Vec<u8>)>)`; it becomes public through the existing private `msa_from_rows`.

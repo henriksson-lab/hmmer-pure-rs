@@ -858,33 +858,39 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     if let Some(ref mut f) = tblout_file {
         write_table_footer(
             f,
-            "hmmsearch",
-            "SEARCH",
-            &args.hmmfile,
-            &args.seqdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "hmmsearch",
+                "SEARCH",
+                &args.hmmfile,
+                &args.seqdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
         write_table_footer(
             f,
-            "hmmsearch",
-            "SEARCH",
-            &args.hmmfile,
-            &args.seqdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "hmmsearch",
+                "SEARCH",
+                &args.hmmfile,
+                &args.seqdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = pfamtblout_file {
         write_table_footer(
             f,
-            "hmmsearch",
-            "SEARCH",
-            &args.hmmfile,
-            &args.seqdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "hmmsearch",
+                "SEARCH",
+                &args.hmmfile,
+                &args.seqdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }

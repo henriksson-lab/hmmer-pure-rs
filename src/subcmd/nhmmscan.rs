@@ -599,16 +599,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         if let Some(ref mut f) = tblout_file {
             crate::report::write_nhmmer_tblout(
                 f,
-                "nhmmscan",
-                "SCAN",
                 &sq.name,
                 Some(&sq.acc),
                 &th,
-                &args.seqfile,
-                &args.hmmdb,
-                &cmdline,
                 query_idx == 1,
-                false,
+                None,
                 evalue_scale,
                 " modlen",
             )
@@ -676,11 +671,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     if let Some(ref mut f) = tblout_file {
         crate::report::write_table_footer(
             f,
-            "nhmmscan",
-            "SCAN",
-            &args.seqfile,
-            &args.hmmdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "nhmmscan",
+                "SCAN",
+                &args.seqfile,
+                &args.hmmdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }

@@ -22,16 +22,11 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
     f: &mut W,
-    program: &str,
-    pipeline_mode: &str,
     qname: &str,
     qacc: Option<&str>,
     th: &crate::tophits::TopHits,
-    hmmfile: &std::path::Path,
-    seqdb: &std::path::Path,
-    cmdline: &str,
     show_header: bool,
-    write_footer: bool,
+    tail: Option<&TableTail>,
     evalue_scale: f64,
     length_header: &str,
 ) -> std::io::Result<()> {
@@ -194,25 +189,9 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
         )
         ?;
     }
-    if !write_footer {
-        return Ok(());
+    if let Some(tail) = tail {
+        write_table_footer(f, tail)?;
     }
-
-    // Footer
-    writeln!(f, "#")?;
-    writeln!(f, "# Program:         {}", program)?;
-    writeln!(f, "# Version:         3.4 (Aug 2023)")?;
-    writeln!(f, "# Pipeline mode:   {}", pipeline_mode)?;
-    writeln!(f, "# Query file:      {}", hmmfile.display())?;
-    writeln!(f, "# Target file:     {}", seqdb.display())?;
-    writeln!(f, "# Option settings: {} ", cmdline)?;
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| String::new());
-    writeln!(f, "# Current dir:     {}", cwd)?;
-    let date_str = crate::output::format_hmmer_date(std::time::SystemTime::now());
-    writeln!(f, "# Date:            {}", date_str)?;
-    writeln!(f, "# [ok]")?;
     Ok(())
 }
 

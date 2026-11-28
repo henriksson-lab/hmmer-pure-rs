@@ -416,7 +416,7 @@ pub fn write_standard_stdout_tables<W: Write>(
                         cs_line.as_deref(),
                         textw,
                         show_acc,
-                    );
+                    )?;
                 }
                 writeln!(out)?;
             }
@@ -740,37 +740,37 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
     Ok(())
 }
 
-/// Write HMMER table provenance comments and the completion marker to `f`.
+/// The provenance lines at the end of a tabular output file: the arguments of
+/// C `p7_tophits_TabularTail` plus the working directory and date it looks up.
+/// Library callers can pass any strings; the CLI fills them from its
+/// invocation (see `subcmd::table_tail`).
+#[derive(Debug, Clone)]
+pub(crate) struct TableTail {
+    pub(crate) program: String,
+    pub(crate) pipeline_mode: String,
+    pub(crate) query_file: String,
+    pub(crate) target_file: String,
+    pub(crate) cmdline: String,
+    pub(crate) current_dir: String,
+    pub(crate) date: String,
+}
+
+/// C: p7_tophits_TabularTail (hmmer/src/p7_tophits.c)
 ///
-/// `program` and `pipeline_mode` label the run; `query_file`, `target_file`,
-/// and `cmdline` are displayed as supplied. Adds the current directory and time.
-///
-/// # Panics
-/// Panics if writing fails.
-pub fn write_table_footer<W: Write>(
+/// Write the provenance comments and the `# [ok]` completion marker.
+pub(crate) fn write_table_footer<W: Write + ?Sized>(
     f: &mut W,
-    program: &str,
-    pipeline_mode: &str,
-    query_file: &std::path::Path,
-    target_file: &std::path::Path,
-    cmdline: &str,
+    tail: &TableTail,
 ) -> std::io::Result<()> {
     writeln!(f, "#")?;
-    writeln!(f, "# Program:         {}", program)?;
+    writeln!(f, "# Program:         {}", tail.program)?;
     writeln!(f, "# Version:         3.4 (Aug 2023)")?;
-    writeln!(f, "# Pipeline mode:   {}", pipeline_mode)?;
-    writeln!(f, "# Query file:      {}", query_file.display())?;
-    writeln!(f, "# Target file:     {}", target_file.display())?;
-    writeln!(f, "# Option settings: {} ", cmdline)?;
-    let cwd = std::env::current_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| String::new());
-    writeln!(f, "# Current dir:     {}", cwd)?;
-    writeln!(
-        f,
-        "# Date:            {}",
-        crate::output::format_hmmer_date(std::time::SystemTime::now())
-    )?;
+    writeln!(f, "# Pipeline mode:   {}", tail.pipeline_mode)?;
+    writeln!(f, "# Query file:      {}", tail.query_file)?;
+    writeln!(f, "# Target file:     {}", tail.target_file)?;
+    writeln!(f, "# Option settings: {} ", tail.cmdline)?;
+    writeln!(f, "# Current dir:     {}", tail.current_dir)?;
+    writeln!(f, "# Date:            {}", tail.date)?;
     writeln!(f, "# [ok]")?;
     Ok(())
 }

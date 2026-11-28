@@ -1273,11 +1273,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     if let Some(ref mut f) = tblout_file {
         crate::report::write_table_footer(
             f,
-            "jackhmmer",
-            "SEARCH",
-            &args.seqfile,
-            &args.seqdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "jackhmmer",
+                "SEARCH",
+                &args.seqfile,
+                &args.seqdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         f.flush().unwrap();
@@ -1285,11 +1287,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     if let Some(ref mut f) = domtblout_file {
         crate::report::write_table_footer(
             f,
-            "jackhmmer",
-            "SEARCH",
-            &args.seqfile,
-            &args.seqdb,
-            &table_cmdline,
+            &crate::subcmd::table_tail(
+                "jackhmmer",
+                "SEARCH",
+                &args.seqfile,
+                &args.seqdb,
+                &table_cmdline,
+            ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         f.flush().unwrap();
