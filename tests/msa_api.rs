@@ -65,7 +65,10 @@ fn a2m_needs_reference_annotation_and_follows_easel_case_rules() {
 
 #[test]
 fn format_names_parse_like_easel() {
-    assert_eq!(MsaFormat::from_name("Stockholm"), Some(MsaFormat::Stockholm));
+    assert_eq!(
+        MsaFormat::from_name("Stockholm"),
+        Some(MsaFormat::Stockholm)
+    );
     assert_eq!(MsaFormat::from_name("PHYLIPS"), Some(MsaFormat::Phylips));
     assert_eq!(MsaFormat::from_name("fasta"), None);
 }
