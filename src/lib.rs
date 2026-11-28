@@ -83,6 +83,7 @@ pub mod eweight;
 pub mod fm_index;
 pub(crate) mod fm_search;
 pub mod hmm;
+pub mod hmmdb;
 pub mod hmmfile;
 pub mod hmmfile_binary;
 pub mod logsum;
@@ -112,6 +113,7 @@ pub mod util;
 pub use alphabet::Alphabet;
 pub use bg::Bg;
 pub use hmm::Hmm;
+pub use hmmdb::HmmDatabase;
 pub use nucleotide_search::{
     FmDatabase, FmSeedOptions, NucleotideHit, NucleotideSearchOptions, NucleotideSearchResults,
     NucleotideSearchSession, NucleotideSearcher, Strand, Strands,

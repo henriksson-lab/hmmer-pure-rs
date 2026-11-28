@@ -341,6 +341,16 @@ Progress:
   MSAs stays in the CLI until row 8 (hmmbuild API); within-sequence
   parallelism (C threads over blocks of one long target) is not done, so a
   streamed genome with few large chromosomes uses few cores per batch.
+- [x] Row 4 hmmpress (2026-11-29). `hmmdb.rs`: `HmmDatabase::press(Vec<Hmm>)`
+  (index-key checks moved from the CLI; one alphabet), `write_pressed(h3m, h3f,
+  h3p, h3i, hmm_file)` to any writers (offsets counted, no `Seek` needed),
+  `read_pressed(path)` and `read_pressed_from(h3m, h3f, h3p)` over `Read +
+  Seek`. Supporting splits: `ssi::write_hmm_ssi_records_to` (writer-generic),
+  `hmmfile_binary::read_binary_hmms(reader)`,
+  `pressed::read_pressed_oprofiles_from`. The hmmpress CLI is now read → press
+  → write. `tests/hmmpress_api.rs`: in-memory bytes equal the CLI's four
+  files; files and bytes read back to the same database; key errors.
+  `examples/hmmpress.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

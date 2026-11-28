@@ -313,12 +313,17 @@ fn read_annotation<R: Read>(r: &mut R, m: usize) -> HmmerResult<Vec<u8>> {
 /// failures return errors. Does not decompress gzip input.
 pub fn read_binary_hmm_file(path: &Path) -> HmmerResult<Vec<Hmm>> {
     let file = std::fs::File::open(path).map_err(HmmerError::Io)?;
-    let mut reader = BufReader::new(file);
+    read_binary_hmms(&mut BufReader::new(file))
+}
+
+/// Read every binary HMM from `reader` (the contents of an `.h3m` file),
+/// requiring one alphabet for all of them, as [`read_binary_hmm_file`] does.
+pub fn read_binary_hmms<R: Read>(reader: &mut R) -> HmmerResult<Vec<Hmm>> {
     let mut hmms = Vec::new();
     let mut expected_abc = None;
 
     loop {
-        match read_binary_hmm(&mut reader)? {
+        match read_binary_hmm(reader)? {
             Some(hmm) => {
                 if let Some(expected) = expected_abc {
                     if hmm.abc_type != expected {

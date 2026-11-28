@@ -1,21 +1,15 @@
 //! hmmpress - prepare an HMM database for hmmscan/nhmmscan.
 
-use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Seek};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
-use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::errors::{HmmerError, HmmerResult};
 use hmmer_pure_rs::hmmfile;
-use hmmer_pure_rs::hmmfile_binary::write_binary_hmm;
-use hmmer_pure_rs::pressed::{write_h3f_record, write_h3p_record};
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
-use hmmer_pure_rs::simd::oprofile::OProfile;
 use hmmer_pure_rs::ssi;
+use hmmer_pure_rs::HmmDatabase;
 
 #[derive(Parser)]
 #[command(
@@ -146,50 +140,18 @@ fn press_database(args: &Args) -> HmmerResult<PressSummary> {
     let h3p = ssi::path_with_appended_suffix(&args.hmmfile, ".h3p");
     let h3i = ssi::path_with_appended_suffix(&args.hmmfile, ".h3i");
 
-    let hmms = hmmfile::read_hmm_file_auto(&args.hmmfile)?;
-    prevalidate_index_keys(&hmms)?;
+    let db = HmmDatabase::press(hmmfile::read_hmm_file_auto(&args.hmmfile)?)?;
     ensure_sidecars_creatable([&h3m, &h3f, &h3p, &h3i], args.force)?;
     let mut mfp = create_sidecar(&h3m, args.force)?;
     let mut ffp = create_sidecar(&h3f, args.force)?;
     let mut pfp = create_sidecar(&h3p, args.force)?;
-    let mut records = Vec::with_capacity(hmms.len());
-
-    for (idx, hmm) in hmms.iter().enumerate() {
-        if hmm.name.is_empty() {
-            return Err(HmmerError::Format(format!(
-                "Every HMM must have a name to be indexed. Failed to find name of HMM #{}",
-                idx + 1
-            )));
-        }
-
-        let abc = Alphabet::new(hmm.abc_type);
-        let mut bg = Bg::new(&abc);
-        bg.set_length(400);
-        let mut gm = Profile::new(hmm.m, &abc);
-        profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-        let om = OProfile::convert(&gm);
-
-        let moff = mfp.stream_position().map_err(HmmerError::Io)? as i64;
-        let foff = ffp.stream_position().map_err(HmmerError::Io)? as i64;
-        let poff = pfp.stream_position().map_err(HmmerError::Io)? as i64;
-
-        records.push((hmm.name.clone(), hmm.acc.clone(), moff as u64));
-        write_binary_hmm(&mut mfp, hmm)?;
-        write_h3f_record(&mut ffp, hmm, &om, [moff, foff, poff])?;
-        write_h3p_record(&mut pfp, hmm, &om)?;
+    let mut ifp = create_sidecar(&h3i, args.force)?;
+    let counts = db.write_pressed(&mut mfp, &mut ffp, &mut pfp, &mut ifp, &args.hmmfile)?;
+    for w in [&mut mfp, &mut ffp, &mut pfp, &mut ifp] {
+        w.flush().map_err(HmmerError::Io)?;
     }
-
-    drop(mfp);
-    drop(ffp);
-    drop(pfp);
-
-    let (_path, nprimary, nsecondary) = ssi::write_hmm_ssi_records_with_stored_path(
-        &args.hmmfile,
-        &ssi::path_file_name(&args.hmmfile),
-        &h3i,
-        records,
-        args.force,
-    )?;
+    let (nprimary, nsecondary) = (counts.names, counts.accessions);
+    let hmms = db.hmms();
 
     Ok(PressSummary {
         nmodels: hmms.len(),
@@ -200,33 +162,6 @@ fn press_database(args: &Args) -> HmmerResult<PressSummary> {
         h3f,
         h3p,
     })
-}
-
-fn prevalidate_index_keys(hmms: &[hmmer_pure_rs::Hmm]) -> HmmerResult<()> {
-    let mut keys = HashSet::new();
-    for (idx, hmm) in hmms.iter().enumerate() {
-        if hmm.name.is_empty() {
-            return Err(HmmerError::Format(format!(
-                "Every HMM must have a name to be indexed. Failed to find name of HMM #{}",
-                idx + 1
-            )));
-        }
-        if !keys.insert(hmm.name.clone()) {
-            return Err(HmmerError::Format(format!(
-                "HMM name {} occurs more than once",
-                hmm.name
-            )));
-        }
-        if let Some(acc) = &hmm.acc {
-            if !acc.is_empty() && !keys.insert(acc.clone()) {
-                return Err(HmmerError::Format(format!(
-                    "HMM accession {} occurs more than once",
-                    acc
-                )));
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

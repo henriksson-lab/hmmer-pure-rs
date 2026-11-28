@@ -583,13 +583,27 @@ pub fn read_pressed_oprofiles(hmm_path: &Path) -> HmmerResult<Vec<OProfile>> {
     let mut h3p = std::fs::File::open(&paths[1]).map_err(HmmerError::Io)?;
     let h3m = std::fs::File::open(&paths[3]).map_err(HmmerError::Io)?;
     let mut h3m = BufReader::new(h3m);
+    read_pressed_oprofiles_from(&mut h3f, &mut h3p, &mut h3m)
+}
 
+/// [`read_pressed_oprofiles`] from any seekable readers of the `.h3f`,
+/// `.h3p` and `.h3m` contents (e.g. `std::io::Cursor` over bytes in memory).
+pub fn read_pressed_oprofiles_from<F, P, M>(
+    h3f: &mut F,
+    h3p: &mut P,
+    h3m: &mut M,
+) -> HmmerResult<Vec<OProfile>>
+where
+    F: Read + Seek,
+    P: Read + Seek,
+    M: Read + Seek,
+{
     let mut profiles = Vec::new();
     let mut max_h3p_position = 0_u64;
     loop {
         let current_foffset = h3f.stream_position().map_err(HmmerError::Io)? as i64;
         let current_moffset = h3m.stream_position().map_err(HmmerError::Io)? as i64;
-        match read_h3f_record(&mut h3f)? {
+        match read_h3f_record(h3f)? {
             Some(msv) => {
                 if msv.offsets[1] != current_foffset {
                     return Err(HmmerError::Format(format!(
@@ -603,7 +617,7 @@ pub fn read_pressed_oprofiles(hmm_path: &Path) -> HmmerResult<Vec<OProfile>> {
                         msv.name, current_moffset, msv.offsets[0]
                     )));
                 }
-                let Some(hmm) = hmmfile_binary::read_binary_hmm(&mut h3m)? else {
+                let Some(hmm) = hmmfile_binary::read_binary_hmm(h3m)? else {
                     return Err(HmmerError::Format(format!(
                         "Pressed .h3f record {} has no matching .h3m record",
                         msv.name
@@ -631,7 +645,7 @@ pub fn read_pressed_oprofiles(hmm_path: &Path) -> HmmerResult<Vec<OProfile>> {
                 }
                 h3p.seek(SeekFrom::Start(p_offset as u64))
                     .map_err(HmmerError::Io)?;
-                let Some(profile) = read_h3p_record(&mut h3p)? else {
+                let Some(profile) = read_h3p_record(h3p)? else {
                     return Err(HmmerError::Format(format!(
                         "Pressed database has .h3f record {} without matching .h3p record",
                         msv.name
@@ -644,7 +658,7 @@ pub fn read_pressed_oprofiles(hmm_path: &Path) -> HmmerResult<Vec<OProfile>> {
             None => break,
         }
     }
-    let h3p_len = h3p.metadata().map_err(HmmerError::Io)?.len();
+    let h3p_len = h3p.seek(SeekFrom::End(0)).map_err(HmmerError::Io)?;
     if max_h3p_position != h3p_len {
         return Err(HmmerError::Format(format!(
             "Pressed .h3p sidecar has {} trailing bytes after matched records",

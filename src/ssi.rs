@@ -546,7 +546,29 @@ where
             ssi_path.display()
         )));
     }
+    let mut out = std::io::BufWriter::new(std::fs::File::create(ssi_path).map_err(HmmerError::Io)?);
+    let (nprimary, nsecondary) =
+        write_hmm_ssi_records_to(&mut out, indexed_path, stored_path, records)?;
+    out.flush().map_err(HmmerError::Io)?;
+    Ok((ssi_path.to_path_buf(), nprimary, nsecondary))
+}
 
+/// C: esl_newssi_Write (easel/esl_ssi.c), for an HMM file index
+///
+/// Write an SSI v3 index of HMM records to `out`. Record tuples and
+/// `indexed_path`/`stored_path` follow
+/// [`write_hmm_ssi_records_with_stored_path`]. Returns the number of names
+/// and accessions indexed. Duplicate keys are an error; output written
+/// before the error is not undone.
+pub fn write_hmm_ssi_records_to<W: Write, I>(
+    out: &mut W,
+    indexed_path: &Path,
+    stored_path: &Path,
+    records: I,
+) -> HmmerResult<(usize, usize)>
+where
+    I: IntoIterator<Item = (String, Option<String>, u64)>,
+{
     let mut primary = Vec::new();
     let mut secondary = Vec::new();
     for (name, acc, offset) in records {
@@ -602,55 +624,36 @@ where
         "SSI secondary offset",
     )?;
 
-    let mut out = std::fs::File::create(ssi_path).map_err(HmmerError::Io)?;
-    write_u32(&mut out, SSI_V30_MAGIC)?;
-    write_u32(&mut out, 0)?;
-    write_u32(&mut out, SSI_OFFSZ)?;
-    write_u16(&mut out, 1)?;
+    write_u32(out, SSI_V30_MAGIC)?;
+    write_u32(out, 0)?;
+    write_u32(out, SSI_OFFSZ)?;
+    write_u16(out, 1)?;
+    write_u64(out, checked_u64_usize(primary.len(), "SSI primary count")?)?;
     write_u64(
-        &mut out,
-        checked_u64_usize(primary.len(), "SSI primary count")?,
-    )?;
-    write_u64(
-        &mut out,
+        out,
         checked_u64_usize(secondary.len(), "SSI secondary count")?,
     )?;
-    write_u32(&mut out, checked_u32_usize(flen, "SSI file name length")?)?;
-    write_u32(&mut out, checked_u32_usize(plen, "SSI primary key length")?)?;
+    write_u32(out, checked_u32_usize(flen, "SSI file name length")?)?;
+    write_u32(out, checked_u32_usize(plen, "SSI primary key length")?)?;
+    write_u32(out, checked_u32_usize(slen, "SSI secondary key length")?)?;
+    write_u32(out, checked_u32_usize(frecsize, "SSI file record size")?)?;
+    write_u32(out, checked_u32_usize(precsize, "SSI primary record size")?)?;
     write_u32(
-        &mut out,
-        checked_u32_usize(slen, "SSI secondary key length")?,
-    )?;
-    write_u32(
-        &mut out,
-        checked_u32_usize(frecsize, "SSI file record size")?,
-    )?;
-    write_u32(
-        &mut out,
-        checked_u32_usize(precsize, "SSI primary record size")?,
-    )?;
-    write_u32(
-        &mut out,
+        out,
         checked_u32_usize(srecsize, "SSI secondary record size")?,
     )?;
+    write_u64(out, checked_u64_usize(foffset, "SSI file table offset")?)?;
+    write_u64(out, checked_u64_usize(poffset, "SSI primary table offset")?)?;
     write_u64(
-        &mut out,
-        checked_u64_usize(foffset, "SSI file table offset")?,
-    )?;
-    write_u64(
-        &mut out,
-        checked_u64_usize(poffset, "SSI primary table offset")?,
-    )?;
-    write_u64(
-        &mut out,
+        out,
         checked_u64_usize(soffset, "SSI secondary table offset")?,
     )?;
 
-    write_fixed_path(&mut out, stored_path, flen)?;
-    write_u32(&mut out, 0)?; // HMM file format code
-    write_u32(&mut out, 0)?; // file flags
-    write_u32(&mut out, 0)?; // bpl
-    write_u32(&mut out, 0)?; // rpl
+    write_fixed_path(out, stored_path, flen)?;
+    write_u32(out, 0)?; // HMM file format code
+    write_u32(out, 0)?; // file flags
+    write_u32(out, 0)?; // bpl
+    write_u32(out, 0)?; // rpl
 
     let mut previous: Option<&str> = None;
     for p in &primary {
@@ -661,11 +664,11 @@ where
             )));
         }
         previous = Some(&p.key);
-        write_fixed_str(&mut out, &p.key, plen)?;
-        write_u16(&mut out, 0)?;
-        write_u64(&mut out, p.offset)?;
-        write_u64(&mut out, 0)?;
-        write_i64(&mut out, 0)?;
+        write_fixed_str(out, &p.key, plen)?;
+        write_u16(out, 0)?;
+        write_u64(out, p.offset)?;
+        write_u64(out, 0)?;
+        write_i64(out, 0)?;
     }
 
     previous = None;
@@ -677,11 +680,11 @@ where
             )));
         }
         previous = Some(&s.key);
-        write_fixed_str(&mut out, &s.key, slen)?;
-        write_fixed_str(&mut out, &s.primary_key, plen)?;
+        write_fixed_str(out, &s.key, slen)?;
+        write_fixed_str(out, &s.primary_key, plen)?;
     }
 
-    Ok((ssi_path.to_path_buf(), primary.len(), secondary.len()))
+    Ok((primary.len(), secondary.len()))
 }
 
 fn fixed_len(s: &str) -> usize {
