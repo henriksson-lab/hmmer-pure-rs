@@ -2635,7 +2635,8 @@ mod tests {
             "sq-len",
             &th,
             1.0,
-        );
+        )
+        .unwrap();
         let out = String::from_utf8(out).unwrap();
 
         assert!(out.contains("very-long-target-name-for-dfam-width  DF0000001.1"));

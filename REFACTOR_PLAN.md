@@ -273,7 +273,7 @@ Groundwork tasks:
 ### 1c. `report` module
 - [ ] **Move all writers here, generic over `W: Write` and returning `io::Result<()>`:**
   - from hmmsearch: `write_tblout`, `write_domtblout`, `write_pfamtblout(_with_pipeline)`, `write_standard_stdout_tables`, `write_table_footer`, `best_domain`, `write_ali_output`;
-  - the hmmsearch inline main report (≈ :869-1102) as a function;
+  - [x] the hmmsearch inline main report (≈ :869-1102) as a function (done: hmmsearch now calls the shared `write_standard_stdout_tables`; identical to C on Pkinase/Globin/zf_C2H2 × 2,000 sequences);
   - from nhmmer: `write_nhmmer_tblout`, `write_nhmmer_dfamtblout`, `write_nhmmer_aliscoresout`;
   - from hmmscan: `write_hmmscan_score_table`, `write_hmmscan_domain_annotation`;
   - from nhmmscan: `write_nhmmscan_stdout_hits`;

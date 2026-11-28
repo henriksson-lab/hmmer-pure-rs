@@ -385,11 +385,6 @@ pub fn write_standard_stdout_tables<W: Write>(
                 )?;
 
                 if let Some(ref ad) = dom.ad {
-                    let mut ad_for_print = ad.clone();
-                    if ad_for_print.rfline.is_empty() {
-                        ad_for_print.model = ad_for_print.model.to_ascii_lowercase();
-                        ad_for_print.mline = ad_for_print.mline.to_ascii_lowercase();
-                    }
                     let cs_line = model_cs.map(|cs| {
                         let mut s = String::with_capacity(ad.model.len());
                         let mut cs_idx = ad.hmmfrom;
@@ -417,7 +412,7 @@ pub fn write_standard_stdout_tables<W: Write>(
                         model_acc,
                         &hit.name,
                         &hit.acc,
-                        &ad_for_print,
+                        ad,
                         cs_line.as_deref(),
                         textw,
                         show_acc,
