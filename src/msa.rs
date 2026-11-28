@@ -90,6 +90,52 @@ pub struct StockholmMsa {
 }
 
 impl Msa {
+    /// Build an alignment from named, aligned rows held in memory: the
+    /// counterpart of reading an aligned FASTA file. Rows hold aligned text
+    /// with gap characters (`-` or `.`); all must have the same length.
+    ///
+    /// ```
+    /// use hmmer_pure_rs::msa::Msa;
+    /// let msa = Msa::from_rows("example", [("s1", "ACDE-F"), ("s2", "AC-EGF")])?;
+    /// assert_eq!((msa.nseq, msa.alen), (2, 6));
+    /// # Ok::<(), hmmer_pure_rs::errors::HmmerError>(())
+    /// ```
+    ///
+    /// Returns [`HmmerError::InvalidArg`] for no rows, rows of different
+    /// lengths, or empty rows.
+    pub fn from_rows<N, S>(
+        name: impl Into<String>,
+        rows: impl IntoIterator<Item = (N, S)>,
+    ) -> HmmerResult<Msa>
+    where
+        N: Into<String>,
+        S: AsRef<[u8]>,
+    {
+        let (sqname, aseq): (Vec<String>, Vec<Vec<u8>>) = rows
+            .into_iter()
+            .map(|(n, s)| (n.into(), s.as_ref().to_vec()))
+            .unzip();
+        if sqname.is_empty() {
+            return Err(HmmerError::InvalidArg("alignment has no rows".into()));
+        }
+        if aseq[0].is_empty() {
+            return Err(HmmerError::InvalidArg("alignment rows are empty".into()));
+        }
+        if let Some((name, row)) = sqname
+            .iter()
+            .zip(&aseq)
+            .find(|(_, r)| r.len() != aseq[0].len())
+        {
+            return Err(HmmerError::InvalidArg(format!(
+                "row {name} has aligned length {}, expected {}",
+                row.len(),
+                aseq[0].len()
+            )));
+        }
+        let sqdesc = vec![String::new(); sqname.len()];
+        msa_from_rows("in-memory", name.into(), sqname, sqdesc, aseq)
+    }
+
     /// Validate that every stored alignment character can be digitized by
     /// `abc`. Gap characters are accepted explicitly because aligned MSA text
     /// maps them to the alphabet gap code before normal symbol digitization.
@@ -2947,5 +2993,155 @@ mod tests {
         let input = b"# STOCKHOLM 1.0\ns1 AC\n//\n";
         let err = read_text_msa_to_string_with_limit(&mut &input[..], 8).unwrap_err();
         assert!(err.to_string().contains("MSA input exceeds 8 bytes"));
+    }
+}
+
+/// C: esl_msafile_a2m_Write (easel/esl_msafile_a2m.c)
+///
+/// Write an A2M alignment: consensus columns (those whose `rf` character is
+/// alphanumeric) in upper case with `-` for gaps; residues in insert columns
+/// in lower case, and insert-column gaps omitted. Lines are wrapped at 60
+/// characters. For amino acid alignments `O` is written as `X`, as Easel does.
+pub fn write_a2m(
+    out: &mut dyn std::io::Write,
+    rows: &[WriteRow<'_>],
+    rf: &str,
+    is_amino: bool,
+) -> std::io::Result<()> {
+    for row in rows {
+        write!(out, ">{}", row.name)?;
+        if let Some(acc) = row.acc.filter(|acc| !acc.is_empty()) {
+            write!(out, " {acc}")?;
+        }
+        if let Some(desc) = row.desc.filter(|desc| !desc.is_empty()) {
+            write!(out, " {desc}")?;
+        }
+        writeln!(out)?;
+        let mut seq = String::with_capacity(row.aseq.len());
+        for (ch, rfc) in row.aseq.chars().zip(rf.chars()) {
+            if rfc.is_ascii_alphanumeric() {
+                if ch.is_ascii_alphabetic() {
+                    let up = ch.to_ascii_uppercase();
+                    seq.push(if is_amino && up == 'O' { 'X' } else { up });
+                } else {
+                    seq.push('-');
+                }
+            } else if ch.is_ascii_alphabetic() {
+                let low = ch.to_ascii_lowercase();
+                seq.push(if is_amino && low == 'o' { 'x' } else { low });
+            }
+        }
+        let chars: Vec<char> = seq.chars().collect();
+        for chunk in chars.chunks(60) {
+            writeln!(out, "{}", chunk.iter().collect::<String>())?;
+        }
+    }
+    Ok(())
+}
+
+/// Multiple-alignment file formats that can be written (C: the formats
+/// `esl_msafile_Write` supports, as named by `esl_msafile_EncodeFormat`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MsaFormat {
+    /// Stockholm, in 200-column blocks.
+    Stockholm,
+    /// Pfam: Stockholm with each sequence on one line.
+    Pfam,
+    /// A2M (needs a reference annotation line to tell consensus columns).
+    A2m,
+    /// PSI-BLAST.
+    Psiblast,
+    /// Aligned FASTA.
+    Afa,
+    /// CLUSTAL.
+    Clustal,
+    /// CLUSTAL-like (MUSCLE style header).
+    ClustalLike,
+    /// SELEX.
+    Selex,
+    /// Interleaved PHYLIP.
+    Phylip,
+    /// Sequential PHYLIP.
+    Phylips,
+}
+
+impl MsaFormat {
+    /// Parse a format name as Easel does (case-insensitive: `stockholm`,
+    /// `pfam`, `a2m`, `psiblast`, `afa`, `clustal`, `clustallike`, `selex`,
+    /// `phylip`, `phylips`).
+    pub fn from_name(name: &str) -> Option<Self> {
+        let n = name.to_ascii_lowercase();
+        Some(match n.as_str() {
+            "stockholm" => Self::Stockholm,
+            "pfam" => Self::Pfam,
+            "a2m" => Self::A2m,
+            "psiblast" => Self::Psiblast,
+            "afa" => Self::Afa,
+            "clustal" => Self::Clustal,
+            "clustallike" => Self::ClustalLike,
+            "selex" => Self::Selex,
+            "phylip" => Self::Phylip,
+            "phylips" => Self::Phylips,
+            _ => return None,
+        })
+    }
+}
+
+/// Easel version string written in CLUSTAL headers (`EASEL_VERSION` in
+/// hmmer/configure.ac).
+pub(crate) const EASEL_VERSION: &str = "0.49";
+
+/// C: esl_msafile_Write (easel/esl_msafile.c)
+///
+/// Write `msa` in `format`. `is_amino` selects Easel's amino-acid conventions
+/// (A2M writes `O` as `X`). A2M needs `msa.rf` to tell consensus from insert
+/// columns and returns an `InvalidInput` error without it. Alignment text must
+/// be ASCII.
+pub fn write_msa(
+    out: &mut dyn std::io::Write,
+    msa: &Msa,
+    format: MsaFormat,
+    is_amino: bool,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let text = |bytes: &[u8]| -> std::io::Result<String> {
+        String::from_utf8(bytes.to_vec())
+            .map_err(|_| Error::new(ErrorKind::InvalidData, "alignment text is not ASCII"))
+    };
+    let aseq: Vec<String> = msa.aseq.iter().map(|r| text(r)).collect::<Result<_, _>>()?;
+    let rows: Vec<WriteRow<'_>> = msa
+        .sqname
+        .iter()
+        .enumerate()
+        .map(|(i, name)| WriteRow {
+            name,
+            acc: msa.sqacc.get(i).map(String::as_str),
+            desc: msa.sqdesc.get(i).map(String::as_str),
+            aseq: &aseq[i],
+        })
+        .collect();
+    let rf = msa.rf.as_deref().map(text).transpose()?;
+    match format {
+        MsaFormat::Stockholm => crate::report::write_stockholm_msa_inner(out, msa, false, 200),
+        MsaFormat::Pfam => {
+            crate::report::write_stockholm_msa_inner(out, msa, false, msa.alen.max(1))
+        }
+        MsaFormat::A2m => {
+            let rf = rf.ok_or_else(|| {
+                Error::new(
+                    ErrorKind::InvalidInput,
+                    "A2M output needs a reference (#=GC RF) annotation line",
+                )
+            })?;
+            write_a2m(out, &rows, &rf, is_amino)
+        }
+        MsaFormat::Psiblast => write_psiblast(out, &rows, rf.as_deref()),
+        MsaFormat::Afa => write_afa(out, &rows),
+        MsaFormat::Clustal => write_clustal(out, &rows, false, EASEL_VERSION),
+        MsaFormat::ClustalLike => write_clustal(out, &rows, true, EASEL_VERSION),
+        MsaFormat::Selex => write_selex(out, &rows, rf.as_deref()),
+        MsaFormat::Phylip => write_phylip(out, &rows, false),
+        MsaFormat::Phylips => write_phylip(out, &rows, true),
     }
 }

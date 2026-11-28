@@ -236,11 +236,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     match outformat {
         OutFormat::Stockholm => write_stockholm(out, &msa),
         OutFormat::Pfam => write_stockholm_blocked(out, &msa, msa.rfline.len().max(1)),
-        OutFormat::A2m => write_a2m(
-            out,
-            &msa,
-            hmm.abc_type == hmmer_pure_rs::alphabet::AlphabetType::Amino,
-        ),
+        OutFormat::A2m => {
+            msa::write_a2m(
+                out,
+                &write_rows(&msa),
+                &msa.rfline,
+                hmm.abc_type == hmmer_pure_rs::alphabet::AlphabetType::Amino,
+            )
+            .unwrap();
+        }
         OutFormat::Psiblast => {
             msa::write_psiblast(out, &write_rows(&msa), Some(&msa.rfline)).unwrap();
         }
@@ -443,57 +447,7 @@ fn write_stockholm_blocked(out: &mut dyn Write, msa: &TextMsa, cpl: usize) {
     writeln!(out, "//").unwrap();
 }
 
-/// Emit the alignment in A2M format: consensus columns uppercase / `-`,
-/// insert columns lowercase (insert gaps suppressed); `O`/`o` mapped to `X`/`x`
-/// for amino alphabets.
-fn write_a2m(out: &mut dyn Write, msa: &TextMsa, is_amino: bool) {
-    for row in &msa.rows {
-        // esl_msafile_a2m_Write (esl_msafile_a2m.c:418-420): ">name", then
-        // " acc" if the sequence has an accession, then " desc" if it has a
-        // description.
-        write!(out, ">{}", row.name).unwrap();
-        if let Some(acc) = row.acc.as_deref().filter(|acc| !acc.is_empty()) {
-            write!(out, " {acc}").unwrap();
-        }
-        if let Some(desc) = row.desc.as_deref().filter(|desc| !desc.is_empty()) {
-            write!(out, " {desc}").unwrap();
-        }
-        writeln!(out).unwrap();
-        let mut seq = String::with_capacity(row.aseq.len());
-        for (ch, rf) in row.aseq.chars().zip(msa.rfline.chars()) {
-            let is_consensus = rf.is_ascii_alphanumeric();
-            let out_ch = if is_consensus {
-                if ch.is_ascii_alphabetic() {
-                    let mut up = ch.to_ascii_uppercase();
-                    if is_amino && up == 'O' {
-                        up = 'X';
-                    }
-                    Some(up)
-                } else {
-                    Some('-')
-                }
-            } else if ch.is_ascii_alphabetic() {
-                let mut low = ch.to_ascii_lowercase();
-                if is_amino && low == 'o' {
-                    low = 'x';
-                }
-                Some(low)
-            } else {
-                None
-            };
-            if let Some(ch) = out_ch {
-                seq.push(ch);
-            }
-        }
-        for chunk in seq.as_bytes().chunks(60) {
-            writeln!(out, "{}", std::str::from_utf8(chunk).unwrap()).unwrap();
-        }
-    }
-}
-
-/// Easel version string, used in the CLUSTAL-like header line. Matches the
-/// `EASEL_VERSION` substituted by `hmmer/configure.ac` (currently "0.49").
-const EASEL_VERSION: &str = "0.49";
+use hmmer_pure_rs::msa::EASEL_VERSION;
 
 /// Borrow the assembled `TextMsa` rows as the generic `msa::WriteRow` view used
 /// by the reusable text-MSA writers in `src/msa.rs`.

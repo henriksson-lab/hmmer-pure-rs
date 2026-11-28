@@ -282,11 +282,11 @@ Groundwork tasks:
 - [x] **No environment reads.** (Done for table footers: `report::TableTail` + `write_table_footer`, a port of `p7_tophits_TabularTail`; the CLI fills cwd/date via `subcmd::table_tail`.) The footer and header take `program`, `cmdline`, `date` and `cwd` from `ReportOptions`. The CLI fills them from the environment; library callers can omit them.
 - [x] **Alignment display.** Make `tophits.rs` alignment display (`print_alidisplay_blocks*`) return `io::Result`.
 
-### 1d. MSA construction and writing
-- [ ] **`Msa::from_rows`.** Add `Msa::from_rows(name, Vec<(String, Vec<u8>)>)`; it becomes public through the existing private `msa_from_rows`.
-- [ ] **New writers.** Add a Stockholm/Pfam writer for a plain `Msa`, plus `Msa → FullStockholm`. Move the A2M and Stockholm writers out of hmmalign.
-- [ ] **Single entry point.** `write_msa(&Msa, MsaFormat, &mut impl Write)` covers Stockholm, Pfam, A2M, PSIBLAST, AFA, Clustal, ClustalLike, SELEX, PHYLIP and PHYLIPS.
-- [ ] **Alphabet guessing.** `guess_alphabet(&Msa)` and `guess_alphabet_from_sequences` go in `alphabet.rs`. The copies to remove are in hmmbuild :1395, alimask :616, nhmmer and makehmmerdb :400.
+### 1d. MSA construction and writing — partly done 2026-11-28
+- [x] **`Msa::from_rows`.** Add `Msa::from_rows(name, Vec<(String, Vec<u8>)>)`; it becomes public through the existing private `msa_from_rows`.
+- [ ] **New writers.** Add a Stockholm/Pfam writer for a plain `Msa`, plus `Msa → FullStockholm`. Move the A2M and Stockholm writers out of hmmalign. (A2M moved to `msa::write_a2m`; `write_msa` uses `report::write_stockholm_msa_inner` for Stockholm/Pfam. Still three Stockholm writers — that one, hmmalign's `TextMsa` writer and `write_stockholm_full`; unify when hmmalign returns a real `Msa` in Phase 2 row 9.)
+- [x] **Single entry point.** `msa::write_msa(out, &Msa, MsaFormat, is_amino)` covers Stockholm, Pfam, A2M, PSIBLAST, AFA, Clustal, ClustalLike, SELEX, PHYLIP and PHYLIPS.
+- [ ] **Alphabet guessing.** `guess_alphabet(&Msa)` and `guess_alphabet_from_sequences` go in `alphabet.rs`. The copies to remove are in hmmbuild :1395, alimask :616, nhmmer and makehmmerdb :400. (Checked 2026-11-28: hmmbuild and alimask are identical, but nhmmer's and makehmmerdb's differ — verify each against C `esl_msa_GuessAlphabet` / `esl_sq_GuessAlphabet` before merging; do it with Phase 2 rows 3 and 8.)
 
 ### 1e. In-memory readers
 - [ ] **HMM files.** `read_hmms_from_bytes(&[u8])` / `read_hmms_from_reader(impl Read)` with format and gzip auto-detection, matching what the path versions do.
