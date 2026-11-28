@@ -5,42 +5,33 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use std::sync::Once;
-
-use crate::util::cmath::{c_exp_f64, c_log_f64};
+use crate::util::cmath::c_exp_f64;
 
 const LOGSUM_SCALE: f32 = 1000.0;
 const LOGSUM_TBL: usize = 16000;
 
-static INIT: Once = Once::new();
-static mut FLOGSUM_LOOKUP: [f32; LOGSUM_TBL] = [0.0; LOGSUM_TBL];
+/// The `p7_flogsum()` lookup table, `ln(1 + exp(-i / 1000))` for each index,
+/// generated at build time by `build.rs`. A plain static, so lookups need no
+/// initialisation and cost nothing beyond the load.
+static FLOGSUM_LOOKUP: [f32; LOGSUM_TBL] = include!(concat!(env!("OUT_DIR"), "/logsum_table.rs"));
 
-/// Initialize the `p7_flogsum()` lookup table. Must be called once before any
-/// call to `p7_flogsum()`. Safe to call repeatedly; only the first call
-/// populates the table. Counterpart to C's `p7_FLogsumInit()`.
+/// C: p7_FLogsumInit (hmmer/src/logsum.c)
+///
+/// Enable HMMER's floating point mode on the calling thread. The lookup table
+/// itself is built at compile time, so `p7_flogsum` works without calling
+/// this. Safe to call repeatedly and from any thread.
 pub fn p7_flogsuminit() {
     crate::util::simd_env::init();
-
-    INIT.call_once(|| {
-        // SAFETY: This is only called once via Once, so no data race.
-        unsafe {
-            for i in 0..LOGSUM_TBL {
-                FLOGSUM_LOOKUP[i] =
-                    c_log_f64(1.0_f64 + c_exp_f64(-(i as f64) / LOGSUM_SCALE as f64)) as f32;
-            }
-        }
-    });
 }
 
+/// C: p7_FLogsum (hmmer/src/logsum.c)
+///
 /// Fast table-driven approximation of `log(exp(a) + exp(b))`.
 ///
 /// Inner-loop primitive of the generic Forward algorithm. Either input may be
-/// `-INFINITY`, but neither may be `+INFINITY` or `NaN`. Counterpart to C's
-/// `p7_FLogsum()`.
+/// `-INFINITY`, but neither may be `+INFINITY` or `NaN`.
 ///
-/// Inputs and result are natural logarithms (nats). Call
-/// [`p7_flogsuminit`] before using this function, including before concurrent
-/// scoring, so the shared lookup table has been initialized.
+/// Inputs and result are natural logarithms (nats).
 #[inline]
 pub fn p7_flogsum(a: f32, b: f32) -> f32 {
     let max = a.max(b);
@@ -49,16 +40,18 @@ pub fn p7_flogsum(a: f32, b: f32) -> f32 {
     if min == f32::NEG_INFINITY || (max - min) >= 15.7 {
         max
     } else {
-        // SAFETY: FLOGSUM_LOOKUP is initialized before any call via p7_flogsuminit(),
-        // and is read-only after initialization.
-        max + unsafe { FLOGSUM_LOOKUP[((max - min) * LOGSUM_SCALE) as usize] }
+        // 0 <= (max - min) * 1000 < 15700 < LOGSUM_TBL; a NaN difference
+        // converts to index 0, so the lookup cannot go out of bounds.
+        max + FLOGSUM_LOOKUP[((max - min) * LOGSUM_SCALE) as usize]
     }
 }
 
+/// C: p7_FLogsumError (hmmer/src/logsum.c)
+///
 /// Absolute error in probability space introduced by `p7_flogsum()`'s table
 /// lookup: `exp(approx) - exp(exact)`. Counterpart to C's `p7_FLogsumError()`.
 ///
-/// Call [`p7_flogsuminit`] first. Inputs are natural logarithms; the
+/// Inputs are natural logarithms; the
 /// returned difference is signed, in linear probability space.
 pub fn p7_flogsum_error(a: f32, b: f32) -> f32 {
     // Mirror C bit-for-bit: `float exact = log(exp(a)+exp(b));` evaluates
@@ -73,6 +66,7 @@ pub fn p7_flogsum_error(a: f32, b: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::cmath::c_log_f64;
 
     #[test]
     fn test_logsum_specials() {
@@ -116,14 +110,13 @@ mod tests {
         assert!(avg_err < 0.0001, "avg error {} too high", avg_err);
     }
 
-    /// Verify our lookup table matches the C implementation exactly (bit-for-bit).
+    /// Verify every entry of the build-time table matches the runtime
+    /// computation C's `p7_FLogsumInit` performs, bit for bit.
     #[test]
     fn test_logsum_table_matches_c() {
-        p7_flogsuminit();
-        // Test a few known values: compare against direct computation
-        for i in [0, 1, 100, 1000, 5000, 10000, 15999] {
-            let expected = (1.0_f64 + (-(i as f64) / 1000.0).exp()).ln() as f32;
-            let actual = unsafe { FLOGSUM_LOOKUP[i] };
+        for (i, &actual) in FLOGSUM_LOOKUP.iter().enumerate() {
+            let expected =
+                c_log_f64(1.0_f64 + c_exp_f64(-(i as f64) / LOGSUM_SCALE as f64)) as f32;
             assert_eq!(
                 actual.to_bits(),
                 expected.to_bits(),

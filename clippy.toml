@@ -1,0 +1,4 @@
+# Library code must not panic (REFACTOR_PLAN.md, "Error handling"); tests may.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

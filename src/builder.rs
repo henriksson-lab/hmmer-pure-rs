@@ -57,6 +57,7 @@ const PB_RNGSEED: u64 = 42;
 /// alignment alphabet. Set `ignore_rf` to `false` to use existing RF
 /// reference annotation for consensus columns, or `true` to infer columns
 /// from the alignment instead.
+#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
 pub fn pb_weights(msa: &Msa, abc: &Alphabet, ignore_rf: bool) -> Vec<f64> {
     let nseq = msa.nseq;
     let alen = msa.alen;
@@ -833,6 +834,7 @@ pub fn tracealigned_post_msa_rows(
     (rf, rows)
 }
 
+#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
 fn tracealign_map_new_msa(
     m: usize,
     traces: &[Trace],

@@ -35,7 +35,11 @@ pub enum Status {
 }
 
 /// Top-level HMMER error type, used as the `Err` variant of `HmmerResult`.
+///
+/// Library functions report every failure through this type; they do not
+/// panic or exit. New variants may be added, so match with a wildcard arm.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum HmmerError {
     /// Generic/uncategorized error with a free-form message.
     #[error("HMMER error: {0}")]
@@ -68,6 +72,31 @@ pub enum HmmerError {
     /// Invalid argument (analog of `eslEINVAL`).
     #[error("Invalid argument: {0}")]
     InvalidArg(String),
+
+    /// Wrong, unknown or mismatched alphabet, or a residue that is not legal
+    /// in the alphabet (analog of `eslEINCOMPAT` for alphabets).
+    #[error("Alphabet error: {0}")]
+    Alphabet(String),
+
+    /// The model lacks E-value calibration parameters required by the
+    /// operation; calibrate it (e.g. with `calibrate`) first.
+    #[error("Model is not calibrated: {0}")]
+    NotCalibrated(String),
+
+    /// A requested model-specific bit-score cutoff (GA, TC or NC) is not set
+    /// in the model.
+    #[error("Missing cutoff: {0}")]
+    MissingCutoff(String),
+
+    /// The operation is not available on this platform or build (for
+    /// example, a SIMD path the CPU does not support).
+    #[error("Unsupported: {0}")]
+    Unsupported(String),
+
+    /// An internal invariant was violated. This indicates a bug in the
+    /// library and is reported instead of panicking.
+    #[error("Internal error (please report): {0}")]
+    Internal(String),
 }
 
 /// Convenience alias: `Result<T, HmmerError>`.

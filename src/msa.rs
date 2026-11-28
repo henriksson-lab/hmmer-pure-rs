@@ -1551,8 +1551,14 @@ fn parse_stockholm_block(lines: &[String]) -> HmmerResult<Option<StockholmMsa>> 
         Some(
             seq_order
                 .iter()
-                .map(|name| weights.remove(name).unwrap())
-                .collect(),
+                .map(|name| {
+                    weights.remove(name).ok_or_else(|| {
+                        HmmerError::Format(format!(
+                            "sequence {name} has no #=GS WT weight, but other sequences do"
+                        ))
+                    })
+                })
+                .collect::<HmmerResult<Vec<_>>>()?,
         )
     };
     let pp_vec: Vec<Option<Vec<u8>>> = seq_order.iter().map(|name| pp.remove(name)).collect();
@@ -1762,6 +1768,7 @@ pub fn read_stockholm_full(path: &Path) -> HmmerResult<Vec<FullStockholm>> {
 /// Consumes the reader and returns alignments in block order. Empty input
 /// returns an empty vector. I/O and parse errors propagate. Residues remain
 /// text; alphabet validation and digital conversion are separate operations.
+#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
 pub fn read_stockholm_full_from_reader<R: Read>(
     reader: BufReader<R>,
 ) -> HmmerResult<Vec<FullStockholm>> {

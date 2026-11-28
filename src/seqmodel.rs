@@ -120,6 +120,7 @@ pub fn seqmodel(
 /// annotated, calibrated HMM; this convenience wrapper panics if score
 /// system setup or calibration fails. Use the fallible matrix variants
 /// when those errors need to be handled.
+#[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
 pub fn build_single_seq_hmm(
     name: &str,
     dsq: &[Dsq],

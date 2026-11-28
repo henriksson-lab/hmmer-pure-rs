@@ -186,6 +186,7 @@ impl PackedDnaBwt {
     }
 
     #[inline]
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     fn code_at(&self, pos: usize) -> u8 {
         (self
             .byte_at(pos / 4)
@@ -210,6 +211,7 @@ impl PackedDnaBwt {
     }
 
     #[inline]
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     fn count_code_eq(&self, mut start: usize, end: usize, code: u8) -> usize {
         let mut count = 0usize;
         while start < end && (start & 0x3) != 0 {
@@ -232,6 +234,7 @@ impl PackedDnaBwt {
     }
 
     #[inline]
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     fn count_code_lt(&self, mut start: usize, end: usize, code: u8) -> usize {
         let mut count = 0usize;
         while start < end && (start & 0x3) != 0 {
@@ -572,6 +575,7 @@ impl FmIndex {
     /// A zero rate is treated as one. Larger rates save resident memory at the
     /// cost of more LF backtracking during location; construction first builds
     /// the full suffix array. Input bytes follow [`Self::build`].
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn build_sampled_with_rate(text: &[u8], sample_rate: usize) -> Self {
         let mut index = Self::build(text);
         let sample_rate = sample_rate.max(1);
@@ -687,6 +691,7 @@ impl FmIndex {
         Ok(RegularSaSamples::InMemory { positions, freq_sa })
     }
 
+    #[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
     fn make_mapped_regular_sa_samples(
         mapped_bytes: Arc<MmapBytes>,
         raw_sa_offset: usize,
@@ -978,6 +983,7 @@ impl FmIndex {
         }
     }
 
+    #[allow(clippy::unreachable, reason = "TODO(no-panic): return an error instead")]
     fn bwt_at(&self, pos: usize) -> Option<u8> {
         if let Some(packed) = &self.packed_dna_bwt {
             if pos >= packed.len {

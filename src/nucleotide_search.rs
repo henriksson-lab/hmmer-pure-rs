@@ -167,7 +167,7 @@ impl NucleotideSearcher {
     pub fn with_options(hmm: &Hmm, options: NucleotideSearchOptions) -> HmmerResult<Self> {
         options.validate()?;
         if !matches!(hmm.abc_type, AlphabetType::Dna | AlphabetType::Rna) {
-            return Err(HmmerError::InvalidArg(
+            return Err(HmmerError::Alphabet(
                 "nucleotide search requires a DNA or RNA model; use Searcher for protein".into(),
             ));
         }
@@ -179,12 +179,12 @@ impl NucleotideSearcher {
                 .iter()
                 .any(|&i| hmm.evparam[i] <= 0.0)
         {
-            return Err(HmmerError::InvalidArg(
+            return Err(HmmerError::NotCalibrated(
                 "search requires a calibrated HMM; calibrate the model before constructing a NucleotideSearcher".into(),
             ));
         }
         if !crate::simd::sse::available() {
-            return Err(HmmerError::General(
+            return Err(HmmerError::Unsupported(
                 "nucleotide search requires x86_64 (SSE2) or aarch64 (NEON)".into(),
             ));
         }

@@ -318,6 +318,7 @@ fn f_norm(vec: &mut [f32]) {
 /// `gx` must be the full Forward matrix computed for this same sequence
 /// and configured `gm`. The call advances `rng`; repeat calls sample
 /// additional alignments without modifying `gx`.
+#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
 pub fn g_stochastic_trace(
     rng: &mut MersenneTwister,
     dsq: &[Dsq],

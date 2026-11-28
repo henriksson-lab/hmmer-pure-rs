@@ -665,14 +665,11 @@ pub unsafe fn backward_parser_pmx_offset_with_scratch(
         if x_b > 1.0e16 {
             has_own_scales = true;
         }
-        let row_scale = if has_own_scales {
-            if x_b > 1.0e4 {
-                x_b
-            } else {
-                1.0
-            }
-        } else {
-            fwd_row_scales.unwrap()[i]
+        // Without own scales, `fwd_row_scales` is always `Some` (see `has_own_scales`).
+        let row_scale = match fwd_row_scales {
+            Some(scales) if !has_own_scales => scales[i],
+            _ if x_b > 1.0e4 => x_b,
+            _ => 1.0,
         };
         if row_scale > 1.0 {
             let inv_xb = 1.0 / row_scale;
@@ -1052,14 +1049,11 @@ pub(crate) unsafe fn backward_parser_pmx_offset_direct(
         if x_b > 1.0e16 {
             has_own_scales = true;
         }
-        let row_scale = if has_own_scales {
-            if x_b > 1.0e4 {
-                x_b
-            } else {
-                1.0
-            }
-        } else {
-            fwd_row_scales.unwrap()[i]
+        // Without own scales, `fwd_row_scales` is always `Some` (see `has_own_scales`).
+        let row_scale = match fwd_row_scales {
+            Some(scales) if !has_own_scales => scales[i],
+            _ if x_b > 1.0e4 => x_b,
+            _ => 1.0,
         };
         if row_scale > 1.0 {
             let inv_xb = 1.0 / row_scale;

@@ -30,6 +30,7 @@ fn aligned_f32_offset(v: &[f32]) -> usize {
 
 /// Allocate a `Vec<f32>` of at least `len` usable elements plus 4 cells of
 /// slack so the returned offset gives a 16-byte aligned interior pointer.
+#[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
 fn aligned_striped_storage(len: usize) -> (Vec<f32>, usize) {
     if len == 0 {
         return (Vec::new(), 0);
@@ -42,6 +43,7 @@ fn aligned_striped_storage(len: usize) -> (Vec<f32>, usize) {
     (v, offset)
 }
 
+#[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
 fn checked_probmx_shape(m: usize, l: usize) -> (usize, usize, usize, usize, usize) {
     let rows = l.checked_add(1).expect("ProbMx row count overflow");
     let nodes = m.checked_add(1).expect("ProbMx node count overflow");
@@ -93,6 +95,7 @@ impl ProbMx {
     /// `l` counts target residues, excluding sentinel/boundary row 0, which
     /// is included automatically. Parser storage cannot support core-state
     /// posterior decoding or traceback; use [`Self::new_full`] for those tasks.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn new(l: usize) -> Self {
         let rows = l.checked_add(1).expect("ProbMx row count overflow");
         let xcells = rows
@@ -122,6 +125,7 @@ impl ProbMx {
     /// `m` is the number of model match states; `l` is the number of target
     /// residues. Boundary row and column 0 and SIMD padding are included
     /// automatically. Shape arithmetic overflow panics.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn new_full(m: usize, l: usize) -> Self {
         let (rows, row_width, q, striped_row_width, striped_cells) = checked_probmx_shape(m, l);
         let xcells = rows
@@ -151,6 +155,7 @@ impl ProbMx {
     /// `l` counts target residues, excluding sentinel/boundary row 0, which
     /// is included automatically. Parser storage cannot support core-state
     /// posterior decoding or traceback; use [`Self::new_full`] for those tasks.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn resize_parser(&mut self, l: usize) {
         let rows = l.checked_add(1).expect("ProbMx row count overflow");
         let xcells = rows
@@ -180,6 +185,7 @@ impl ProbMx {
     /// `m` is the number of model match states; `l` is the number of target
     /// residues. Boundary row and column 0 and SIMD padding are included
     /// automatically. Shape arithmetic overflow panics.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn resize_full(&mut self, m: usize, l: usize) {
         let (rows, row_width, q, striped_row_width, striped_cells) = checked_probmx_shape(m, l);
         let xcells = rows

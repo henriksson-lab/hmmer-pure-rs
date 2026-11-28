@@ -469,6 +469,7 @@ impl Pipeline {
     /// target, a filtered target, or a comparison that did not produce a
     /// stored hit. Final reporting/inclusion flags and counts can be
     /// applied with [`TopHits::threshold`].
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn run(
         &mut self,
         gm: &mut Profile,

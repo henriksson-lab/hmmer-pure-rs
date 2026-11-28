@@ -290,12 +290,14 @@ impl ScoreMatrix {
     }
 
     /// BLOSUM62 over the amino alphabet.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn blosum62() -> Self {
         let abc = Alphabet::new(AlphabetType::Amino);
         ScoreMatrix::builtin_for_alphabet("BLOSUM62", &abc).expect("BLOSUM62 is a built-in")
     }
 
     /// DNA1 over the DNA alphabet.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn dna1() -> Self {
         let abc = Alphabet::new(AlphabetType::Dna);
         ScoreMatrix::builtin_for_alphabet("DNA1", &abc).expect("DNA1 is a built-in")
@@ -542,6 +544,7 @@ fn matrix_line_tokens(line: &str) -> Option<Vec<String>> {
     (!line.is_empty()).then(|| line.split_whitespace().map(str::to_string).collect())
 }
 
+#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
 fn aa_preloads() -> &'static Vec<Vec<Vec<i32>>> {
     static TABLES: OnceLock<Vec<Vec<Vec<i32>>>> = OnceLock::new();
     TABLES.get_or_init(|| {
@@ -555,6 +558,7 @@ fn aa_preloads() -> &'static Vec<Vec<Vec<i32>>> {
     })
 }
 
+#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
 fn nt_preloads() -> &'static Vec<Vec<Vec<i32>>> {
     static TABLES: OnceLock<Vec<Vec<Vec<i32>>>> = OnceLock::new();
     TABLES.get_or_init(|| {

@@ -122,7 +122,9 @@ impl<'h> Searcher<'h> {
     ///
     /// Model prerequisites follow [`Self::new`]. Thresholds must be finite
     /// and nonnegative; explicit database sizes must be finite and positive.
-    /// Invalid settings or model composition return [`HmmerError::InvalidArg`].
+    /// Invalid settings or model composition return [`HmmerError::InvalidArg`],
+    /// an uncalibrated model [`HmmerError::NotCalibrated`], and an unknown
+    /// model alphabet [`HmmerError::Alphabet`].
     pub fn with_options(hmm: &'h Hmm, options: SearchOptions) -> HmmerResult<Self> {
         options.validate()?;
         if hmm
@@ -133,12 +135,12 @@ impl<'h> Searcher<'h> {
                 .iter()
                 .any(|&i| hmm.evparam[i] <= 0.0)
         {
-            return Err(HmmerError::InvalidArg(
+            return Err(HmmerError::NotCalibrated(
                 "search requires a calibrated HMM; calibrate the model before constructing a Searcher".into(),
             ));
         }
         if hmm.abc_type == crate::alphabet::AlphabetType::Unknown {
-            return Err(HmmerError::InvalidArg("model alphabet is unknown".into()));
+            return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
         }
         let alphabet = Alphabet::new(hmm.abc_type);
         let mut background = Bg::new(&alphabet);
@@ -365,7 +367,7 @@ pub(crate) fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerRe
         .iter()
         .any(|&code| !alphabet.is_residue(code) && code != alphabet.nonresidue_code())
     {
-        return Err(HmmerError::InvalidArg(
+        return Err(HmmerError::Alphabet(
             "target contains an invalid digital residue code".into(),
         ));
     }

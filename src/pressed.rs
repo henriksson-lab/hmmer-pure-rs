@@ -34,6 +34,7 @@ fn read_u32_ne<R: Read>(r: &mut R) -> HmmerResult<u32> {
     Ok(u32::from_ne_bytes(buf))
 }
 
+#[allow(clippy::unreachable, reason = "TODO(no-panic): return an error instead")]
 fn read_record_magic_ne<R: Read>(r: &mut R) -> HmmerResult<Option<u32>> {
     let mut buf = [0u8; 4];
     match r.read(&mut buf[..1]) {

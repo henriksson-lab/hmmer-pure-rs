@@ -4,6 +4,17 @@
 //! program name. These entry points can terminate the process and perform
 //! file and standard-stream I/O; use the other crate modules for library calls.
 
+// CLI code: these modules are rewritten as thin wrappers during the refactor
+// (REFACTOR_PLAN.md); until then they are exempt from the library no-panic lints.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::todo,
+    clippy::unimplemented
+)]
+
 pub mod alimask;
 pub mod hmmalign;
 pub mod hmmbuild;

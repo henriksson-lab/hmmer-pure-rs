@@ -1780,6 +1780,7 @@ fn long_target_local_bg(
 /// `seq_len` is the full sequence length (drives the null-model length
 /// correction); `null_sc` is the per-sequence null log score from `p7_bg`.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
 fn score_domain_envelope(
     dsq: &[Dsq],
     seq_len: usize,
@@ -1805,12 +1806,6 @@ fn score_domain_envelope(
     debug_assert!(null_sc.is_finite());
     let env_len = jenv - ienv + 1;
     let l = seq_len; // full sequence length for length correction
-    if std::env::var("NHMMER_DEBUG_IN").is_ok() && long_target && seq_len > 1000 {
-        eprintln!(
-            "score_env INPUT: seq_len={} ienv={} jenv={} env_len={} long_target={}",
-            seq_len, ienv, jenv, env_len, long_target
-        );
-    }
     let null2_is_done = null2_is_done || !do_null2;
     let do_longtarget_length = long_target;
     let do_longtarget_reparam = long_target && do_null2;
@@ -2457,7 +2452,7 @@ fn score_domain_envelope(
                     }
                 }
 
-                let (envsc_min, lt_domcorrection, default_fwd_sc) = if do_longtarget_reparam {
+                let (envsc_min, lt_domcorrection) = if do_longtarget_reparam {
                     // Default-model Forward on the (possibly trimmed) region.
                     let mut default_om = base_om.clone();
                     default_om.reconfig_rest_length(new_env_len as i32);
@@ -2488,17 +2483,10 @@ fn score_domain_envelope(
                         }
                     };
                     let envsc_min = env_fwd_sc_current.min(default_fwd_sc);
-                    (envsc_min, default_fwd_sc - envsc_min, default_fwd_sc)
+                    (envsc_min, default_fwd_sc - envsc_min)
                 } else {
-                    (env_fwd_sc_current, 0.0, env_fwd_sc_current)
+                    (env_fwd_sc_current, 0.0)
                 };
-                if std::env::var("NHMMER_DEBUG_IN").is_ok() && seq_len > 1000 {
-                    eprintln!(
-                    "  env=[{}..{}] env_len={} iali={} jali={} reparam={:.3} default={:.3} envsc_min={:.3}",
-                    new_ienv, new_jenv, new_env_len, iali, jali,
-                    env_fwd_sc_current, default_fwd_sc, envsc_min
-                );
-                }
                 (
                     envsc_min,
                     lt_domcorrection,
@@ -2728,6 +2716,7 @@ fn trace_define_domains_summary(
 /// C-equivalent sequential sum and Easel's Kahan-compensated sum
 /// respectively.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::unwrap_used, reason = "TODO(no-panic): return an error instead")]
 pub(crate) fn define_domains(
     dsq: &[Dsq],
     l: usize,

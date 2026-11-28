@@ -52,6 +52,20 @@
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
+// The library reports failures as `HmmerError`; it must not panic on any input.
+// Remaining legacy sites carry `#[allow(..., reason = "TODO(no-panic): ...")]`
+// and are removed as each module is refactored (REFACTOR_PLAN.md).
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented
+    )
+)]
 
 // Let the crate refer to itself by name, so the CLI subcommand modules (moved
 // in from the binary) can keep using their existing `hmmer_pure_rs::` paths.
@@ -109,3 +123,22 @@ pub use tophits::TopHits;
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 mod readme_examples {}
+
+// Core model and result types are shared across threads by the parallel
+// search APIs; fail the build if any of them stops being Send + Sync.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Alphabet>();
+    assert_send_sync::<Bg>();
+    assert_send_sync::<Hmm>();
+    assert_send_sync::<Profile>();
+    assert_send_sync::<OProfile>();
+    assert_send_sync::<Pipeline>();
+    assert_send_sync::<TopHits>();
+    assert_send_sync::<Sequence>();
+    assert_send_sync::<msa::Msa>();
+    assert_send_sync::<errors::HmmerError>();
+    assert_send_sync::<NucleotideSearcher>();
+    assert_send_sync::<NucleotideSearchResults>();
+    assert_send_sync::<SearchResults>();
+};

@@ -56,6 +56,7 @@ impl Alphabet {
     /// # Panics
     ///
     /// Panics for [`AlphabetType::Unknown`].
+    #[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
     pub fn new(abc_type: AlphabetType) -> Self {
         match abc_type {
             AlphabetType::Dna => Self::create_dna(),
@@ -444,6 +445,7 @@ impl Alphabet {
     /// `n` is the residue count, excluding sentinels. Only indices `1..=n`
     /// are modified; sentinel bytes stay in place. Panics if this is an amino
     /// alphabet, the buffer is too short, or a residue code has no table entry.
+    #[allow(clippy::expect_used, reason = "TODO(no-panic): return an error instead")]
     pub fn revcomp(&self, dsq: &mut [Dsq], n: usize) {
         let comp = self
             .complement
