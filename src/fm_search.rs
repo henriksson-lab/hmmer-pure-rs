@@ -571,7 +571,11 @@ pub(crate) fn parse_makehmmerdb_index_extension_mapped(
             }
         } else {
             let bwt = bytes[bwt_offset..bwt_offset + bwt_len].to_vec();
-            FmIndex::from_parts_sampled(bwt, sa.unwrap(), c, text_len)?
+            // The suffix array is loaded above whenever the file is not mapped.
+            let sa = sa.ok_or_else(|| {
+                "internal error: FM-index suffix array was not loaded".to_string()
+            })?;
+            FmIndex::from_parts_sampled(bwt, sa, c, text_len)?
         };
         records.push(NhmmerFmIndexRecord {
             block_id,
@@ -1410,6 +1414,10 @@ pub(crate) fn complement_dna_dsq(code: u8) -> u8 {
         _ => code,
     }
 }
+
+/// Letters for the 2-bit packed DNA codes returned by `packed_dna_quad_dsq_at*`
+/// (always 0..=3).
+const PACKED_DNA_LETTERS: [u8; 4] = *b"ACGT";
 
 pub(crate) fn packed_dna_quad_dsq_at(packed: &[u8], pos: usize) -> Option<u8> {
     let byte = *packed.get(pos / 4)?;
@@ -3771,15 +3779,10 @@ pub(crate) fn unpack_dna_quads_range(packed: &[u8], start: usize, len: usize) ->
     let mut out = Vec::with_capacity(len);
     for pos in start..end {
         out.push(
-            match packed_dna_quad_dsq_at(packed, pos)
-                .ok_or_else(|| "packed FM DNA text range is truncated".to_string())?
-            {
-                0 => b'A',
-                1 => b'C',
-                2 => b'G',
-                3 => b'T',
-                _ => unreachable!(),
-            },
+            PACKED_DNA_LETTERS[usize::from(
+                packed_dna_quad_dsq_at(packed, pos)
+                    .ok_or_else(|| "packed FM DNA text range is truncated".to_string())?,
+            )],
         );
     }
     Ok(out)
@@ -3799,15 +3802,10 @@ pub(crate) fn unpack_mapped_dna_quads_range(
     let mut out = Vec::with_capacity(len);
     for pos in start..end {
         out.push(
-            match packed_dna_quad_dsq_at_mapped(packed, pos)
-                .ok_or_else(|| "packed FM DNA text range is truncated".to_string())?
-            {
-                0 => b'A',
-                1 => b'C',
-                2 => b'G',
-                3 => b'T',
-                _ => unreachable!(),
-            },
+            PACKED_DNA_LETTERS[usize::from(
+                packed_dna_quad_dsq_at_mapped(packed, pos)
+                    .ok_or_else(|| "packed FM DNA text range is truncated".to_string())?,
+            )],
         );
     }
     Ok(out)
