@@ -72,6 +72,7 @@ pub mod hmmfile;
 pub mod hmmfile_binary;
 pub mod logsum;
 pub mod msa;
+pub mod nucleotide_search;
 pub mod output;
 pub mod pipeline;
 pub mod pressed;
@@ -93,6 +94,10 @@ pub mod util;
 pub use alphabet::Alphabet;
 pub use bg::Bg;
 pub use hmm::Hmm;
+pub use nucleotide_search::{
+    NucleotideHit, NucleotideSearchOptions, NucleotideSearchResults, NucleotideSearchSession,
+    NucleotideSearcher, Strand, Strands,
+};
 pub use pipeline::Pipeline;
 pub use profile::{Profile, SearchMode};
 pub use search::{SearchOptions, SearchResults, SearchSession, SearchStats, Searcher};

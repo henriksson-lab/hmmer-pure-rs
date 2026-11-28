@@ -80,6 +80,9 @@ impl Sequence {
     /// Clears metadata and the digital sequence buffer (re-seeding it with
     /// the leading sentinel) without freeing capacity, so a hot read loop
     /// avoids reallocation between records.
+    ///
+    /// [`SeqFile::read`] already does this before each record, so read loops
+    /// should not call it; it is only needed when filling a `Sequence` by hand.
     pub fn reuse(&mut self) {
         self.name.clear();
         self.acc.clear();

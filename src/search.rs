@@ -345,7 +345,7 @@ impl SearchSession<'_, '_> {
     }
 }
 
-fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerResult<()> {
+pub(crate) fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerResult<()> {
     if target.n > i32::MAX as usize {
         return Err(HmmerError::Range(
             "target length exceeds i32::MAX residues".into(),

@@ -326,7 +326,6 @@ fn main() -> hmmer_pure_rs::errors::HmmerResult<()> {
 
     while targets.read(&mut target)? {
         session.add(&target)?;
-        target.reuse();
     }
     let results = session.finish();
 

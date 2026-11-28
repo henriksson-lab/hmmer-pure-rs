@@ -184,7 +184,6 @@ fn streaming_reader_can_reuse_one_sequence_buffer() {
     let mut session = searcher.begin_search();
     while reader.read(&mut target).unwrap() {
         session.add(&target).unwrap();
-        target.reuse();
     }
     let actual = session.finish();
     assert_same_results(&actual, &expected);

@@ -6856,7 +6856,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// beta, and only a model that still carries the -1 sentinel is computed at the
 /// default tail mass. A model that already has a window length — from
 /// `p7_SingleBuilder()` or from a file's `MAXL` — keeps it.
-fn nhmmer_max_length(
+pub(crate) fn nhmmer_max_length(
     hmm: &hmmer_pure_rs::hmm::Hmm,
     w_length: Option<i32>,
     w_beta: Option<f64>,
