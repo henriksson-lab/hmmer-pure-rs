@@ -79,14 +79,6 @@ other = "p7_GNull2_ByExpectation"
 # Long-target generic kernels — hmmer/src/generic_msv.c & generic_viterbi.c
 # =================================================================
 
-[[entries]]
-rust  = "g_msv_longtarget"
-other = "p7_GMSV_longtarget"
-
-[[entries]]
-rust  = "g_viterbi_longtarget"
-other = "p7_GViterbi_longtarget"
-
 # =================================================================
 # Hot SIMD pipeline filters — hmmer/src/impl_sse/*.c
 # =================================================================
@@ -181,17 +173,9 @@ other = "backward_engine"
 rust  = "backward_parser_pmx_offset_direct"
 other = "backward_engine"
 
-[[entries]]
-rust  = "backward_parser_pmx_offset_with_fwd_scales"
-other = "p7_Backward"
-
 # =================================================================
 # SIMD decoding / optimal-accuracy / null2 — hmmer/src/impl_sse/*.c
 # =================================================================
-
-[[entries]]
-rust  = "p_decoding"
-other = "p7_Decoding"
 
 [[entries]]
 rust  = "p_decoding_to_gmx"
@@ -250,10 +234,6 @@ rust  = "optimal_accuracy_pmx"
 other = "p7_OptimalAccuracy"
 
 [[entries]]
-rust  = "optimal_accuracy_pmx_trace"
-other = "p7_OATrace"
-
-[[entries]]
 rust  = "oa_trace_pmx"
 other = "p7_OATrace"
 
@@ -283,6 +263,7 @@ other = "fb_conversion"
 
 [[entries]]
 rust  = "reconfig_length"
+rust_path = "simd/oprofile.rs"
 other = "p7_oprofile_ReconfigLength"
 
 [[entries]]
@@ -295,10 +276,12 @@ other = "p7_oprofile_ReconfigRestLength"
 
 [[entries]]
 rust  = "reconfig_multihit"
+rust_path = "simd/oprofile.rs"
 other = "p7_oprofile_ReconfigMultihit"
 
 [[entries]]
 rust  = "reconfig_unihit"
+rust_path = "simd/oprofile.rs"
 other = "p7_oprofile_ReconfigUnihit"
 
 [[entries]]
@@ -306,15 +289,18 @@ rust  = "profile_config"
 other = "p7_ProfileConfig"
 
 [[entries]]
-rust  = "reconfigure_length"
+rust  = "reconfig_length"
+rust_path = "profile.rs"
 other = "p7_ReconfigLength"
 
 [[entries]]
-rust  = "reconfigure_multihit"
+rust  = "reconfig_multihit"
+rust_path = "profile.rs"
 other = "p7_ReconfigMultihit"
 
 [[entries]]
-rust  = "reconfigure_unihit"
+rust  = "reconfig_unihit"
+rust_path = "profile.rs"
 other = "p7_ReconfigUnihit"
 
 [[entries]]
@@ -350,12 +336,8 @@ rust  = "p7_pipeline_longtarget"
 other = "p7_Pipeline_LongTarget"
 
 [[entries]]
-rust  = "domain_definition"
+rust  = "define_domains"
 other = "p7_domaindef_ByPosteriorHeuristics"
-
-[[entries]]
-rust  = "posterior_null2"
-other = "p7_GNull2_ByTrace"
 
 [[entries]]
 rust  = "Bg::new"
@@ -386,7 +368,7 @@ rust  = "read_hmms"
 other = "p7_hmmfile_Read"
 
 [[entries]]
-rust  = "read_hmm_ascii"
+rust  = "read_one_hmm_with_format"
 other = "read_asc30hmm"
 
 [[entries]]
@@ -400,14 +382,6 @@ other = "p7_hmmfile_WriteBinary"
 [[entries]]
 rust  = "read_binary_hmm"
 other = "read_bin30hmm"
-
-[[entries]]
-rust  = "hmmsearch"
-other = "hmmsearch"
-
-[[entries]]
-rust  = "nhmmer"
-other = "nhmmer"
 
 [[entries]]
 rust  = "fm_convert_range_to_dsq"
