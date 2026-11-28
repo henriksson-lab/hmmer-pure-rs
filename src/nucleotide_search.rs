@@ -14,7 +14,7 @@
 //! subcommand for those.
 
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::alphabet::{Alphabet, AlphabetType};
 use crate::bg::Bg;
@@ -25,7 +25,7 @@ use crate::profile::{self, hmm_average_match_composition, Profile, P7_LOCAL};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
 use crate::longtarget::{
-    nhmmer_max_length, search_sequence, NhmmerBiasWindowLengths, NhmmerThresholdConfig,
+    nhmmer_max_length, search_sequence, LongTargetConfig, LongTargetCounters, LongTargetModel,
 };
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::{c_exp_f64, c_log_f64};
@@ -148,8 +148,8 @@ pub struct NucleotideSearcher {
     optimized: OProfile,
     /// Holds the reporting/inclusion thresholds used by final thresholding.
     pipeline: Pipeline,
-    thresholds: NhmmerThresholdConfig,
-    max_length: i32,
+    /// Long-target pipeline settings, including the window length.
+    long_target: LongTargetConfig,
     options: NucleotideSearchOptions,
     pool: Option<rayon::ThreadPool>,
 }
@@ -223,7 +223,8 @@ impl NucleotideSearcher {
         pipeline.new_model(&profile);
         // As nhmmer.c:1020: F1 is the method default even under --max.
         pipeline.f1 = pipeline_options.f1;
-        let thresholds = NhmmerThresholdConfig::from_pipeline(&pipeline);
+        let long_target =
+            LongTargetConfig::from_pipeline(&pipeline, max_length, pipeline_options.bias_windows);
 
         let pool = if options.threads > 0 {
             Some(
@@ -244,8 +245,7 @@ impl NucleotideSearcher {
             profile,
             optimized,
             pipeline,
-            thresholds,
-            max_length,
+            long_target,
             options,
             pool,
         })
@@ -258,7 +258,7 @@ impl NucleotideSearcher {
 
     /// Window length (residues) used for windowing and E-values.
     pub fn window_length(&self) -> i32 {
-        self.max_length
+        self.long_target.max_length
     }
 
     /// Search a slice of targets and return final results.
@@ -294,32 +294,20 @@ impl NucleotideSearcher {
             return Ok(out);
         }
         let opts = &self.options;
-        let msv = AtomicU64::new(0);
-        let bias = AtomicU64::new(0);
-        let vit = AtomicU64::new(0);
-        let fwd = AtomicU64::new(0);
+        let counters = LongTargetCounters::default();
+        let model = LongTargetModel {
+            hmm: &self.hmm,
+            gm: &self.profile,
+            om: &self.optimized,
+            bg: &self.background,
+        };
         let run = |strand_sq: &Sequence, is_complement: bool| {
             search_sequence(
                 strand_sq,
-                &self.hmm,
-                &self.profile,
-                &self.optimized,
-                &self.background,
-                self.max_length,
-                self.pipeline.f1,
-                self.pipeline.f2,
-                self.pipeline.f3,
-                opts.max_sensitivity,
-                !self.pipeline.do_biasfilter,
-                !opts.null2,
-                opts.seed,
-                NhmmerBiasWindowLengths::default(),
-                self.thresholds,
+                &model,
+                &self.long_target,
                 is_complement,
-                &msv,
-                &bias,
-                &vit,
-                &fwd,
+                &counters,
                 None,
                 None,
             )
@@ -353,10 +341,10 @@ impl NucleotideSearcher {
         for hit in &mut out.hits {
             hit.seqidx = seqidx;
         }
-        out.past_msv = msv.load(Ordering::Relaxed);
-        out.past_bias = bias.load(Ordering::Relaxed);
-        out.past_viterbi = vit.load(Ordering::Relaxed);
-        out.past_forward = fwd.load(Ordering::Relaxed);
+        out.past_msv = counters.msv.load(Ordering::Relaxed);
+        out.past_bias = counters.bias.load(Ordering::Relaxed);
+        out.past_viterbi = counters.vit.load(Ordering::Relaxed);
+        out.past_forward = counters.fwd.load(Ordering::Relaxed);
         Ok(out)
     }
 }
@@ -450,7 +438,7 @@ impl NucleotideSearchSession<'_> {
 
         // nhmmer E-values: lnP += log(N / W), then E = exp(lnP).
         // Same f32 arithmetic as C p7_tophits_ComputeNhmmerEvalues.
-        let ln_nw = c_log_f64(((searched as f32) / (s.max_length as f32)) as f64);
+        let ln_nw = c_log_f64(((searched as f32) / (s.long_target.max_length as f32)) as f64);
         let mut th = TopHits::new();
         th.hits = std::mem::take(&mut self.hits);
         for hit in &mut th.hits {

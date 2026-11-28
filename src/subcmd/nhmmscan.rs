@@ -479,28 +479,24 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     });
                 }
             }
-            let threshold_config =
-                crate::longtarget::NhmmerThresholdConfig::from_pipeline(&threshold_pli);
-            let bias_windows = crate::longtarget::NhmmerBiasWindowLengths {
-                b1: args.b1,
-                b2: args.b2,
-                b3: args.b3,
-            };
-
             let max_length = nhmmscan_max_length(hmm, args.w_length, args.w_beta);
             let mut search_hmm = hmm.clone();
             search_hmm.max_length = max_length;
-            let effective_f1 = base_pli.f1;
-            let effective_f2 = base_pli.f2;
-            let effective_f3 = base_pli.f3;
-            let effective_nobias = !base_pli.do_biasfilter;
+            let lt_cfg = crate::longtarget::LongTargetConfig::from_pipeline(
+                &threshold_pli,
+                max_length,
+                [args.b1, args.b2, args.b3],
+            );
+            let lt_model = crate::longtarget::LongTargetModel {
+                hmm: &search_hmm,
+                gm: &gm,
+                om: &om,
+                bg: &local_bg,
+            };
             let do_watson = !args.crick;
             let do_crick = !args.watson;
             let mut hits = Vec::new();
-            let msv_counter = std::sync::atomic::AtomicU64::new(0);
-            let bias_counter = std::sync::atomic::AtomicU64::new(0);
-            let vit_counter = std::sync::atomic::AtomicU64::new(0);
-            let fwd_counter = std::sync::atomic::AtomicU64::new(0);
+            let counters = crate::longtarget::LongTargetCounters::default();
 
             if do_crick && abc.complement.is_some() {
                 let mut rc_dsq = sq.dsq.clone();
@@ -516,25 +512,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 };
                 let mut rc_hits = crate::longtarget::search_sequence(
                     &rc_sq,
-                    &search_hmm,
-                    &gm,
-                    &om,
-                    &local_bg,
-                    max_length,
-                    effective_f1,
-                    effective_f2,
-                    effective_f3,
-                    args.max,
-                    effective_nobias,
-                    args.nonull2,
-                    args.seed,
-                    bias_windows,
-                    threshold_config,
+                    &lt_model,
+                    &lt_cfg,
                     true,
-                    &msv_counter,
-                    &bias_counter,
-                    &vit_counter,
-                    &fwd_counter,
+                    &counters,
                     None,
                     None,
                 )?;
@@ -545,25 +526,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             if do_watson {
                 hits.extend(crate::longtarget::search_sequence(
                     &sq,
-                    &search_hmm,
-                    &gm,
-                    &om,
-                    &local_bg,
-                    max_length,
-                    effective_f1,
-                    effective_f2,
-                    effective_f3,
-                    args.max,
-                    effective_nobias,
-                    args.nonull2,
-                    args.seed,
-                    bias_windows,
-                    threshold_config,
+                    &lt_model,
+                    &lt_cfg,
                     false,
-                    &msv_counter,
-                    &bias_counter,
-                    &vit_counter,
-                    &fwd_counter,
+                    &counters,
                     None,
                     None,
                 )?);
@@ -596,10 +562,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             Ok(ScanModelResult {
                 hits,
                 stats: PipelineStats {
-                    n_past_msv: msv_counter.load(std::sync::atomic::Ordering::Relaxed),
-                    n_past_bias: bias_counter.load(std::sync::atomic::Ordering::Relaxed),
-                    n_past_vit: vit_counter.load(std::sync::atomic::Ordering::Relaxed),
-                    n_past_fwd: fwd_counter.load(std::sync::atomic::Ordering::Relaxed),
+                    n_past_msv: counters.msv.load(std::sync::atomic::Ordering::Relaxed),
+                    n_past_bias: counters.bias.load(std::sync::atomic::Ordering::Relaxed),
+                    n_past_vit: counters.vit.load(std::sync::atomic::Ordering::Relaxed),
+                    n_past_fwd: counters.fwd.load(std::sync::atomic::Ordering::Relaxed),
                 },
             })
         };

@@ -1384,18 +1384,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             0.02
         };
         pli.f1 = f1;
-        let f2 = pli.f2;
-        let f3 = pli.f3;
         let do_max = pli.do_max;
-        let nobias = !pli.do_biasfilter;
-        let nonull2 = !pli.do_null2;
-        let seed = pli.seed;
-        let bias_windows = NhmmerBiasWindowLengths {
-            b1: args.b1,
-            b2: args.b2,
-            b3: args.b3,
+        let lt_cfg = LongTargetConfig::from_pipeline(&pli, max_length, [args.b1, args.b2, args.b3]);
+        let lt_model = LongTargetModel {
+            hmm,
+            gm: &gm,
+            om: &om,
+            bg: &bg,
         };
-        let threshold_config = NhmmerThresholdConfig::from_pipeline(&pli);
         let fm_seed_config = NhmmerFmSeedConfig::from_args(&args);
         let effective_block_length = args.block_length.unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH);
         let fm_window_cache = precompute_c_faithful_fm_windows(
@@ -1408,13 +1404,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             fm_seed_config,
         );
 
-        // Atomic counters for pipeline filter residues, aggregated across
-        // threads and per-window sub-pipelines.
-        use std::sync::atomic::AtomicU64;
-        let msv_counter = AtomicU64::new(0);
-        let bias_counter = AtomicU64::new(0);
-        let vit_counter = AtomicU64::new(0);
-        let fwd_counter = AtomicU64::new(0);
+        // Filter residue counters, aggregated across threads, strands and
+        // per-window sub-pipelines.
+        let counters = LongTargetCounters::default();
 
         let all_hits: Vec<Result<Vec<hmmer_pure_rs::tophits::Hit>, String>> = sequences
             .par_iter()
@@ -1424,7 +1416,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
                 // Search top strand (watson)
                 if do_watson {
-                    let strand_msv_counter = AtomicU64::new(0);
+                    let strand_counters = LongTargetCounters::default();
                     let fm_windows = if let Some(cache) = fm_window_cache.as_ref() {
                         cache[seq_idx][0].clone()
                     } else {
@@ -1460,30 +1452,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         });
                     hits.extend(search_sequence(
                         sq,
-                        hmm,
-                        &gm,
-                        &om,
-                        &bg,
-                        max_length,
-                        f1,
-                        f2,
-                        f3,
-                        do_max,
-                        nobias,
-                        nonull2,
-                        seed,
-                        bias_windows,
-                        threshold_config,
+                        &lt_model,
+                        &lt_cfg,
                         false,
-                        &strand_msv_counter,
-                        &bias_counter,
-                        &vit_counter,
-                        &fwd_counter,
+                        &strand_counters,
                         initial_windows,
                         fm_context,
                     )?);
-                    let strand_msv_count =
-                        strand_msv_counter.load(std::sync::atomic::Ordering::Relaxed);
+                    let strand_msv_count = strand_counters
+                        .msv
+                        .swap(0, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     let strand_msv_count = if target_db.fm_index_records.is_empty()
                         && !do_max
@@ -1501,12 +1479,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     } else {
                         strand_msv_count
                     };
-                    msv_counter.fetch_add(strand_msv_count, std::sync::atomic::Ordering::Relaxed);
+                    strand_counters
+                        .msv
+                        .store(strand_msv_count, std::sync::atomic::Ordering::Relaxed);
+                    counters.merge(&strand_counters);
                 }
 
                 // Search complement strand (crick)
                 if do_crick && abc.complement.is_some() {
-                    let strand_msv_counter = AtomicU64::new(0);
+                    let strand_counters = LongTargetCounters::default();
                     let rc_dsq = if target_db.fm_index_records.is_empty() {
                         let mut rc_dsq = sq.dsq.clone();
                         abc.revcomp(&mut rc_dsq, sq.n);
@@ -1558,30 +1539,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         });
                     let mut rc_hits = search_sequence(
                         &rc_sq,
-                        hmm,
-                        &gm,
-                        &om,
-                        &bg,
-                        max_length,
-                        f1,
-                        f2,
-                        f3,
-                        do_max,
-                        nobias,
-                        nonull2,
-                        seed,
-                        bias_windows,
-                        threshold_config,
+                        &lt_model,
+                        &lt_cfg,
                         true,
-                        &strand_msv_counter,
-                        &bias_counter,
-                        &vit_counter,
-                        &fwd_counter,
+                        &strand_counters,
                         initial_windows,
                         fm_context,
                     )?;
-                    let strand_msv_count =
-                        strand_msv_counter.load(std::sync::atomic::Ordering::Relaxed);
+                    let strand_msv_count = strand_counters
+                        .msv
+                        .swap(0, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     let strand_msv_count = if target_db.fm_index_records.is_empty()
                         && !do_max
@@ -1599,7 +1566,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     } else {
                         strand_msv_count
                     };
-                    msv_counter.fetch_add(strand_msv_count, std::sync::atomic::Ordering::Relaxed);
+                    strand_counters
+                        .msv
+                        .store(strand_msv_count, std::sync::atomic::Ordering::Relaxed);
+                    counters.merge(&strand_counters);
                     // Convert complement-strand coordinates back to forward
                     // strand. nhmmer convention (C p7_pipeline.c:1449-1456):
                     // for minus-strand hits, iali/jali and ienv/jenv are
@@ -2034,10 +2004,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             residues_searched as u64
         )
         .unwrap();
-        let msv_count = msv_counter.load(std::sync::atomic::Ordering::Relaxed);
-        let bias_count = bias_counter.load(std::sync::atomic::Ordering::Relaxed);
-        let vit_count = vit_counter.load(std::sync::atomic::Ordering::Relaxed);
-        let fwd_count = fwd_counter.load(std::sync::atomic::Ordering::Relaxed);
+        let msv_count = counters.msv.load(std::sync::atomic::Ordering::Relaxed);
+        let bias_count = counters.bias.load(std::sync::atomic::Ordering::Relaxed);
+        let vit_count = counters.vit.load(std::sync::atomic::Ordering::Relaxed);
+        let fwd_count = counters.fwd.load(std::sync::atomic::Ordering::Relaxed);
         // pos_output = sum of aligned residues across reported domains
         // (matches C p7_pipeline.c:1985 `pli->pos_output / nres`).
         let mut pos_output: u64 = 0;
@@ -5587,36 +5557,27 @@ mod tests {
         let mut gm = Profile::new(hmm.m, &abc);
         profile::profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL);
         let om = OProfile::convert(&gm);
-        let threshold_config = NhmmerThresholdConfig::from_pipeline(&Pipeline::new());
-        let msv_counter = std::sync::atomic::AtomicU64::new(0);
-        let bias_counter = std::sync::atomic::AtomicU64::new(0);
-        let vit_counter = std::sync::atomic::AtomicU64::new(0);
-        let fwd_counter = std::sync::atomic::AtomicU64::new(0);
+        let cfg = LongTargetConfig {
+            max_length: 20,
+            f1: 0.02,
+            f2: 0.003,
+            f3: 0.00003,
+            do_max: false,
+            nobias: false,
+            nonull2: false,
+            seed: 42,
+            bias_windows: NhmmerBiasWindowLengths::default(),
+            thresholds: NhmmerThresholdConfig::from_pipeline(&Pipeline::new()),
+        };
+        let model = LongTargetModel {
+            hmm: &hmm,
+            gm: &gm,
+            om: &om,
+            bg: &bg,
+        };
+        let counters = LongTargetCounters::default();
 
-        let hits = p7_pipeline_longtarget(
-            &seq,
-            &hmm,
-            &gm,
-            &om,
-            &bg,
-            20,
-            0.02,
-            0.003,
-            0.00003,
-            false,
-            false,
-            false,
-            42,
-            NhmmerBiasWindowLengths::default(),
-            threshold_config,
-            false,
-            &msv_counter,
-            &bias_counter,
-            &vit_counter,
-            &fwd_counter,
-            Some(&[]),
-            None,
-        );
+        let hits = p7_pipeline_longtarget(&seq, &model, &cfg, false, &counters, Some(&[]), None);
 
         assert!(
             hits.is_empty(),

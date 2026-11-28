@@ -59,63 +59,100 @@ impl Default for NhmmerBiasWindowLengths {
     }
 }
 
-/// Search a single target sequence (one strand) and return its hits.
+/// The settings `p7_Pipeline_LongTarget` reads from C's `P7_PIPELINE`, plus
+/// the window length (`om->max_length`).
+#[derive(Clone, Copy)]
+pub(crate) struct LongTargetConfig {
+    pub(crate) max_length: i32,
+    pub(crate) f1: f64,
+    pub(crate) f2: f64,
+    pub(crate) f3: f64,
+    pub(crate) do_max: bool,
+    pub(crate) nobias: bool,
+    pub(crate) nonull2: bool,
+    pub(crate) seed: u32,
+    pub(crate) bias_windows: NhmmerBiasWindowLengths,
+    pub(crate) thresholds: NhmmerThresholdConfig,
+}
+
+impl LongTargetConfig {
+    /// Settings from a configured pipeline (after `new_model_thresholds`),
+    /// with window length `max_length` and bias windows `[B1, B2, B3]`.
+    pub(crate) fn from_pipeline(pli: &Pipeline, max_length: i32, bias_windows: [usize; 3]) -> Self {
+        Self {
+            max_length,
+            f1: pli.f1,
+            f2: pli.f2,
+            f3: pli.f3,
+            do_max: pli.do_max,
+            nobias: !pli.do_biasfilter,
+            nonull2: !pli.do_null2,
+            seed: pli.seed,
+            bias_windows: NhmmerBiasWindowLengths {
+                b1: bias_windows[0],
+                b2: bias_windows[1],
+                b3: bias_windows[2],
+            },
+            thresholds: NhmmerThresholdConfig::from_pipeline(pli),
+        }
+    }
+}
+
+/// The query model in the forms the long-target pipeline needs (C: the
+/// `om`, `data` and `bg` arguments of `p7_Pipeline_LongTarget`).
+#[derive(Clone, Copy)]
+pub(crate) struct LongTargetModel<'a> {
+    pub(crate) hmm: &'a crate::hmm::Hmm,
+    pub(crate) gm: &'a Profile,
+    pub(crate) om: &'a OProfile,
+    pub(crate) bg: &'a Bg,
+}
+
+/// Residues passing each filter stage, accumulated across strands, windows and
+/// threads (C: `pli->pos_past_msv` ... `pos_past_fwd`).
+#[derive(Default)]
+pub(crate) struct LongTargetCounters {
+    pub(crate) msv: std::sync::atomic::AtomicU64,
+    pub(crate) bias: std::sync::atomic::AtomicU64,
+    pub(crate) vit: std::sync::atomic::AtomicU64,
+    pub(crate) fwd: std::sync::atomic::AtomicU64,
+}
+
+impl LongTargetCounters {
+    /// Add `other`'s counts to these.
+    pub(crate) fn merge(&self, other: &Self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.msv.fetch_add(other.msv.load(Relaxed), Relaxed);
+        self.bias.fetch_add(other.bias.load(Relaxed), Relaxed);
+        self.vit.fetch_add(other.vit.load(Relaxed), Relaxed);
+        self.fwd.fetch_add(other.fwd.load(Relaxed), Relaxed);
+    }
+}
+
+/// C: part of serial_loop (hmmer/src/nhmmer.c), one strand pass
 ///
-/// Counterpart to one strand-pass inside C `serial_loop`
-/// (`hmmer/src/nhmmer.c:1330`), which calls `p7_Pipeline_LongTarget` on every
-/// sequence regardless of length. Dispatches to `p7_pipeline_longtarget` when the
-/// SSE2 SIMD path is available; fails loudly otherwise.
-#[allow(clippy::too_many_arguments)]
+/// Search a single target sequence (one strand) and return its hits. C's
+/// nhmmer calls `p7_Pipeline_LongTarget` on every sequence regardless of
+/// length; this dispatches to `p7_pipeline_longtarget` when the SIMD path is
+/// available and fails otherwise.
 pub(crate) fn search_sequence(
     sq: &Sequence,
-    hmm: &crate::hmm::Hmm,
-    gm: &Profile,
-    om: &OProfile,
-    bg: &Bg,
-    max_length: i32,
-    f1: f64,
-    f2: f64,
-    f3: f64,
-    do_max: bool,
-    nobias: bool,
-    nonull2: bool,
-    seed: u32,
-    bias_windows: NhmmerBiasWindowLengths,
-    threshold_config: NhmmerThresholdConfig,
+    model: &LongTargetModel<'_>,
+    cfg: &LongTargetConfig,
     is_complement: bool,
-    msv_counter: &std::sync::atomic::AtomicU64,
-    bias_counter: &std::sync::atomic::AtomicU64,
-    vit_counter: &std::sync::atomic::AtomicU64,
-    fwd_counter: &std::sync::atomic::AtomicU64,
+    counters: &LongTargetCounters,
     initial_windows: Option<&[NhmmerCandidateWindow]>,
     fm_context: Option<NhmmerSearchFmContext<'_>>,
 ) -> Result<Vec<crate::tophits::Hit>, String> {
-    // Always use longtarget path: C HMMER's nhmmer calls p7_Pipeline_LongTarget
-    // for every sequence regardless of length.
     ensure_nhmmer_longtarget_accel_available()?;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         return Ok(p7_pipeline_longtarget(
             sq,
-            hmm,
-            gm,
-            om,
-            bg,
-            max_length,
-            f1,
-            f2,
-            f3,
-            do_max,
-            nobias,
-            nonull2,
-            seed,
-            bias_windows,
-            threshold_config,
+            model,
+            cfg,
             is_complement,
-            msv_counter,
-            bias_counter,
-            vit_counter,
-            fwd_counter,
+            counters,
             initial_windows,
             fm_context,
         ));
@@ -318,10 +355,10 @@ impl NhmmerThresholdConfig {
     }
 }
 
-/// Search one strand of a target sequence using the long-target SSV pipeline.
+/// C: p7_Pipeline_LongTarget (hmmer/src/p7_pipeline.c)
 ///
-/// Mirrors C `p7_Pipeline_LongTarget` (`hmmer/src/p7_pipeline.c:1763`) end to
-/// end: (1) SSV longtarget scan finds candidate windows; (2) windows are
+/// Search one strand of a target sequence using the long-target SSV pipeline,
+/// end to end: (1) SSV longtarget scan finds candidate windows; (2) windows are
 /// extended/merged using per-k prefix/suffix lengths; (3) per-window MSV F1
 /// gate; (4) post-SSV bias and Viterbi F2 gates (`p7_pli_postSSV_LongTarget`)
 /// produce finer vit sub-windows; (5) long windows (>80 kb) are split with
@@ -331,34 +368,35 @@ impl NhmmerThresholdConfig {
 /// inter-window `fwd_overlap` carry exactly like C. Returned coordinates are
 /// in the strand-local (input `sq`) frame; the caller flips them for crick.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn p7_pipeline_longtarget(
     sq: &Sequence,
-    hmm: &crate::hmm::Hmm,
-    gm: &Profile,
-    om: &OProfile,
-    bg: &Bg,
-    max_length: i32,
-    f1: f64,
-    f2: f64,
-    f3: f64,
-    do_max: bool,
-    nobias: bool,
-    nonull2: bool,
-    seed: u32,
-    bias_windows: NhmmerBiasWindowLengths,
-    threshold_config: NhmmerThresholdConfig,
+    model: &LongTargetModel<'_>,
+    cfg: &LongTargetConfig,
     is_complement: bool,
-    msv_counter: &std::sync::atomic::AtomicU64,
-    bias_counter: &std::sync::atomic::AtomicU64,
-    vit_counter: &std::sync::atomic::AtomicU64,
-    fwd_counter: &std::sync::atomic::AtomicU64,
+    counters: &LongTargetCounters,
     initial_windows: Option<&[NhmmerCandidateWindow]>,
     fm_context: Option<NhmmerSearchFmContext<'_>>,
 ) -> Vec<crate::tophits::Hit> {
     use crate::simd::ssv_longtarget;
 
-    let _ = bias_windows.b3;
+    // Unpack into the names the body uses (kept close to the C variables).
+    let LongTargetModel { hmm, gm, om, bg } = *model;
+    let LongTargetConfig {
+        max_length,
+        f1,
+        f2,
+        f3,
+        do_max,
+        nobias,
+        nonull2,
+        seed,
+        bias_windows,
+        thresholds: threshold_config,
+    } = *cfg;
+    let msv_counter = &counters.msv;
+    let bias_counter = &counters.bias;
+    let vit_counter = &counters.vit;
+    let fwd_counter = &counters.fwd;
 
     // Match C p7_Pipeline_LongTarget (p7_pipeline.c:1763): reconfigure MSV
     // length to max_length BEFORE SSV scan. This sets om->tjb_b based on
