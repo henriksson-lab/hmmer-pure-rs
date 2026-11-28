@@ -22,7 +22,22 @@ Fixed:
   asserted recalibration was inverted, and
   `hmmbuild_fixed_gap_params_keep_c_calibration` compares full models with C.
 
+- **nhmmer statistics: target count misaligned for 10+ targets.** nhmmer
+  printed `Target sequences:` with an unpadded count where C uses `%15`, so
+  the line had one extra space for two-digit counts (and more for longer
+  ones). All six programs now share one port of `p7_pli_Statistics`
+  (`report::write_pipeline_statistics`); test
+  `nhmmer_statistics_header_aligns_like_c_with_many_targets`.
+
 Open:
+
+- **nhmmer long-genome filter residue counts differ slightly from C.**
+  tRNA model (RF00005) vs the yeast genome: C reports SSV 582755 / bias
+  572994 / Vit 98265 residues, Rust 583075 / 572916 / 98187 (Fwd and hits
+  match). Present before the refactor (same output from the e19d3a2 binary).
+  Hits are identical; only the statistics block differs. Likely in the
+  blocked residue accounting for sequences longer than the 256 kb block
+  (`c_style_blocked_msv_residue_count`) or window-overlap carry.
 
 - **hmmbuild does not name an unnamed alignment after its file.** C's
   `set_msa_name` (hmmbuild.c:1354) uses `-n`, else the alignment's `#=GF ID`,

@@ -13794,3 +13794,40 @@ fn hmmbuild_amino_default_still_matches_c() {
     let (c_body, r_body) = build_c_and_rust(&["--seed", "42"], "hmmer/tutorial/fn3.sto");
     assert_eq!(c_body, r_body, "amino default build regressed vs C");
 }
+
+/// p7_pli_Statistics prints counts in `%15` fields. nhmmer used to print the
+/// target count unpadded, so the line drifted from C once there were 10 or
+/// more target sequences.
+#[test]
+fn nhmmer_statistics_header_aligns_like_c_with_many_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let targets = dir.path().join("targets.fa");
+    let seq = std::fs::read_to_string(format!("{}/hmmer/tutorial/dna_target.fa", project_root()))
+        .unwrap();
+    let body: String = seq.lines().skip(1).take(400).collect::<Vec<_>>().join("\n");
+    let mut fasta = String::new();
+    for i in 0..12 {
+        fasta.push_str(&format!(">t{i}\n{body}\n"));
+    }
+    std::fs::write(&targets, fasta).unwrap();
+    let hmm = format!("{}/hmmer/tutorial/MADE1.hmm", project_root());
+    let header_lines = |stdout: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .filter(|l| l.starts_with("Query model(s):") || l.starts_with("Target sequences:"))
+            .map(str::to_string)
+            .collect()
+    };
+    let c = Command::new(format!("{}/hmmer/src/nhmmer", project_root()))
+        .args([hmm.as_str(), targets.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let r = Command::new(hmmer())
+        .args(["nhmmer", hmm.as_str(), targets.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(c.status.success() && r.status.success());
+    let (c_lines, r_lines) = (header_lines(&c.stdout), header_lines(&r.stdout));
+    assert_eq!(c_lines.len(), 2, "unexpected C output");
+    assert_eq!(r_lines, c_lines);
+}

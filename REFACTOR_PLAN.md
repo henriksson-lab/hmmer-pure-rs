@@ -277,7 +277,7 @@ Groundwork tasks:
   - from nhmmer: `write_nhmmer_tblout`, `write_nhmmer_dfamtblout`, `write_nhmmer_aliscoresout`;
   - from hmmscan: `write_hmmscan_score_table`, `write_hmmscan_domain_annotation`;
   - from nhmmscan: `write_nhmmscan_stdout_hits`;
-  - one pipeline-stats writer, merging the copies in phmmer :1419, jackhmmer :1480, hmmscan :1128 and nhmmscan :1072;
+  - [x] one pipeline-stats writer, merging the copies in phmmer :1419, jackhmmer :1480, hmmscan :1128 and nhmmscan :1072 (done: `report::write_pipeline_statistics`, a port of `p7_pli_Statistics`, also replacing the inline hmmsearch and nhmmer blocks);
   - the option-header writers, which take a list of (option, value) pairs rather than `Args`.
 - [ ] **No environment reads.** The footer and header take `program`, `cmdline`, `date` and `cwd` from `ReportOptions`. The CLI fills them from the environment; library callers can omit them.
 - [ ] **Alignment display.** Make `tophits.rs` alignment display (`print_alidisplay_blocks*`) return `io::Result`.

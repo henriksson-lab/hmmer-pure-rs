@@ -1106,21 +1106,31 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 true,
             )
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-            write_pipeline_stats(
+            crate::report::write_pipeline_statistics(
                 &mut out,
-                hmm.m,
-                n_targets,
-                total_residues,
-                th.nreported as u64,
-                z,
-                final_domz.unwrap_or(z),
-                args.z_value.is_some(),
-                args.domz_value.is_some(),
-                &stats,
-                filter_thresholds.f1,
-                filter_thresholds.f2,
-                filter_thresholds.f3,
-            );
+                &crate::report::PipelineStatistics {
+                    mode: crate::report::StatsMode::SearchSeqs,
+                    long_targets: false,
+                    nmodels: 1,
+                    nnodes: hmm.m as u64,
+                    nseqs: n_targets,
+                    nres: total_residues,
+                    past_msv: stats.n_past_msv,
+                    past_bias: stats.n_past_bias,
+                    past_vit: stats.n_past_vit,
+                    past_fwd: stats.n_past_fwd,
+                    n_output: 0,
+                    pos_output: 0,
+                    f1: filter_thresholds.f1,
+                    f2: filter_thresholds.f2,
+                    f3: filter_thresholds.f3,
+                    z: z,
+                    domz: final_domz.unwrap_or(z),
+                    z_set_by_option: args.z_value.is_some(),
+                    domz_set_by_option: args.domz_value.is_some(),
+                },
+            )
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             writeln!(out).unwrap();
             let new_included_names: Vec<String> = th
                 .hits
@@ -1473,107 +1483,6 @@ struct PipelineStats {
     n_past_bias: u64,
     n_past_vit: u64,
     n_past_fwd: u64,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_pipeline_stats<W: Write>(
-    out: &mut W,
-    model_len: usize,
-    n_targets: u64,
-    total_residues: u64,
-    _nreported: u64,
-    z: f64,
-    domz: f64,
-    z_from_option: bool,
-    domz_from_option: bool,
-    stats: &PipelineStats,
-    f1: f64,
-    f2: f64,
-    f3: f64,
-) {
-    let expected_msv = (f1 * n_targets as f64).max(0.0);
-    let expected_vit = (f2 * n_targets as f64).max(0.0);
-    let expected_fwd = (f3 * n_targets as f64).max(0.0);
-    let frac = |n: u64| {
-        if n_targets > 0 {
-            n as f64 / n_targets as f64
-        } else {
-            0.0
-        }
-    };
-
-    writeln!(out, "Internal pipeline statistics summary:").unwrap();
-    writeln!(out, "-------------------------------------").unwrap();
-    writeln!(
-        out,
-        "Query model(s):                  {:>11}  ({} nodes)",
-        1, model_len
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Target sequences:                {:>11}  ({} residues searched)",
-        n_targets, total_residues
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Passed MSV filter:               {:>11}  ({}); expected {} ({})",
-        stats.n_past_msv,
-        hmmer_pure_rs::output::fmt_g(frac(stats.n_past_msv)),
-        hmmer_pure_rs::output::fmt_fixed1(expected_msv),
-        hmmer_pure_rs::output::fmt_g(f1)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Passed bias filter:              {:>11}  ({}); expected {} ({})",
-        stats.n_past_bias,
-        hmmer_pure_rs::output::fmt_g(frac(stats.n_past_bias)),
-        hmmer_pure_rs::output::fmt_fixed1(expected_msv),
-        hmmer_pure_rs::output::fmt_g(f1)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Passed Vit filter:               {:>11}  ({}); expected {} ({})",
-        stats.n_past_vit,
-        hmmer_pure_rs::output::fmt_g(frac(stats.n_past_vit)),
-        hmmer_pure_rs::output::fmt_fixed1(expected_vit),
-        hmmer_pure_rs::output::fmt_g(f2)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Passed Fwd filter:               {:>11}  ({}); expected {} ({})",
-        stats.n_past_fwd,
-        hmmer_pure_rs::output::fmt_g(frac(stats.n_past_fwd)),
-        hmmer_pure_rs::output::fmt_fixed1(expected_fwd),
-        hmmer_pure_rs::output::fmt_g(f3)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Initial search space (Z):        {}  {}",
-        hmmer_pure_rs::output::fmt_width11_0(z),
-        if z_from_option {
-            "[as set by --Z on cmdline]"
-        } else {
-            "[actual number of targets]"
-        }
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Domain search space  (domZ):     {}  {}",
-        hmmer_pure_rs::output::fmt_width11_0(domz),
-        if domz_from_option {
-            "[as set by --domZ on cmdline]"
-        } else {
-            "[number of targets reported over threshold]"
-        }
-    )
-    .unwrap();
 }
 
 /// Build a degenerate trace for the round-1 single-sequence query that simply

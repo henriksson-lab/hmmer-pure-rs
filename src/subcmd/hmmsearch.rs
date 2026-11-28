@@ -986,102 +986,31 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         writeln!(out).unwrap();
 
         // Statistics
-        let expected_msv = (pli.f1 * pli.n_targets as f64).max(0.0);
-        let expected_vit = (pli.f2 * pli.n_targets as f64).max(0.0);
-        let expected_fwd = (pli.f3 * pli.n_targets as f64).max(0.0);
-        let frac_msv = if pli.n_targets > 0 {
-            pli.n_past_msv as f64 / pli.n_targets as f64
-        } else {
-            0.0
-        };
-        let frac_vit = if pli.n_targets > 0 {
-            pli.n_past_vit as f64 / pli.n_targets as f64
-        } else {
-            0.0
-        };
-        let frac_fwd = if pli.n_targets > 0 {
-            pli.n_past_fwd as f64 / pli.n_targets as f64
-        } else {
-            0.0
-        };
-        let frac_bias = if pli.n_targets > 0 {
-            pli.n_past_bias as f64 / pli.n_targets as f64
-        } else {
-            0.0
-        };
-
-        writeln!(out, "Internal pipeline statistics summary:").unwrap();
-        writeln!(out, "-------------------------------------").unwrap();
-        writeln!(
-            out,
-            "Query model(s):                  {:>11}  ({} nodes)",
-            1, hmm.m
+        crate::report::write_pipeline_statistics(
+            &mut out,
+            &crate::report::PipelineStatistics {
+                mode: crate::report::StatsMode::SearchSeqs,
+                long_targets: false,
+                nmodels: 1,
+                nnodes: hmm.m as u64,
+                nseqs: pli.n_targets,
+                nres: total_residues,
+                past_msv: pli.n_past_msv,
+                past_bias: pli.n_past_bias,
+                past_vit: pli.n_past_vit,
+                past_fwd: pli.n_past_fwd,
+                n_output: 0,
+                pos_output: 0,
+                f1: pli.f1,
+                f2: pli.f2,
+                f3: pli.f3,
+                z,
+                domz,
+                z_set_by_option: pli.z_setby == hmmer_pure_rs::pipeline::ZSetBy::Option,
+                domz_set_by_option: pli.domz_setby == hmmer_pure_rs::pipeline::ZSetBy::Option,
+            },
         )
-        .unwrap();
-        writeln!(
-            out,
-            "Target sequences:                {:>11}  ({} residues searched)",
-            pli.n_targets, total_residues
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Passed MSV filter:               {:>11}  ({}); expected {} ({})",
-            pli.n_past_msv,
-            hmmer_pure_rs::output::fmt_g(frac_msv),
-            hmmer_pure_rs::output::fmt_fixed1(expected_msv),
-            hmmer_pure_rs::output::fmt_g(pli.f1)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Passed bias filter:              {:>11}  ({}); expected {} ({})",
-            pli.n_past_bias,
-            hmmer_pure_rs::output::fmt_g(frac_bias),
-            hmmer_pure_rs::output::fmt_fixed1(expected_msv),
-            hmmer_pure_rs::output::fmt_g(pli.f1)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Passed Vit filter:               {:>11}  ({}); expected {} ({})",
-            pli.n_past_vit,
-            hmmer_pure_rs::output::fmt_g(frac_vit),
-            hmmer_pure_rs::output::fmt_fixed1(expected_vit),
-            hmmer_pure_rs::output::fmt_g(pli.f2)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Passed Fwd filter:               {:>11}  ({}); expected {} ({})",
-            pli.n_past_fwd,
-            hmmer_pure_rs::output::fmt_g(frac_fwd),
-            hmmer_pure_rs::output::fmt_fixed1(expected_fwd),
-            hmmer_pure_rs::output::fmt_g(pli.f3)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Initial search space (Z):        {}  {}",
-            hmmer_pure_rs::output::fmt_width11_0(z),
-            if pli.z_setby == hmmer_pure_rs::pipeline::ZSetBy::Option {
-                "[as set by --Z on cmdline]"
-            } else {
-                "[actual number of targets]"
-            }
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Domain search space  (domZ):     {}  {}",
-            hmmer_pure_rs::output::fmt_width11_0(domz),
-            if pli.domz_setby == hmmer_pure_rs::pipeline::ZSetBy::Option {
-                "[as set by --domZ on cmdline]"
-            } else {
-                "[number of targets reported over threshold]"
-            }
-        )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
         // Write tabular output
         if let Some(ref mut f) = tblout_file {

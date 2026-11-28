@@ -27,7 +27,7 @@ use hmmer_pure_rs::hmm::{self as p7hmm, Hmm};
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa;
-use hmmer_pure_rs::output::{fmt_evalue, fmt_g, fmt_g3};
+use hmmer_pure_rs::output::{fmt_evalue, fmt_g};
 use hmmer_pure_rs::pipeline::{ModelCutoff, Pipeline, PipelineOptions, Threshold};
 use hmmer_pure_rs::prior::PriorStrategy;
 use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
@@ -1518,25 +1518,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         // Internal pipeline statistics summary.
         writeln!(out).unwrap();
         writeln!(out).unwrap();
-        writeln!(out, "Internal pipeline statistics summary:").unwrap();
-        writeln!(out, "-------------------------------------").unwrap();
-        writeln!(
-            out,
-            "Query model(s):                            {}  ({} nodes)",
-            1, hmm.m
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Target sequences:                          {}  ({} residues searched)",
-            sequences.len(),
-            residues_searched as u64
-        )
-        .unwrap();
-        let msv_count = counters.msv.load(std::sync::atomic::Ordering::Relaxed);
-        let bias_count = counters.bias.load(std::sync::atomic::Ordering::Relaxed);
-        let vit_count = counters.vit.load(std::sync::atomic::Ordering::Relaxed);
-        let fwd_count = counters.fwd.load(std::sync::atomic::Ordering::Relaxed);
         // pos_output = sum of aligned residues across reported domains
         // (matches C p7_pipeline.c:1985 `pli->pos_output / nres`).
         let mut pos_output: u64 = 0;
@@ -1550,47 +1531,31 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 }
             }
         }
-        let denom = residues_searched.max(1.0);
-        let g3 = |v: f64| -> String { fmt_g3(v) };
-        writeln!(
-            out,
-            "Residues passing SSV filter: {:>15}  ({}); expected ({})",
-            msv_count,
-            g3(msv_count as f64 / denom),
-            g3(pli.f1)
+        crate::report::write_pipeline_statistics(
+            &mut out,
+            &crate::report::PipelineStatistics {
+                mode: crate::report::StatsMode::SearchSeqs,
+                long_targets: true,
+                nmodels: 1,
+                nnodes: hmm.m as u64,
+                nseqs: sequences.len() as u64,
+                nres: residues_searched as u64,
+                past_msv: counters.msv.load(std::sync::atomic::Ordering::Relaxed),
+                past_bias: counters.bias.load(std::sync::atomic::Ordering::Relaxed),
+                past_vit: counters.vit.load(std::sync::atomic::Ordering::Relaxed),
+                past_fwd: counters.fwd.load(std::sync::atomic::Ordering::Relaxed),
+                n_output: th.nreported as u64,
+                pos_output,
+                f1: pli.f1,
+                f2: pli.f2,
+                f3: pli.f3,
+                z: 0.0,
+                domz: 0.0,
+                z_set_by_option: false,
+                domz_set_by_option: false,
+            },
         )
-        .unwrap();
-        writeln!(
-            out,
-            "Residues passing bias filter:{:>15}  ({}); expected ({})",
-            bias_count,
-            g3(bias_count as f64 / denom),
-            g3(pli.f1)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Residues passing Vit filter: {:>15}  ({}); expected ({})",
-            vit_count,
-            g3(vit_count as f64 / denom),
-            g3(pli.f2)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Residues passing Fwd filter: {:>15}  ({}); expected ({})",
-            fwd_count,
-            g3(fwd_count as f64 / denom),
-            g3(pli.f3)
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "Total number of hits:        {:>15}  ({})",
-            th.nreported,
-            g3(pos_output as f64 / denom)
-        )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         // Run-time footer (`# CPU time:` / `# Mc/sec:`) is intentionally
         // suppressed for determinism, matching the hmmsearch/phmmer/hmmscan/
         // jackhmmer Rust programs (which also omit these non-deterministic

@@ -6,8 +6,10 @@ mod alignment;
 mod nucleotide;
 mod scan;
 mod search;
+mod stats;
 
 pub(crate) use alignment::*;
 pub(crate) use nucleotide::*;
 pub(crate) use scan::*;
 pub(crate) use search::*;
+pub(crate) use stats::*;

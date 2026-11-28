@@ -636,18 +636,33 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         let stats_residue_multiplier = if args.watson { 1 } else { 2 };
         let pos_output = reported_aligned_residues(&th);
-        write_nhmmscan_pipeline_stats(
+        writeln!(out).unwrap();
+        writeln!(out).unwrap();
+        crate::report::write_pipeline_statistics(
             out,
-            (sq.n * stats_residue_multiplier) as u64,
-            hmms.len() as u64,
-            hmms.iter().map(|hmm| hmm.m as u64).sum(),
-            th.nreported as u64,
-            pos_output,
-            &stats,
-            base_pli.f1,
-            base_pli.f2,
-            base_pli.f3,
-        );
+            &crate::report::PipelineStatistics {
+                mode: crate::report::StatsMode::ScanModels,
+                long_targets: true,
+                nmodels: hmms.len() as u64,
+                nnodes: hmms.iter().map(|hmm| hmm.m as u64).sum(),
+                nseqs: 1,
+                nres: (sq.n * stats_residue_multiplier) as u64,
+                past_msv: stats.n_past_msv,
+                past_bias: stats.n_past_bias,
+                past_vit: stats.n_past_vit,
+                past_fwd: stats.n_past_fwd,
+                n_output: th.nreported as u64,
+                pos_output: pos_output,
+                f1: base_pli.f1,
+                f2: base_pli.f2,
+                f3: base_pli.f3,
+                z: 0.0,
+                domz: 0.0,
+                z_set_by_option: false,
+                domz_set_by_option: false,
+            },
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         writeln!(out, "//").unwrap();
 
         sq.reuse();
@@ -828,88 +843,6 @@ struct PipelineStats {
 struct ScanModelResult {
     hits: Vec<hmmer_pure_rs::tophits::Hit>,
     stats: PipelineStats,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_nhmmscan_pipeline_stats<W: Write + ?Sized>(
-    out: &mut W,
-    query_residues: u64,
-    n_models: u64,
-    total_nodes: u64,
-    nreported: u64,
-    pos_output: u64,
-    stats: &PipelineStats,
-    f1: f64,
-    f2: f64,
-    f3: f64,
-) {
-    let residues_scanned = query_residues.saturating_mul(n_models);
-    let frac = |n: u64| {
-        if residues_scanned > 0 {
-            n as f64 / residues_scanned as f64
-        } else {
-            0.0
-        }
-    };
-    writeln!(out).unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "Internal pipeline statistics summary:").unwrap();
-    writeln!(out, "-------------------------------------").unwrap();
-    writeln!(
-        out,
-        "Query sequence(s):               {:>11}  ({} residues searched)",
-        1, query_residues
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Target model(s):                 {:>11}  ({} nodes)",
-        n_models, total_nodes
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Residues passing SSV filter:     {:>11}  ({}); expected ({})",
-        stats.n_past_msv,
-        hmmer_pure_rs::output::fmt_g3(frac(stats.n_past_msv)),
-        hmmer_pure_rs::output::fmt_g3(f1)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Residues passing bias filter:    {:>11}  ({}); expected ({})",
-        stats.n_past_bias,
-        hmmer_pure_rs::output::fmt_g3(frac(stats.n_past_bias)),
-        hmmer_pure_rs::output::fmt_g3(f1)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Residues passing Vit filter:     {:>11}  ({}); expected ({})",
-        stats.n_past_vit,
-        hmmer_pure_rs::output::fmt_g3(frac(stats.n_past_vit)),
-        hmmer_pure_rs::output::fmt_g3(f2)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Residues passing Fwd filter:     {:>11}  ({}); expected ({})",
-        stats.n_past_fwd,
-        hmmer_pure_rs::output::fmt_g3(frac(stats.n_past_fwd)),
-        hmmer_pure_rs::output::fmt_g3(f3)
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "Total number of hits:            {:>11}  ({})",
-        nreported,
-        hmmer_pure_rs::output::fmt_g3(frac(pos_output))
-    )
-    .unwrap();
-    // Run-time footer (`# CPU time:` / `# Mc/sec:`) is intentionally
-    // suppressed for determinism, matching the hmmsearch/phmmer/hmmscan/
-    // jackhmmer Rust programs (which also omit these non-deterministic timing
-    // lines). C HMMER prints them, but the Rust ports do not.
 }
 
 fn reported_aligned_residues(th: &TopHits) -> u64 {
