@@ -445,3 +445,319 @@ pub(crate) fn residue_code_for_alignment_score(abc: &Alphabet, residue: u8) -> u
         abc.unknown_code()
     }
 }
+
+/// C: the long-target branches of p7_tophits_Targets and p7_tophits_Domains
+/// (hmmer/src/p7_tophits.c)
+///
+/// The nhmmer hit list ("Scores for complete hits") and per-hit annotation
+/// with alignments. Moved verbatim from `subcmd/nhmmer.rs` `run()`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_nhmmer_hits_report<W: std::io::Write + ?Sized>(
+    out: &mut W,
+    th: &crate::tophits::TopHits,
+    hmm_name: &str,
+    hmm_m: usize,
+    hmm_cs: Option<&[u8]>,
+    linewidth: usize,
+    show_acc: bool,
+    noali: bool,
+) -> std::io::Result<()> {
+    use crate::output::fmt_evalue;
+    use crate::util::cmath::c_exp_f64;
+    // Output — nhmmer-specific long_target format (C p7_tophits_Targets
+    // with pli->long_targets = TRUE).
+    let namew = th
+        .hits
+        .iter()
+        .filter(|h| h.flags & crate::tophits::P7_IS_REPORTED != 0)
+        .map(|h| h.name.len())
+        .max()
+        .unwrap_or(8)
+        .max(8);
+    let posw = th
+        .hits
+        .iter()
+        .filter(|h| h.flags & crate::tophits::P7_IS_REPORTED != 0)
+        .flat_map(|h| {
+            h.dcl.iter().flat_map(|d| {
+                [d.iali, d.jali, d.ienv, d.jenv]
+                    .into_iter()
+                    .map(|v| v.abs().to_string().len())
+            })
+        })
+        .max()
+        .unwrap_or(6)
+        .max(6);
+
+    writeln!(out, "Scores for complete hits:")?;
+    writeln!(
+        out,
+        "  {:>9} {:>6} {:>5}  {:<namew$} {:>posw$} {:>posw$}  Description",
+        "E-value",
+        " score",
+        " bias",
+        "Sequence",
+        "start",
+        "end",
+        namew = namew,
+        posw = posw,
+    )?;
+    writeln!(
+        out,
+        "  {:>9} {:>6} {:>5}  {:<namew$} {:>posw$} {:>posw$}  -----------",
+        "-------",
+        "------",
+        "-----",
+        "--------",
+        "-----",
+        "-----",
+        namew = namew,
+        posw = posw,
+    )?;
+
+    let mut have_printed_incthresh = false;
+    for hit in &th.hits {
+        if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
+            continue;
+        }
+        // Print "inclusion threshold" separator when transitioning from
+        // included to reported-but-not-included hits (match C
+        // p7_tophits.c:1181).
+        if hit.flags & crate::tophits::P7_IS_INCLUDED == 0 && !have_printed_incthresh {
+            writeln!(out, "  ------ inclusion threshold ------")?;
+            have_printed_incthresh = true;
+        }
+        let best_dom = hit.dcl.first();
+        let (iali, jali) = best_dom.map(|d| (d.iali, d.jali)).unwrap_or((0, 0));
+        let dom_bias_bits = best_dom.map(|d| d.dombias).unwrap_or(hit.bias);
+        // Match C's "%c %9.2g %6.1f %5.1f  %-*s %*ld %*ld" — newness,
+        // then E-value in %g format.
+        writeln!(
+            out,
+            "  {} {} {}  {:<namew$} {:>posw$} {:>posw$} {}",
+            fmt_evalue(c_exp_f64(hit.lnp)),
+            crate::output::fmt_score(hit.score),
+            crate::output::fmt_bias(dom_bias_bits),
+            if show_acc && !hit.acc.is_empty() {
+                &hit.acc
+            } else {
+                &hit.name
+            },
+            iali,
+            jali,
+            if hit.desc.is_empty() { "" } else { &hit.desc },
+            namew = namew,
+            posw = posw,
+        )?;
+    }
+
+    if th.nreported == 0 {
+        // C p7_tophits_Targets (p7_tophits.c:1245) writes "No hits".
+        // The separate "No targets detected" message is emitted later
+        // after the Annotation section header (p7_tophits.c:1471).
+        writeln!(
+            out,
+            "\n   [No hits detected that satisfy reporting thresholds]"
+        )?;
+    }
+
+    // Per-hit annotation block (C p7_tophits_Domains with long_targets).
+    writeln!(out)?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        // C p7_tophits.c:1277: "Annotation for each hit %s:\n" where %s is
+        // " (and alignments)" or "". The literal space after "hit" stays, so
+        // the --noali line is "...hit :" (space before colon) and the
+        // alignment line is "...hit  (and alignments):" (colon, no space).
+        "Annotation for each hit {}:",
+        if noali { "" } else { " (and alignments)" }
+    )?;
+    // C p7_tophits.c:1471: emit "No targets detected" when nothing was
+    // reported. Matches C's separate no-targets message in the Domains
+    // section (distinct from the "No hits detected" message in the
+    // Scores/Targets section above).
+    if th.nreported == 0 {
+        writeln!(
+            out,
+            "\n   [No targets detected that satisfy reporting thresholds]"
+        )?;
+    }
+    for hit in &th.hits {
+        if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
+            continue;
+        }
+        writeln!(
+            out,
+            ">> {}  {}",
+            if show_acc && !hit.acc.is_empty() {
+                &hit.acc
+            } else {
+                &hit.name
+            },
+            if hit.desc.is_empty() { "" } else { &hit.desc }
+        )?;
+        if hit.nreported == 0 {
+            writeln!(
+                out,
+                "   [No individual domains that satisfy reporting thresholds (although complete target did)]"
+            )
+            ?;
+            writeln!(out)?;
+            continue;
+        }
+        writeln!(
+            out,
+            "   {:>6} {:>5} {:>9} {:>9} {:>9} {:>2} {:>9} {:>9} {:>2} {:>9} {:>9}    {:>9} {:>2} {:>4}",
+            "score",
+            "bias",
+            "  Evalue",
+            "hmmfrom",
+            "hmm to",
+            "  ",
+            " alifrom ",
+            " ali to ",
+            "  ",
+            " envfrom ",
+            " env to ",
+            "  sq len ",
+            "  ",
+            "acc"
+        )
+        ?;
+        writeln!(
+            out,
+            "   {:>6} {:>5} {:>9} {:>9} {:>9} {:>2} {:>9} {:>9} {:>2} {:>9} {:>9}    {:>9} {:>2} {:>4}",
+            "------",
+            "-----",
+            "---------",
+            "-------",
+            "-------",
+            "  ",
+            "---------",
+            "---------",
+            "  ",
+            "---------",
+            "---------",
+            "---------",
+            "  ",
+            "----"
+        )
+        ?;
+
+        for dom in &hit.dcl {
+            if !dom.is_reported {
+                continue;
+            }
+            let (hmmfrom, hmmto, sqfrom, sqto) = if let Some(ref ad) = dom.ad {
+                (ad.hmmfrom, ad.hmmto, ad.sqfrom, ad.sqto)
+            } else {
+                (0, 0, 0, 0)
+            };
+            let hmmfrom_bracket = if hmmfrom == 1 { '[' } else { '.' };
+            let hmmto_bracket = if hmmto == hmm_m { ']' } else { '.' };
+            let sqfrom_bracket = if sqfrom == 1 { '[' } else { '.' };
+            let sqto_bracket = if sqto as i64 == hit.n as i64 {
+                ']'
+            } else {
+                '.'
+            };
+            let envfrom_bracket = if dom.ienv == 1 { '[' } else { '.' };
+            let envto_bracket = if dom.jenv == hit.n as i64 { ']' } else { '.' };
+            let env_span = (dom.jenv - dom.ienv).abs() as f32;
+            let acc_val = dom.oasc / (1.0 + env_span);
+            writeln!(
+                out,
+                " {} {} {} {} {:>9} {:>9} {}{} {:>9} {:>9} {}{} {:>9} {:>9} {}{} {:>9}    {}",
+                if dom.is_included { '!' } else { '?' },
+                crate::output::fmt_score(dom.bitscore),
+                crate::output::fmt_bias(dom.dombias),
+                fmt_evalue(c_exp_f64(dom.lnp)),
+                hmmfrom,
+                hmmto,
+                hmmfrom_bracket,
+                hmmto_bracket,
+                sqfrom,
+                sqto,
+                sqfrom_bracket,
+                sqto_bracket,
+                dom.ienv,
+                dom.jenv,
+                envfrom_bracket,
+                envto_bracket,
+                hit.n,
+                crate::output::fmt_width4_2(acc_val as f64),
+            )?;
+        }
+
+        // Alignment block.
+        if !noali {
+            for dom in &hit.dcl {
+                if !dom.is_reported {
+                    continue;
+                }
+                if let Some(ref ad) = dom.ad {
+                    if !ad.model.is_empty() {
+                        writeln!(out)?;
+                        writeln!(out, "  Alignment:")?;
+                        writeln!(
+                            out,
+                            "  score: {} bits",
+                            crate::output::fmt_fixed1(dom.bitscore as f64)
+                        )?;
+                        // Build CS line from hmm.cs over positions hmmfrom..=hmmto.
+                        let cs_line = hmm_cs.map(|cs: &[u8]| {
+                            let mut s = String::with_capacity(ad.model.len());
+                            let mut cs_idx = ad.hmmfrom;
+                            for ch in ad.model.chars() {
+                                if ch == '.' {
+                                    s.push('.');
+                                } else {
+                                    s.push(if cs_idx < cs.len() {
+                                        cs[cs_idx] as char
+                                    } else {
+                                        ' '
+                                    });
+                                    cs_idx += 1;
+                                }
+                            }
+                            s
+                        });
+                        crate::tophits::print_alidisplay_blocks(
+                            &mut &mut *out,
+                            hmm_name,
+                            if show_acc && !hit.acc.is_empty() {
+                                &hit.acc
+                            } else {
+                                &hit.name
+                            },
+                            ad,
+                            cs_line.as_deref(),
+                            linewidth,
+                        )?;
+                    }
+                }
+            }
+        }
+        writeln!(out)?;
+    }
+
+    Ok(())
+}
+
+/// C: the `pli->pos_output` accumulation (hmmer/src/p7_pipeline.c): aligned
+/// residues summed over the reported domains of reported hits.
+pub(crate) fn long_target_pos_output(th: &crate::tophits::TopHits) -> u64 {
+    let mut pos_output: u64 = 0;
+    for hit in &th.hits {
+        if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
+            continue;
+        }
+        for dom in &hit.dcl {
+            if dom.is_reported {
+                pos_output += ((dom.jali - dom.iali).abs() + 1) as u64;
+            }
+        }
+    }
+    pos_output
+}
