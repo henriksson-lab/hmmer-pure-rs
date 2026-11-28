@@ -299,6 +299,19 @@ Order: search and scan first (most used), then build/align/emit, then the
 utilities, with hmmpgmd last. Each item includes making that command's `run()`
 thin, adding its example, and adding an API test.
 
+Progress:
+- [x] Row 1 hmmsearch (2026-11-28). `SearchOptions { pipeline, threads, batch_size }`
+  (`#[non_exhaustive]`); `SearchSession` batches targets in parallel unless
+  `threads == 1`; `finish()` returns `HmmerResult`; `SearchResults::{write_report,
+  write_tblout, write_domtblout, write_pfamtblout, included_alignment}`;
+  public `report::{ReportOptions, TableTail, write_table_footer}`;
+  `Pipeline::new_model_thresholds` returns `HmmerError::MissingCutoff`. The CLI
+  loop is now `Searcher` + writers. `tests/hmmsearch_api.rs` checks report,
+  tables and `-A` byte for byte against the CLI (tutorial globins; 3 Pfam
+  models with `--cut_ga`), and thread/batch independence.
+  `examples/hmmsearch.rs`. Cost: +0.8% instructions single-threaded
+  (target validation), no wall-time change.
+
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|
 | 1 | hmmsearch | extend `SearchOptions` with `PipelineOptions`; `threads`; multiple queries via a reused `Searcher`; `SearchResults::{write_report, write_tblout, write_domtblout, write_pfamtblout, included_msa}`; per-query pipeline stats | S–M | serial vs rayon batch loops must give identical order; two-pass Z/domZ thresholding is already in `SearchSession::finish` |

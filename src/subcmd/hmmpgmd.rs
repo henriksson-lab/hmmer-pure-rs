@@ -991,7 +991,8 @@ fn hmmpgmd_pipeline_options(options: &SearchOptions) -> PipelineOptions {
 fn hmmpgmd_pipeline(options: &SearchOptions, hmm: &Hmm) -> Result<Pipeline, String> {
     let mut pli = Pipeline::from_options(&hmmpgmd_pipeline_options(options), false);
     if pli.use_bit_cutoffs != BitCutoff::None {
-        pli.new_model_thresholds(&hmm.cutoff)?;
+        pli.new_model_thresholds(&hmm.cutoff)
+            .map_err(|e| crate::subcmd::error_detail(&e))?;
     }
     Ok(pli)
 }

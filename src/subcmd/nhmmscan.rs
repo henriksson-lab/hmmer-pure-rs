@@ -298,7 +298,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         for hmm in &hmms {
             let mut pli = base_pli.worker();
             if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
-                eprintln!("Error: {} for model {}", e, hmm.name);
+                eprintln!(
+                    "Error: {} for model {}",
+                    crate::subcmd::error_detail(&e),
+                    hmm.name
+                );
                 std::process::exit(1);
             }
         }
@@ -647,7 +651,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 past_vit: stats.n_past_vit,
                 past_fwd: stats.n_past_fwd,
                 n_output: th.nreported as u64,
-                pos_output: pos_output,
+                pos_output,
                 f1: base_pli.f1,
                 f2: base_pli.f2,
                 f3: base_pli.f3,

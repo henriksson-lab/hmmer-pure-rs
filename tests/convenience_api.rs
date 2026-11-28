@@ -1,5 +1,6 @@
 use hmmer_pure_rs::alphabet::{AlphabetType, DSQ_SENTINEL};
 use hmmer_pure_rs::hmm::{EVPARAM_UNSET, P7_FLAMBDA};
+use hmmer_pure_rs::pipeline::Threshold;
 use hmmer_pure_rs::profile::{profile_config, P7_GLOCAL, P7_LOCAL, P7_UNIGLOCAL, P7_UNILOCAL};
 use hmmer_pure_rs::{
     hmmfile, Alphabet, Bg, Hmm, OProfile, Pipeline, Profile, SearchMode, SearchOptions,
@@ -143,7 +144,7 @@ fn batch_streaming_and_repeated_searches_agree() {
     for target in &targets {
         session.add(target).unwrap();
     }
-    let streaming = session.finish();
+    let streaming = session.finish().unwrap();
     assert_same_results(&batch, &streaming);
     assert_same_results(&batch, &searcher.search(&targets).unwrap());
     for hit in batch.reported_hits() {
@@ -185,7 +186,7 @@ fn streaming_reader_can_reuse_one_sequence_buffer() {
     while reader.read(&mut target).unwrap() {
         session.add(&target).unwrap();
     }
-    let actual = session.finish();
+    let actual = session.finish().unwrap();
     assert_same_results(&actual, &expected);
 }
 
@@ -239,17 +240,15 @@ fn finish_reapplies_thresholds_using_the_complete_database() {
     let result = baseline.search([&targets[0]]).unwrap();
     let p = result.reported_hits().next().unwrap().lnp.exp();
     assert!(p > 0.0);
-    let options = SearchOptions {
-        sequence_evalue: 2.0 * p,
-        ..SearchOptions::default()
-    };
+    let mut options = SearchOptions::default();
+    options.pipeline.report = Threshold::Evalue(2.0 * p);
     let mut searcher = Searcher::with_options(&hmm, options).unwrap();
     let mut session = searcher.begin_search();
     session.add(&targets[0]).unwrap();
     for _ in 0..10 {
         session.add(&targets[2]).unwrap();
     }
-    let results = session.finish();
+    let results = session.finish().unwrap();
     assert_eq!(results.database_size(), 11.0);
     assert!(
         !results.top_hits().hits.is_empty(),
@@ -296,7 +295,7 @@ fn sessions_reject_invalid_input_without_counting_it_and_can_be_dropped() {
         assert!(session.add(&invalid).is_err());
     }
     session.add(&targets[0]).unwrap();
-    assert_eq!(session.finish().stats().targets, 1);
+    assert_eq!(session.finish().unwrap().stats().targets, 1);
     {
         let mut abandoned = searcher.begin_search();
         abandoned.add(&targets[0]).unwrap();
@@ -312,36 +311,26 @@ fn sessions_reject_invalid_input_without_counting_it_and_can_be_dropped() {
 #[test]
 fn explicit_search_spaces_and_options_are_checked() {
     let hmm = model();
-    let options = SearchOptions {
-        database_size: Some(1000.0),
-        domain_database_size: Some(25.0),
-        max_sensitivity: true,
-        ..SearchOptions::default()
-    };
+    let mut options = SearchOptions::default();
+    options.pipeline.database_size = Some(1000.0);
+    options.pipeline.domain_database_size = Some(25.0);
+    options.pipeline.max_sensitivity = true;
     let mut searcher = Searcher::with_options(&hmm, options).unwrap();
     let targets = targets(searcher.alphabet());
     let result = searcher.search([&targets[0]]).unwrap();
     assert_eq!(result.database_size(), 1000.0);
     assert_eq!(result.domain_database_size(), 25.0);
     assert!(result.reported_hits().next().is_some());
-    for options in [
-        SearchOptions {
-            sequence_evalue: f64::NAN,
-            ..SearchOptions::default()
-        },
-        SearchOptions {
-            inclusion_evalue: -1.0,
-            ..SearchOptions::default()
-        },
-        SearchOptions {
-            database_size: Some(0.0),
-            ..SearchOptions::default()
-        },
-        SearchOptions {
-            domain_database_size: Some(f64::INFINITY),
-            ..SearchOptions::default()
-        },
-    ] {
+    let invalid: [fn(&mut SearchOptions); 5] = [
+        |o| o.pipeline.report = Threshold::Evalue(f64::NAN),
+        |o| o.pipeline.include = Threshold::Evalue(-1.0),
+        |o| o.pipeline.database_size = Some(0.0),
+        |o| o.pipeline.domain_database_size = Some(f64::INFINITY),
+        |o| o.batch_size = 0,
+    ];
+    for change in invalid {
+        let mut options = SearchOptions::default();
+        change(&mut options);
         assert!(Searcher::with_options(&hmm, options).is_err());
     }
 }

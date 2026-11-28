@@ -734,18 +734,24 @@ impl Pipeline {
         }
     }
 
+    /// C: p7_pli_NewModelThresholds (hmmer/src/p7_pipeline.c)
+    ///
     /// Apply model-specific bit-score cutoffs (--cut_ga, --cut_nc, --cut_tc).
-    /// Called after new_model() when use_bit_cutoffs is set.
-    /// Returns Err if the model doesn't have the requested cutoff annotation.
+    /// Called after new_model() when use_bit_cutoffs is set. Returns
+    /// [`crate::errors::HmmerError::MissingCutoff`] if the model lacks the
+    /// requested cutoff annotation.
     pub fn new_model_thresholds(
         &mut self,
         cutoffs: &[f32; crate::hmm::NCUTOFFS],
-    ) -> Result<(), String> {
+    ) -> crate::errors::HmmerResult<()> {
+        use crate::errors::HmmerError;
         use crate::hmm::*;
         match self.use_bit_cutoffs {
             BitCutoff::GA => {
                 if cutoffs[P7_GA1] == CUTOFF_UNSET || cutoffs[P7_GA2] == CUTOFF_UNSET {
-                    return Err("GA cutoff not set in model".to_string());
+                    return Err(HmmerError::MissingCutoff(
+                        "GA cutoff not set in model".to_string(),
+                    ));
                 }
                 self.t = Some(cutoffs[P7_GA1] as f64);
                 self.inc_t = Some(cutoffs[P7_GA1] as f64);
@@ -754,7 +760,9 @@ impl Pipeline {
             }
             BitCutoff::TC => {
                 if cutoffs[P7_TC1] == CUTOFF_UNSET || cutoffs[P7_TC2] == CUTOFF_UNSET {
-                    return Err("TC cutoff not set in model".to_string());
+                    return Err(HmmerError::MissingCutoff(
+                        "TC cutoff not set in model".to_string(),
+                    ));
                 }
                 self.t = Some(cutoffs[P7_TC1] as f64);
                 self.inc_t = Some(cutoffs[P7_TC1] as f64);
@@ -763,7 +771,9 @@ impl Pipeline {
             }
             BitCutoff::NC => {
                 if cutoffs[P7_NC1] == CUTOFF_UNSET || cutoffs[P7_NC2] == CUTOFF_UNSET {
-                    return Err("NC cutoff not set in model".to_string());
+                    return Err(HmmerError::MissingCutoff(
+                        "NC cutoff not set in model".to_string(),
+                    ));
                 }
                 self.t = Some(cutoffs[P7_NC1] as f64);
                 self.inc_t = Some(cutoffs[P7_NC1] as f64);

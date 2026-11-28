@@ -42,6 +42,19 @@ pub(crate) fn exit_on_write_error(e: std::io::Error) -> ! {
     std::process::exit(1);
 }
 
+/// The message of a library error without its category prefix, for CLI
+/// messages that predate `HmmerError` (e.g. "GA cutoff not set in model").
+pub(crate) fn error_detail(e: &hmmer_pure_rs::errors::HmmerError) -> String {
+    use hmmer_pure_rs::errors::HmmerError;
+    match e {
+        HmmerError::MissingCutoff(m)
+        | HmmerError::General(m)
+        | HmmerError::Format(m)
+        | HmmerError::InvalidArg(m) => m.clone(),
+        other => other.to_string(),
+    }
+}
+
 /// The provenance footer for tabular output files, with the working directory
 /// and date of this run (C `p7_tophits_TabularTail` looks them up itself).
 pub(crate) fn table_tail(

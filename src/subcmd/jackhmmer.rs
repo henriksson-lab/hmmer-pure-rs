@@ -1124,7 +1124,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     f1: filter_thresholds.f1,
                     f2: filter_thresholds.f2,
                     f3: filter_thresholds.f3,
-                    z: z,
+                    z,
                     domz: final_domz.unwrap_or(z),
                     z_set_by_option: args.z_value.is_some(),
                     domz_set_by_option: args.domz_value.is_some(),

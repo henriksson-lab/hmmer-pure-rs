@@ -10,14 +10,13 @@ use std::path::{Path, PathBuf};
 use clap::Parser;
 
 use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
+use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
-use hmmer_pure_rs::pipeline::{ModelCutoff, Pipeline, PipelineOptions, Threshold};
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
+use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
+use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
-use hmmer_pure_rs::simd::oprofile::OProfile;
-use hmmer_pure_rs::tophits::TopHits;
+use hmmer_pure_rs::{SearchOptions, Searcher};
 
 const TARGET_BATCH_SIZE: usize = 4096;
 
@@ -483,374 +482,133 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         BufWriter::new(file)
     });
 
-    let textw = if args.notextw { 0 } else { args.textw };
+    let report_options = ReportOptions {
+        show_accessions: args.show_acc,
+        alignments: !args.noali,
+        line_width: (!args.notextw).then_some(args.textw),
+        ..ReportOptions::default()
+    };
+    let textw = report_options.textw();
 
     for (query_idx, hmm) in hmms.iter().enumerate() {
-        let abc = Alphabet::new(hmm.abc_type);
-        let mut bg = Bg::new(&abc);
-        let mut gm = Profile::new(hmm.m, &abc);
-        profile::profile_config(hmm, &bg, &mut gm, 100, P7_LOCAL);
-        // Configure bias filter with model composition
-        bg.set_filter(hmm.m, &hmm.compo);
-
-        let om = OProfile::convert(&gm);
-
-        let mut pli = Pipeline::from_options(&pipeline_options(&args), false);
-        pli.new_model(&gm);
-        if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
-            eprintln!("Error: {} for model {}", e, hmm.name);
-            std::process::exit(1);
-        }
-
-        // Score sequences. For --cpu 0/1, stream the target database like C
-        // HMMER instead of cloning the entire sequence set before scoring.
-        let mut total_residues: u64 = 0;
-        let mut n_targets: u64 = 0;
-
-        let mut th = TopHits::new();
-        writeln!(out, "Query:       {}  [M={}]", hmm.name, hmm.m).unwrap();
-        if let Some(ref acc) = hmm.acc {
-            if !acc.is_empty() {
-                writeln!(out, "Accession:   {}", acc).unwrap();
+        let options = SearchOptions {
+            pipeline: pipeline_options(&args),
+            // `--cpu 0/1` streams targets on this thread, as C's serial
+            // mode does; otherwise the global pool built above is used.
+            threads: if args.cpu <= 1 { 1 } else { 0 },
+            batch_size: TARGET_BATCH_SIZE,
+            ..SearchOptions::default()
+        };
+        let mut searcher = Searcher::with_options(hmm, options).unwrap_or_else(|e| {
+            match e {
+                HmmerError::MissingCutoff(_) => eprintln!(
+                    "Error: {} for model {}",
+                    crate::subcmd::error_detail(&e),
+                    hmm.name
+                ),
+                e => eprintln!("Error: {e}"),
             }
-        }
-        if let Some(ref desc) = hmm.desc {
-            if !desc.is_empty() {
-                writeln!(out, "Description: {}", desc).unwrap();
-            }
-        }
-        out.flush().unwrap_or_else(|e| {
-            eprintln!("Error writing output: {}", e);
             std::process::exit(1);
         });
-        if args.cpu <= 1 {
-            let mut local_bg = bg.clone();
-            let mut local_gm = gm.clone();
-            let mut local_om = om.clone();
-            let mut local_pli = pli.worker();
-            let mut sqf = open_target_seq_file(&args.seqdb, &abc, args.tformat.as_deref())
-                .unwrap_or_else(|e| {
-                    eprintln!("Error opening sequence file: {}", e);
-                    std::process::exit(1);
-                });
-            let mut restrict_started = args.restrictdb_stkey.is_none();
-            if let Some(stkey) = args.restrictdb_stkey.as_deref() {
-                sqf = open_restricted_target_seq_file(
-                    &args.seqdb,
-                    &abc,
-                    args.tformat.as_deref(),
-                    stkey,
-                    args.ssifile.as_deref(),
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("Error opening restricted sequence file: {}", e);
-                    std::process::exit(1);
-                });
-                restrict_started = true;
-            }
-            let mut sq = Sequence::new();
-            let mut restrict_seen = 0usize;
-            while sqf.read(&mut sq).unwrap_or_else(|e| {
-                eprintln!("Error reading sequence file: {}", e);
+        let abc = searcher.alphabet().clone();
+
+        // C prints the query header before searching.
+        crate::report::write_model_query_header(
+            &mut out,
+            &hmm.name,
+            hmm.m,
+            hmm.acc.as_deref(),
+            hmm.desc.as_deref(),
+        )
+        .and_then(|()| out.flush())
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+
+        let mut sqf = match args.restrictdb_stkey.as_deref() {
+            Some(stkey) => open_restricted_target_seq_file(
+                &args.seqdb,
+                &abc,
+                args.tformat.as_deref(),
+                stkey,
+                args.ssifile.as_deref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("Error opening restricted sequence file: {}", e);
                 std::process::exit(1);
-            }) {
-                if !restrict_started {
-                    if args
-                        .restrictdb_stkey
-                        .as_deref()
-                        .is_some_and(|key| sq.name == key)
-                    {
-                        restrict_started = true;
-                    } else {
-                        sq.reuse();
-                        continue;
-                    }
-                }
-                if args
-                    .restrictdb_n
-                    .is_some_and(|limit| restrict_seen >= limit)
-                {
-                    break;
-                }
-                restrict_seen += 1;
-                total_residues += sq.n as u64;
-                n_targets += 1;
-
-                local_pli.n_targets = n_targets.saturating_sub(1);
-                local_bg.set_length(sq.n);
-
-                let mut local_th = TopHits::new();
-                if local_pli.run(
-                    &mut local_gm,
-                    &mut local_om,
-                    &local_bg,
-                    hmm,
-                    &sq,
-                    &mut local_th,
-                ) {
-                    th.hits.extend(local_th.hits.into_iter());
-                }
-                sq.reuse();
-            }
-            pli.merge_counts(&local_pli);
-        } else {
-            use rayon::prelude::*;
-            use std::sync::Arc;
-            let shared_gm = Arc::new(gm.clone());
-            let shared_om = Arc::new(om.clone());
-
-            let mut sqf = open_target_seq_file(&args.seqdb, &abc, args.tformat.as_deref())
+            }),
+            None => open_target_seq_file(&args.seqdb, &abc, args.tformat.as_deref())
                 .unwrap_or_else(|e| {
                     eprintln!("Error opening sequence file: {}", e);
                     std::process::exit(1);
-                });
-            let mut restrict_started = args.restrictdb_stkey.is_none();
-            if let Some(stkey) = args.restrictdb_stkey.as_deref() {
-                sqf = open_restricted_target_seq_file(
-                    &args.seqdb,
-                    &abc,
-                    args.tformat.as_deref(),
-                    stkey,
-                    args.ssifile.as_deref(),
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("Error opening restricted sequence file: {}", e);
+                }),
+        };
+        let mut session = searcher.begin_search();
+        let mut sq = Sequence::new();
+        let mut seen = 0usize;
+        loop {
+            match sqf.read(&mut sq) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    eprintln!("Error reading sequence file: {}", e);
                     std::process::exit(1);
-                });
-                restrict_started = true;
+                }
             }
-            let mut sq = Sequence::new();
-            let mut batch = Vec::with_capacity(TARGET_BATCH_SIZE);
-            let mut restrict_seen = 0usize;
-
-            loop {
-                while batch.len() < TARGET_BATCH_SIZE {
-                    match sqf.read(&mut sq) {
-                        Ok(true) => {
-                            if !restrict_started {
-                                if args
-                                    .restrictdb_stkey
-                                    .as_deref()
-                                    .is_some_and(|key| sq.name == key)
-                                {
-                                    restrict_started = true;
-                                } else {
-                                    sq.reuse();
-                                    continue;
-                                }
-                            }
-                            if args
-                                .restrictdb_n
-                                .is_some_and(|limit| restrict_seen >= limit)
-                            {
-                                break;
-                            }
-                            restrict_seen += 1;
-                            total_residues += sq.n as u64;
-                            n_targets += 1;
-                            batch.push((n_targets, sq.clone()));
-                            sq.reuse();
-                        }
-                        Ok(false) => break,
-                        Err(e) => {
-                            eprintln!("Error opening sequence file: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                }
-
-                if batch.is_empty() {
-                    break;
-                }
-
-                let results: Vec<(Option<hmmer_pure_rs::tophits::Hit>, u64, u64, u64, u64)> = batch
-                    .par_iter()
-                    .map_init(
-                        || {
-                            hmmer_pure_rs::util::simd_env::init();
-                            let local_gm = (*shared_gm).clone();
-                            let local_pli = pli.worker();
-                            (bg.clone(), local_gm, (*shared_om).clone(), local_pli)
-                        },
-                        |(local_bg, local_gm, local_om, local_pli), (target_idx, sq)| {
-                            local_pli.n_targets = target_idx.saturating_sub(1);
-                            local_pli.reset_counts();
-
-                            local_bg.set_length(sq.n);
-
-                            let mut local_th = TopHits::new();
-                            let hit = if local_pli.run(
-                                local_gm,
-                                local_om,
-                                local_bg,
-                                hmm,
-                                sq,
-                                &mut local_th,
-                            ) {
-                                local_th.hits.into_iter().next()
-                            } else {
-                                None
-                            };
-                            (
-                                hit,
-                                local_pli.n_past_msv,
-                                local_pli.n_past_bias,
-                                local_pli.n_past_vit,
-                                local_pli.n_past_fwd,
-                            )
-                        },
-                    )
-                    .collect();
-
-                for (hit, msv, bias, vit, fwd) in results {
-                    pli.n_past_msv += msv;
-                    pli.n_past_bias += bias;
-                    pli.n_past_vit += vit;
-                    pli.n_past_fwd += fwd;
-                    if let Some(h) = hit {
-                        th.hits.push(h);
-                    }
-                }
-
-                batch.clear();
+            if args.restrictdb_n.is_some_and(|limit| seen >= limit) {
+                break;
             }
+            seen += 1;
+            session.add(&sq).unwrap_or_else(|e| {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            });
         }
+        let results = session.finish().unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        });
 
-        if n_targets == 0 {
+        if results.stats().targets == 0 {
             eprintln!("Error: no sequences found in {}", args.seqdb.display());
             std::process::exit(1);
         }
 
-        pli.n_targets = n_targets;
+        results
+            .write_report_body(&mut out, &report_options)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        // Set Z (database size)
-        let z = match pli.z_setby {
-            hmmer_pure_rs::pipeline::ZSetBy::Option => pli.z,
-            hmmer_pure_rs::pipeline::ZSetBy::Ntargets => pli.n_targets as f64,
-        };
-
-        // Sort and threshold (first pass with domz = z for sequence-level reporting)
-        th.sort_by_sortkey();
-        th.threshold(
-            &pli, z, z, // temporary domz = z for first pass
-        );
-
-        // Set domz: user-specified, or auto = nreported from first pass
-        let domz = match pli.domz_setby {
-            hmmer_pure_rs::pipeline::ZSetBy::Option => pli.domz,
-            hmmer_pure_rs::pipeline::ZSetBy::Ntargets => th.nreported as f64,
-        };
-        // Re-threshold with correct domz for domain-level E-values
-        if domz != z {
-            th.threshold(&pli, z, domz);
-        }
-
-        // C: p7_tophits_Targets + p7_tophits_Domains (hmmsearch.c serial_master).
-        crate::report::write_standard_stdout_tables(
-            &mut out,
-            &th,
-            &hmm.name,
-            hmm.acc.as_deref().unwrap_or(""),
-            hmm.m,
-            hmm.cs.as_deref(),
-            z,
-            domz,
-            textw,
-            args.show_acc,
-            args.noali,
-            false,
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-
-        // Statistics
-        crate::report::write_pipeline_statistics(
-            &mut out,
-            &crate::report::PipelineStatistics {
-                mode: crate::report::StatsMode::SearchSeqs,
-                long_targets: false,
-                nmodels: 1,
-                nnodes: hmm.m as u64,
-                nseqs: pli.n_targets,
-                nres: total_residues,
-                past_msv: pli.n_past_msv,
-                past_bias: pli.n_past_bias,
-                past_vit: pli.n_past_vit,
-                past_fwd: pli.n_past_fwd,
-                n_output: 0,
-                pos_output: 0,
-                f1: pli.f1,
-                f2: pli.f2,
-                f3: pli.f3,
-                z,
-                domz,
-                z_set_by_option: pli.z_setby == hmmer_pure_rs::pipeline::ZSetBy::Option,
-                domz_set_by_option: pli.domz_setby == hmmer_pure_rs::pipeline::ZSetBy::Option,
-            },
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-
-        // Write tabular output
         if let Some(ref mut f) = tblout_file {
-            write_tblout(f, &hmm.name, hmm.acc.as_deref(), &th, z, query_idx == 0)
+            results
+                .write_tblout(f, query_idx == 0)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = domtblout_file {
-            write_domtblout(
-                f,
-                &hmm.name,
-                hmm.acc.as_deref(),
-                hmm.m,
-                &th,
-                z,
-                domz,
-                query_idx == 0,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            results
+                .write_domtblout(f, query_idx == 0)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = pfamtblout_file {
-            write_pfamtblout_with_pipeline(
-                f,
-                &hmm.name,
-                hmm.acc.as_deref(),
-                hmm.m,
-                &th,
-                &pli,
-                z,
-                domz,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            results
+                .write_pfamtblout(f)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-        writeln!(out, "//").unwrap();
-        if let Some(ref mut f) = ali_outfile {
+        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        if let (Some(f), Some(path)) = (ali_outfile.as_mut(), args.ali_outfile.as_ref()) {
             // C hmmsearch.c:554-572: after the "//" line, build the
             // included-domain MSA, write it, then echo the confirmation line
             // (carrying the MSA's nseq) to stdout.
-            let nseq = write_ali_output(
-                f,
-                &abc,
-                hmm.m,
-                &hmm.name,
-                hmm.acc.as_deref(),
-                hmm.desc.as_deref(),
-                "hmmsearch (HMMER 3.4)",
-                &th,
-                textw,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-            match nseq {
-                Some(nseq) => writeln!(
-                    out,
-                    "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",
-                    nseq,
-                    args.ali_outfile.as_ref().unwrap().display()
-                )
-                .unwrap(),
-                None => writeln!(
-                    out,
-                    "# No hits satisfy inclusion thresholds; no alignment saved"
-                )
-                .unwrap(),
-            }
+            let line = match results.included_alignment() {
+                Some(msa) => {
+                    crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)
+                        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                    format!(
+                        "# Alignment of {} hits satisfying inclusion thresholds saved to: {}",
+                        msa.nseq,
+                        path.display()
+                    )
+                }
+                None => "# No hits satisfy inclusion thresholds; no alignment saved".to_string(),
+            };
+            writeln!(out, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
 
@@ -1175,7 +933,8 @@ pub(crate) fn open_restricted_target_seq_file(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hmmer_pure_rs::tophits::{Domain, Hit};
+    use hmmer_pure_rs::pipeline::Pipeline;
+    use hmmer_pure_rs::tophits::{Domain, Hit, TopHits};
 
     /// With no options given, the command's pipeline options must equal the
     /// library defaults for this command (REFACTOR_PLAN.md principle 9).

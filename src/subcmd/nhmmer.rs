@@ -880,7 +880,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         let mut pli = Pipeline::from_options(&pipeline_options(&args), false);
         pli.new_model(&gm);
         if let Err(e) = pli.new_model_thresholds(&hmm.cutoff) {
-            eprintln!("Error: {} for model {}", e, hmm.name);
+            eprintln!(
+                "Error: {} for model {}",
+                crate::subcmd::error_detail(&e),
+                hmm.name
+            );
             std::process::exit(1);
         }
 

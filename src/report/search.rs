@@ -744,24 +744,28 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
 /// C `p7_tophits_TabularTail` plus the working directory and date it looks up.
 /// Library callers can pass any strings; the CLI fills them from its
 /// invocation (see `subcmd::table_tail`).
-#[derive(Debug, Clone)]
-pub(crate) struct TableTail {
-    pub(crate) program: String,
-    pub(crate) pipeline_mode: String,
-    pub(crate) query_file: String,
-    pub(crate) target_file: String,
-    pub(crate) cmdline: String,
-    pub(crate) current_dir: String,
-    pub(crate) date: String,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableTail {
+    /// Program name, e.g. `hmmsearch`.
+    pub program: String,
+    /// `SEARCH` or `SCAN`.
+    pub pipeline_mode: String,
+    /// Query file path as given.
+    pub query_file: String,
+    /// Target file path as given.
+    pub target_file: String,
+    /// The command line (the CLI prints its own).
+    pub cmdline: String,
+    /// Working directory.
+    pub current_dir: String,
+    /// Date, in C `ctime` format.
+    pub date: String,
 }
 
 /// C: p7_tophits_TabularTail (hmmer/src/p7_tophits.c)
 ///
 /// Write the provenance comments and the `# [ok]` completion marker.
-pub(crate) fn write_table_footer<W: Write + ?Sized>(
-    f: &mut W,
-    tail: &TableTail,
-) -> std::io::Result<()> {
+pub fn write_table_footer<W: Write + ?Sized>(f: &mut W, tail: &TableTail) -> std::io::Result<()> {
     writeln!(f, "#")?;
     writeln!(f, "# Program:         {}", tail.program)?;
     writeln!(f, "# Version:         3.4 (Aug 2023)")?;

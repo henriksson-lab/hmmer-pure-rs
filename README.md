@@ -327,7 +327,7 @@ fn main() -> hmmer_pure_rs::errors::HmmerResult<()> {
     while targets.read(&mut target)? {
         session.add(&target)?;
     }
-    let results = session.finish();
+    let results = session.finish()?;
 
     for hit in results.included_hits() {
         println!("{}: E={:.2e}", hit.name, results.sequence_evalue(hit));
@@ -337,17 +337,24 @@ fn main() -> hmmer_pure_rs::errors::HmmerResult<()> {
 }
 ```
 
-`add()` scores each target immediately, so the input buffer can be reused.
-`finish()` applies final thresholds using the complete database size and the
+`add()` copies or scores each target before returning, so the input buffer can
+be reused. Targets are scored in parallel batches on rayon's global pool; set
+`SearchOptions::threads` to 1 to score each target on the calling thread, or
+to a larger number for a dedicated pool. Results do not depend on the thread
+count. `finish()` applies final thresholds using the complete database size and the
 number of reported sequences for conditional domain E-values. It returns sorted
 results and releases the searcher for another session. Dropping an unfinished
 session discards its partial results.
 
-Use `Searcher::with_options(&hmm, SearchOptions { ... })` to set reporting and
-inclusion E-values, explicit database sizes for subset searches, or maximum
-sensitivity. Defaults match the existing pipeline. `SearchResults` exposes
-reported/included hit iterators, conditional and independent domain E-values,
-search statistics, and the underlying `TopHits` collection.
+Start from `SearchOptions::default()` (the `hmmsearch` defaults) and change
+`options.pipeline` to set reporting and inclusion thresholds, model cutoffs
+(`--cut_ga`), explicit database sizes for subset searches, filter thresholds or
+maximum sensitivity; then call `Searcher::with_options(&hmm, options)`.
+`SearchResults` exposes reported/included hit iterators, conditional and
+independent domain E-values, search statistics and the underlying `TopHits`,
+and writes every `hmmsearch` output: `write_report`, `write_tblout`,
+`write_domtblout`, `write_pfamtblout` and `included_alignment` (`-A`). See
+`examples/hmmsearch.rs`.
 
 For custom low-level scoring, `Profile::from_hmm(&hmm, &bg, target_length, mode)`
 allocates and configures a checked profile. `target_length` counts residues;

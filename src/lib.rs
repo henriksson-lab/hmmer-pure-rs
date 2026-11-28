@@ -94,7 +94,7 @@ pub mod pipeline;
 pub mod pressed;
 pub mod prior;
 pub mod profile;
-pub(crate) mod report;
+pub mod report;
 pub mod search;
 pub mod seqmodel;
 pub mod sequence;

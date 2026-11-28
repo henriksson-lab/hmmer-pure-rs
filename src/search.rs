@@ -1,130 +1,120 @@
-//! Checked, reusable local multihit searches over complete target sequences.
+//! Profile searches against a sequence database: the library form of
+//! `hmmsearch`.
 //!
-//! [`Searcher`] owns scoring buffers and borrows its query HMM. Batch searches
-//! and streaming sessions share the same setup and final thresholding. This
-//! API performs ordinary sequence searches, not strand-aware genome scanning.
+//! [`Searcher`] prepares one calibrated query model; a [`SearchSession`]
+//! streams targets through the acceleration pipeline (in parallel unless
+//! `threads == 1`); [`SearchResults`] holds the final, thresholded hits and
+//! can write every report `hmmsearch` writes (text report, `--tblout`,
+//! `--domtblout`, `--pfamtblout`, `-A`). Defaults equal the `hmmsearch`
+//! command's, so the same inputs give the same hits, scores and E-values.
+//!
+//! This API performs ordinary sequence searches. For strand-aware DNA
+//! searches of long targets use [`crate::NucleotideSearcher`].
 
-use crate::alphabet::{Alphabet, DSQ_SENTINEL};
+use std::io::{self, Write};
+
+use rayon::prelude::*;
+
+use crate::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
-use crate::pipeline::{Pipeline, PipelineOptions, Threshold};
+use crate::msa::Msa;
+use crate::pipeline::{Pipeline, PipelineOptions, ZSetBy};
 use crate::profile::{hmm_average_match_composition, Profile, SearchMode};
+use crate::report::{self, ReportOptions};
 use crate::sequence::Sequence;
 use crate::simd::oprofile::OProfile;
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::c_exp_f64;
 
-/// Settings for the convenience search API; defaults match [`Pipeline::new`].
-///
-/// E-values are linear expected counts, not log values. Settings are checked
-/// by [`Searcher::with_options`] and remain fixed for each searcher.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Settings for [`Searcher`]; `Default` equals the `hmmsearch` command's
+/// defaults.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SearchOptions {
-    /// Maximum sequence E-value for reporting (default 10).
-    pub sequence_evalue: f64,
-    /// Maximum conditional domain E-value for reporting (default 10).
-    pub domain_evalue: f64,
-    /// Maximum sequence E-value for inclusion (default 0.01).
-    pub inclusion_evalue: f64,
-    /// Maximum conditional domain E-value for inclusion (default 0.01).
-    pub domain_inclusion_evalue: f64,
-    /// Effective sequence count, or `None` to count every added target,
-    /// including empty sequences. Set this when searching a database subset.
-    pub database_size: Option<f64>,
-    /// Effective conditional-domain search space, or `None` to use the
-    /// number of reported sequences after final sequence thresholding.
-    pub domain_database_size: Option<f64>,
-    /// Bypass MSV, bias, Viterbi, and Forward filter gates (default false).
-    /// This is slower and corresponds to the CLI's `--max` option.
-    pub max_sensitivity: bool,
-    /// Enable the composition bias filter (default true); ignored when
-    /// `max_sensitivity` is true. Null2 score correction remains enabled.
-    pub bias_filter: bool,
-    /// Stochastic traceback seed (default 42); zero selects an arbitrary seed.
-    pub seed: u32,
+    /// Thresholds, filters, search-space sizes and seed
+    /// (default [`PipelineOptions::hmmsearch`]).
+    pub pipeline: PipelineOptions,
+    /// Worker threads. 0 (default) uses rayon's global pool, which has one
+    /// thread per core unless `RAYON_NUM_THREADS` says otherwise; 1 scores
+    /// each target on the calling thread as it is added, without buffering;
+    /// more than 1 gives the searcher its own pool of that size. The thread
+    /// count never changes results.
+    pub threads: usize,
+    /// Targets buffered before a batch is scored in parallel (default 4096,
+    /// as in the CLI). Ignored when `threads == 1`.
+    pub batch_size: usize,
 }
 
 impl Default for SearchOptions {
     fn default() -> Self {
-        let pipeline = Pipeline::new();
         Self {
-            sequence_evalue: pipeline.e_value_threshold,
-            domain_evalue: pipeline.dom_e_value_threshold,
-            inclusion_evalue: pipeline.inc_e,
-            domain_inclusion_evalue: pipeline.inc_dome,
-            database_size: None,
-            domain_database_size: None,
-            max_sensitivity: false,
-            bias_filter: true,
-            seed: pipeline.seed,
+            pipeline: PipelineOptions::hmmsearch(),
+            threads: 0,
+            batch_size: 4096,
         }
     }
 }
 
 impl SearchOptions {
-    fn validate(&self) -> HmmerResult<()> {
-        for (label, value) in [
-            ("sequence_evalue", self.sequence_evalue),
-            ("domain_evalue", self.domain_evalue),
-            ("inclusion_evalue", self.inclusion_evalue),
-            ("domain_inclusion_evalue", self.domain_inclusion_evalue),
-        ] {
-            if !value.is_finite() || value < 0.0 {
-                return Err(HmmerError::InvalidArg(format!(
-                    "{label} must be finite and nonnegative"
-                )));
-            }
-        }
-        for (label, value) in [
-            ("database_size", self.database_size),
-            ("domain_database_size", self.domain_database_size),
-        ] {
-            if value.is_some_and(|v| !v.is_finite() || v <= 0.0) {
-                return Err(HmmerError::InvalidArg(format!(
-                    "{label} must be finite and positive"
-                )));
-            }
+    /// Check that every value is in its valid range.
+    pub fn validate(&self) -> HmmerResult<()> {
+        self.pipeline.validate()?;
+        if self.batch_size == 0 {
+            return Err(HmmerError::InvalidArg("batch_size must be positive".into()));
         }
         Ok(())
     }
 }
 
-/// Reusable scoring state for one calibrated query model.
+/// Identifies the query in reports; copied from the model.
+#[derive(Debug, Clone)]
+struct QueryInfo {
+    name: String,
+    acc: Option<String>,
+    desc: Option<String>,
+    m: usize,
+    cs: Option<Vec<u8>>,
+    abc_type: AlphabetType,
+}
+
+/// Prepared scoring state for one calibrated query model.
 ///
-/// Existing low-level APIs remain available for other modes and custom
-/// pipelines. This wrapper uses local multihit alignment and HMMER's default
-/// background. It borrows `hmm`, so its model cannot change during searches.
-/// Construction and scoring initialize HMMER's floating point mode on the
-/// calling thread (flush subnormal inputs/results to zero, as in the CLI).
+/// Construction converts the model into scoring profiles, which is the
+/// expensive part of setup; reuse a searcher for several target sets. It
+/// borrows `hmm`, so the model cannot change while the searcher exists.
+/// Construction and scoring set HMMER's floating-point mode (flush subnormal
+/// numbers to zero) on the calling and worker threads, as the CLI does.
 pub struct Searcher<'h> {
     hmm: &'h Hmm,
     alphabet: Alphabet,
     background: Bg,
     profile: Profile,
     optimized: OProfile,
+    /// Configured for this model (thresholds and cutoffs loaded); counters
+    /// are per session.
     pipeline: Pipeline,
     options: SearchOptions,
+    pool: Option<rayon::ThreadPool>,
 }
 
 impl<'h> Searcher<'h> {
-    /// Prepare a local multihit search with default options.
-    ///
-    /// Validates model inputs as in [`Profile::from_hmm`] and requires finite
-    /// E-value calibration parameters with positive lambda parameters.
-    /// Uncalibrated models return an error; no implicit calibration is run.
-    /// A missing composition annotation is derived from match occupancies.
+    /// Prepare a search with `hmmsearch` defaults.
     pub fn new(hmm: &'h Hmm) -> HmmerResult<Self> {
         Self::with_options(hmm, SearchOptions::default())
     }
 
-    /// Prepare a search with explicit thresholds, database sizes, and filters.
+    /// Prepare a search with explicit options.
     ///
-    /// Model prerequisites follow [`Self::new`]. Thresholds must be finite
-    /// and nonnegative; explicit database sizes must be finite and positive.
-    /// Invalid settings or model composition return [`HmmerError::InvalidArg`],
-    /// an uncalibrated model [`HmmerError::NotCalibrated`], and an unknown
-    /// model alphabet [`HmmerError::Alphabet`].
+    /// The model must be calibrated (it carries E-value parameters, as models
+    /// from `hmmbuild` do); an uncalibrated model returns
+    /// [`HmmerError::NotCalibrated`]. A missing composition annotation is
+    /// derived from the match emissions. With
+    /// [`PipelineOptions::model_cutoff`] set, a model without that cutoff
+    /// returns [`HmmerError::MissingCutoff`]. Invalid options return
+    /// [`HmmerError::InvalidArg`], and a model with an unknown alphabet
+    /// [`HmmerError::Alphabet`].
     pub fn with_options(hmm: &'h Hmm, options: SearchOptions) -> HmmerResult<Self> {
         options.validate()?;
         if hmm
@@ -139,7 +129,7 @@ impl<'h> Searcher<'h> {
                 "search requires a calibrated HMM; calibrate the model before constructing a Searcher".into(),
             ));
         }
-        if hmm.abc_type == crate::alphabet::AlphabetType::Unknown {
+        if hmm.abc_type == AlphabetType::Unknown {
             return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
         }
         let alphabet = Alphabet::new(hmm.abc_type);
@@ -161,21 +151,22 @@ impl<'h> Searcher<'h> {
             ));
         }
         background.set_filter(hmm.m, &composition);
-        crate::logsum::p7_flogsuminit();
         crate::util::simd_env::init();
         let optimized = OProfile::convert(&profile);
-        let mut pipeline_options = PipelineOptions::hmmsearch();
-        pipeline_options.report = Threshold::Evalue(options.sequence_evalue);
-        pipeline_options.domain_report = Threshold::Evalue(options.domain_evalue);
-        pipeline_options.include = Threshold::Evalue(options.inclusion_evalue);
-        pipeline_options.domain_include = Threshold::Evalue(options.domain_inclusion_evalue);
-        pipeline_options.database_size = options.database_size;
-        pipeline_options.domain_database_size = options.domain_database_size;
-        pipeline_options.max_sensitivity = options.max_sensitivity;
-        pipeline_options.bias_filter = options.bias_filter;
-        pipeline_options.seed = options.seed;
-        let mut pipeline = Pipeline::from_options(&pipeline_options, false);
+        let mut pipeline = Pipeline::from_options(&options.pipeline, false);
         pipeline.new_model(&profile);
+        pipeline.new_model_thresholds(&hmm.cutoff)?;
+        let pool = if options.threads > 1 {
+            Some(
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(options.threads)
+                    .start_handler(|_| crate::util::simd_env::init())
+                    .build()
+                    .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             hmm,
             alphabet,
@@ -184,6 +175,7 @@ impl<'h> Searcher<'h> {
             optimized,
             pipeline,
             options,
+            pool,
         })
     }
 
@@ -196,12 +188,15 @@ impl<'h> Searcher<'h> {
         &self.alphabet
     }
 
+    /// The query model.
+    pub fn hmm(&self) -> &Hmm {
+        self.hmm
+    }
+
     /// Search borrowed targets, returning sorted hits with final thresholds.
     ///
-    /// Starts fresh counters/results and reuses allocated scoring buffers.
-    /// Each target is validated as in [`SearchSession::add`]. An error discards
-    /// this search's partial results; a later search can reuse the searcher.
-    /// Empty input returns empty results with zero automatic database sizes.
+    /// Each target is validated as in [`SearchSession::add`]. An error
+    /// discards this search's partial results; the searcher stays usable.
     pub fn search<'t>(
         &mut self,
         targets: impl IntoIterator<Item = &'t Sequence>,
@@ -210,25 +205,23 @@ impl<'h> Searcher<'h> {
         for target in targets {
             session.add(target)?;
         }
-        Ok(session.finish())
+        session.finish()
     }
 
-    /// Begin an independent streaming database search, reusing scoring buffers.
+    /// Begin an independent streaming search.
     ///
     /// Only one session can borrow a searcher at a time. Call
     /// [`SearchSession::finish`] after adding all targets to obtain results
     /// with final E-values. Dropping a session discards its partial results.
     pub fn begin_search(&mut self) -> SearchSession<'_, 'h> {
-        self.pipeline.n_targets = 0;
-        self.pipeline.n_past_msv = 0;
-        self.pipeline.n_past_bias = 0;
-        self.pipeline.n_past_vit = 0;
-        self.pipeline.n_past_fwd = 0;
-        self.pipeline.z = self.options.database_size.unwrap_or(0.0);
-        self.pipeline.domz = self.options.domain_database_size.unwrap_or(0.0);
+        let mut pipeline = self.pipeline.worker();
+        pipeline.n_targets = 0;
         SearchSession {
             searcher: self,
+            pipeline,
             hits: TopHits::new(),
+            batch: Vec::new(),
+            targets: 0,
             residues: 0,
         }
     }
@@ -236,12 +229,19 @@ impl<'h> Searcher<'h> {
 
 /// An unfinished streaming search; obtain final results with [`Self::finish`].
 ///
-/// Targets are scored immediately and need not remain in memory after `add`.
-/// An invalid target leaves the session unchanged, allowing it to be retried.
+/// Targets need not stay in memory after `add`: with `threads == 1` each is
+/// scored immediately; otherwise it is copied into the current batch, and a
+/// full batch is scored in parallel. An invalid target leaves the session
+/// unchanged.
 #[must_use = "add targets and call finish() to obtain final search results"]
 pub struct SearchSession<'s, 'h> {
     searcher: &'s mut Searcher<'h>,
+    /// Session counters (targets, filter passes) and the serial worker.
+    pipeline: Pipeline,
     hits: TopHits,
+    /// Buffered `(1-based target index, target)` pairs awaiting a parallel batch.
+    batch: Vec<(u64, Sequence)>,
+    targets: u64,
     residues: u64,
 }
 
@@ -251,75 +251,143 @@ impl SearchSession<'_, '_> {
         self.searcher.alphabet()
     }
 
-    /// Validate and score one complete target, updating its length models.
+    /// Validate and score (or buffer) one complete target.
     ///
     /// Requires `n` residues at `dsq[1..=n]` and boundary sentinels, with no
-    /// extra bytes. Residue codes must use [`Self::alphabet`]; gaps, missing
-    /// data, and invalid codes are rejected. The nonresidue marker `*` is
-    /// accepted, as by [`Sequence::from_text`]. `l` must equal `n`: subsequence
-    /// windows and strand-aware genome searches require the low-level APIs.
-    /// Lengths must fit `i32`. Empty targets count toward the database size
-    /// but produce no hits. Returns an error before scoring invalid input.
-    /// Success means the target was processed, whether or not it yielded a hit.
+    /// extra bytes, in [`Self::alphabet`]; gaps, missing data and invalid
+    /// codes are rejected. The nonresidue marker `*` is accepted, as by
+    /// [`Sequence::from_text`]. `l` must equal `n`. Lengths must fit `i32`.
+    /// Empty targets count toward the database size but produce no hits.
     pub fn add(&mut self, target: &Sequence) -> HmmerResult<()> {
         validate_target(target, self.alphabet())?;
         let residues = self
             .residues
             .checked_add(target.n as u64)
             .ok_or_else(|| HmmerError::Range("total target residue count overflows u64".into()))?;
-        let count = self
-            .searcher
-            .pipeline
-            .n_targets
+        let index = self
+            .targets
             .checked_add(1)
             .filter(|&n| n <= i64::MAX as u64)
             .ok_or_else(|| HmmerError::Range("target count exceeds i64::MAX".into()))?;
-        let s = &mut self.searcher;
-        crate::util::simd_env::init();
-        s.background.set_length(target.n);
-        let before = self.hits.hits.len();
-        s.pipeline.run(
-            &mut s.profile,
-            &mut s.optimized,
-            &s.background,
-            s.hmm,
-            target,
-            &mut self.hits,
-        );
-        // Pipeline::run skips empty targets; the database count includes them.
-        s.pipeline.n_targets = count;
-        for hit in &mut self.hits.hits[before..] {
-            hit.seqidx = count as i64;
-        }
+        self.targets = index;
         self.residues = residues;
+        if self.searcher.options.threads == 1 {
+            let s = &mut *self.searcher;
+            crate::util::simd_env::init();
+            // Pipeline::run increments n_targets for nonempty targets; as in
+            // the CLI, the running count (used for E-values during domain
+            // definition) includes empty targets.
+            self.pipeline.n_targets = index - 1;
+            s.background.set_length(target.n);
+            let before = self.hits.hits.len();
+            self.pipeline.run(
+                &mut s.profile,
+                &mut s.optimized,
+                &s.background,
+                s.hmm,
+                target,
+                &mut self.hits,
+            );
+            for hit in &mut self.hits.hits[before..] {
+                hit.seqidx = index as i64;
+            }
+        } else {
+            self.batch.push((index, target.clone()));
+            if self.batch.len() >= self.searcher.options.batch_size {
+                self.flush();
+            }
+        }
         Ok(())
     }
 
-    /// Finalize database sizes, apply sequence/domain thresholds, and sort hits.
+    /// Score the buffered batch in parallel, appending hits in target order.
     ///
-    /// Automatic sequence search space counts every added target. Automatic
-    /// domain search space counts finally reported sequences, matching the
-    /// command-line search's two-pass thresholding. Explicit sizes in
-    /// [`SearchOptions`] override these counts. Consumes the session and
-    /// releases the searcher for another independent search.
-    pub fn finish(mut self) -> SearchResults {
-        let pipeline = &self.searcher.pipeline;
-        let z = self
-            .searcher
-            .options
-            .database_size
-            .unwrap_or(pipeline.n_targets as f64);
-        self.hits.sort_by_sortkey();
-        self.hits.threshold(pipeline, z, z);
-        let domz = self
-            .searcher
-            .options
-            .domain_database_size
-            .unwrap_or(self.hits.nreported as f64);
-        if domz != z {
-            self.hits.threshold(pipeline, z, domz);
+    /// C: part of the worker loop in hmmsearch.c (`pipeline_thread`); each
+    /// worker owns copies of the profiles and a pipeline, as there.
+    fn flush(&mut self) {
+        if self.batch.is_empty() {
+            return;
         }
-        SearchResults {
+        let s = &*self.searcher;
+        let template = &self.pipeline;
+        let batch = &self.batch;
+        let score = || -> Vec<(Vec<Hit>, [u64; 4])> {
+            batch
+                .par_iter()
+                .map_init(
+                    || {
+                        crate::util::simd_env::init();
+                        (
+                            s.background.clone(),
+                            s.profile.clone(),
+                            s.optimized.clone(),
+                            template.worker(),
+                        )
+                    },
+                    |(bg, gm, om, pli), (index, sq)| {
+                        pli.n_targets = index - 1;
+                        pli.reset_counts();
+                        bg.set_length(sq.n);
+                        let mut th = TopHits::new();
+                        pli.run(gm, om, bg, s.hmm, sq, &mut th);
+                        for hit in &mut th.hits {
+                            hit.seqidx = *index as i64;
+                        }
+                        (
+                            th.hits,
+                            [
+                                pli.n_past_msv,
+                                pli.n_past_bias,
+                                pli.n_past_vit,
+                                pli.n_past_fwd,
+                            ],
+                        )
+                    },
+                )
+                .collect()
+        };
+        let results = match &s.pool {
+            Some(pool) => pool.install(score),
+            None => score(),
+        };
+        for (hits, [msv, bias, vit, fwd]) in results {
+            self.pipeline.n_past_msv += msv;
+            self.pipeline.n_past_bias += bias;
+            self.pipeline.n_past_vit += vit;
+            self.pipeline.n_past_fwd += fwd;
+            self.hits.hits.extend(hits);
+        }
+        self.batch.clear();
+    }
+
+    /// Score any buffered targets, finalize database sizes, apply the
+    /// sequence and domain thresholds, and sort the hits.
+    ///
+    /// C: the per-query tail of `serial_master` (hmmer/src/hmmsearch.c):
+    /// `p7_tophits_SortBySortkey`, then `p7_tophits_Threshold`. The automatic
+    /// sequence search space counts every added target; the automatic domain
+    /// search space counts the reported sequences, so thresholding runs twice
+    /// when that differs. Explicit sizes in [`PipelineOptions`] override
+    /// both counts.
+    pub fn finish(mut self) -> HmmerResult<SearchResults> {
+        self.flush();
+        let mut pipeline = self.pipeline;
+        pipeline.n_targets = self.targets;
+        let z = match pipeline.z_setby {
+            ZSetBy::Option => pipeline.z,
+            ZSetBy::Ntargets => pipeline.n_targets as f64,
+        };
+        self.hits.sort_by_sortkey();
+        self.hits.threshold(&pipeline, z, z);
+        let domz = match pipeline.domz_setby {
+            ZSetBy::Option => pipeline.domz,
+            ZSetBy::Ntargets => self.hits.nreported as f64,
+        };
+        if domz != z {
+            self.hits.threshold(&pipeline, z, domz);
+        }
+        let hmm = self.searcher.hmm;
+        Ok(SearchResults {
             hits: self.hits,
             database_size: z,
             domain_database_size: domz,
@@ -331,10 +399,20 @@ impl SearchSession<'_, '_> {
                 past_viterbi: pipeline.n_past_vit,
                 past_forward: pipeline.n_past_fwd,
             },
-        }
+            query: QueryInfo {
+                name: hmm.name.clone(),
+                acc: hmm.acc.clone(),
+                desc: hmm.desc.clone(),
+                m: hmm.m,
+                cs: hmm.cs.clone(),
+                abc_type: hmm.abc_type,
+            },
+            pipeline,
+        })
     }
 }
 
+/// C: none (Rust-only). Reject targets the pipeline cannot score.
 pub(crate) fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerResult<()> {
     if target.n > i32::MAX as usize {
         return Err(HmmerError::Range(
@@ -384,12 +462,27 @@ pub struct SearchStats {
 /// Returned hits use bit scores, natural-log P-values, and one-based inclusive
 /// domain coordinates. Stored candidates may include hits rejected by final
 /// thresholds; use [`Self::reported_hits`] or [`Self::included_hits`] to filter.
-#[derive(Debug)]
 pub struct SearchResults {
     hits: TopHits,
     database_size: f64,
     domain_database_size: f64,
     stats: SearchStats,
+    query: QueryInfo,
+    /// The session's pipeline: thresholds (some writers apply them again)
+    /// and final counters.
+    pipeline: Pipeline,
+}
+
+impl std::fmt::Debug for SearchResults {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchResults")
+            .field("query", &self.query.name)
+            .field("hits", &self.hits.hits.len())
+            .field("database_size", &self.database_size)
+            .field("domain_database_size", &self.domain_database_size)
+            .field("stats", &self.stats)
+            .finish()
+    }
 }
 
 impl SearchResults {
@@ -448,5 +541,143 @@ impl SearchResults {
     /// Target, residue, and filter counts for this search only.
     pub fn stats(&self) -> &SearchStats {
         &self.stats
+    }
+
+    /// Write this query's complete `hmmsearch` text report: the `Query:`
+    /// header, the hit and domain tables with alignments, the pipeline
+    /// statistics, and the closing `//`. The program banner and option
+    /// header that `hmmsearch` prints once at the top are not included.
+    pub fn write_report<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        options: &ReportOptions,
+    ) -> io::Result<()> {
+        report::write_model_query_header(
+            out,
+            &self.query.name,
+            self.query.m,
+            self.query.acc.as_deref(),
+            self.query.desc.as_deref(),
+        )?;
+        self.write_report_body(out, options)?;
+        writeln!(out, "//")
+    }
+
+    /// The hit tables and statistics of [`Self::write_report`], without the
+    /// query header and `//`. The CLI prints the header before searching.
+    pub(crate) fn write_report_body<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+        options: &ReportOptions,
+    ) -> io::Result<()> {
+        // C: p7_tophits_Targets + p7_tophits_Domains + p7_pli_Statistics
+        // (hmmsearch.c serial_master).
+        report::write_standard_stdout_tables(
+            &mut &mut *out,
+            &self.hits,
+            &self.query.name,
+            self.query.acc.as_deref().unwrap_or(""),
+            self.query.m,
+            self.query.cs.as_deref(),
+            self.database_size,
+            self.domain_database_size,
+            options.textw(),
+            options.show_accessions,
+            !options.alignments,
+            false,
+        )?;
+        report::write_pipeline_statistics(out, &self.pipeline_statistics())
+    }
+
+    fn pipeline_statistics(&self) -> report::PipelineStatistics {
+        let p = &self.pipeline;
+        report::PipelineStatistics {
+            mode: report::StatsMode::SearchSeqs,
+            long_targets: false,
+            nmodels: 1,
+            nnodes: self.query.m as u64,
+            nseqs: self.stats.targets,
+            nres: self.stats.residues,
+            past_msv: p.n_past_msv,
+            past_bias: p.n_past_bias,
+            past_vit: p.n_past_vit,
+            past_fwd: p.n_past_fwd,
+            n_output: 0,
+            pos_output: 0,
+            f1: p.f1,
+            f2: p.f2,
+            f3: p.f3,
+            z: self.database_size,
+            domz: self.domain_database_size,
+            z_set_by_option: p.z_setby == ZSetBy::Option,
+            domz_set_by_option: p.domz_setby == ZSetBy::Option,
+        }
+    }
+
+    /// Write the per-sequence table (`--tblout`) rows for this query, with
+    /// the column headings when `header` is true (the CLI writes them before
+    /// the first query only). End the file with [`report::write_table_footer`].
+    pub fn write_tblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
+        report::write_tblout(
+            out,
+            &self.query.name,
+            self.query.acc.as_deref(),
+            &self.hits,
+            self.database_size,
+            header,
+        )
+    }
+
+    /// Write the per-domain table (`--domtblout`) rows for this query; see
+    /// [`Self::write_tblout`] for `header`.
+    pub fn write_domtblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
+        report::write_domtblout(
+            out,
+            &self.query.name,
+            self.query.acc.as_deref(),
+            self.query.m,
+            &self.hits,
+            self.database_size,
+            self.domain_database_size,
+            header,
+        )
+    }
+
+    /// Write the Pfam-style table (`--pfamtblout`) for this query.
+    pub fn write_pfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
+        report::write_pfamtblout_with_pipeline(
+            out,
+            &self.query.name,
+            self.query.acc.as_deref(),
+            self.query.m,
+            &self.hits,
+            &self.pipeline,
+            self.database_size,
+            self.domain_database_size,
+        )
+    }
+
+    /// The alignment of every included domain to the query model, as
+    /// `hmmsearch -A` saves it (all consensus columns, `#=GF` ID/AC/DE from
+    /// the model, author `hmmsearch (HMMER 3.4)`), or `None` when no domain
+    /// satisfies the inclusion thresholds. Write it with
+    /// [`crate::msa::write_msa`].
+    ///
+    /// C: the `-A` block of `serial_master` (hmmer/src/hmmsearch.c), which
+    /// calls `p7_tophits_Alignment`.
+    pub fn included_alignment(&self) -> Option<Msa> {
+        let abc = Alphabet::new(self.query.abc_type);
+        let mut msa = crate::tophits::included_alignment(
+            &self.hits,
+            &abc,
+            self.query.m,
+            None,
+            true,
+            &self.query.name,
+        )?;
+        msa.acc = self.query.acc.clone().filter(|s| !s.is_empty());
+        msa.desc = self.query.desc.clone().filter(|s| !s.is_empty());
+        msa.author = Some("hmmsearch (HMMER 3.4)".to_string());
+        Some(msa)
     }
 }
