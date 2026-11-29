@@ -1708,7 +1708,7 @@ mod tests {
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert_unchecked(&gm);
 
         let dsq = abc.digitize(b"AAAAAAAAAAGGGGGGGGGG");
         let sc = unsafe { forward_parser(&dsq, 20, &om) };

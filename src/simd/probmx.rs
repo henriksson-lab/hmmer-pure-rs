@@ -287,7 +287,7 @@ impl ProbMx {
     /// Reuse this matrix as a full DP matrix with the same shape as `other`,
     /// whose size was validated when it was allocated. Equivalent to
     /// `resize_full(other.m, other.l)` for a full `other`, but cannot fail.
-    pub fn resize_full_like(&mut self, other: &ProbMx) {
+    pub(crate) fn resize_full_like(&mut self, other: &ProbMx) {
         self.resize_full_shape(other.m, other.l, ProbMxShape::of(other));
     }
 
@@ -329,19 +329,19 @@ impl ProbMx {
 
     /// Read special-state value `s` at row `i` (E/N/J/B/C).
     #[inline]
-    pub fn xmx(&self, i: usize, s: usize) -> f32 {
+    pub(crate) fn xmx(&self, i: usize, s: usize) -> f32 {
         self.xmx[i * NXCELLS + s]
     }
 
     /// Write special-state value `s` at row `i`.
     #[inline]
-    pub fn set_xmx(&mut self, i: usize, s: usize, val: f32) {
+    pub(crate) fn set_xmx(&mut self, i: usize, s: usize, val: f32) {
         self.xmx[i * NXCELLS + s] = val;
     }
 
     /// Get M-state posterior at position i, node k.
     #[inline]
-    pub fn mmx(&self, i: usize, k: usize) -> f32 {
+    pub(crate) fn mmx(&self, i: usize, k: usize) -> f32 {
         if !self.striped_dp.is_empty() {
             let qi = (k - 1) % self.q;
             let lane = (k - 1) / self.q;
@@ -356,7 +356,7 @@ impl ProbMx {
 
     /// Get I-state posterior at position i, node k.
     #[inline]
-    pub fn imx(&self, i: usize, k: usize) -> f32 {
+    pub(crate) fn imx(&self, i: usize, k: usize) -> f32 {
         if !self.striped_dp.is_empty() {
             let qi = (k - 1) % self.q;
             let lane = (k - 1) / self.q;
@@ -372,7 +372,7 @@ impl ProbMx {
 
     /// Get D-state value at position i, node k.
     #[inline]
-    pub fn dmx(&self, i: usize, k: usize) -> f32 {
+    pub(crate) fn dmx(&self, i: usize, k: usize) -> f32 {
         if !self.striped_dp.is_empty() {
             let qi = (k - 1) % self.q;
             let lane = (k - 1) / self.q;
@@ -383,39 +383,6 @@ impl ProbMx {
                 + lane]
         } else {
             self.dp[i * self.row_width + k * DP_CELLS_PER_K + 2]
-        }
-    }
-
-    /// Set M-state value.
-    #[inline]
-    pub fn set_mmx(&mut self, i: usize, k: usize, val: f32) {
-        if !self.striped_dp.is_empty() && k > 0 {
-            let qi = (k - 1) % self.q;
-            let lane = (k - 1) / self.q;
-            self.striped_dp[self.striped_dp_offset
-                + i * self.striped_row_width
-                + qi * DP_CELLS_PER_K * 4
-                + lane] = val;
-        } else if !self.dp.is_empty() {
-            let idx = i * self.row_width + k * DP_CELLS_PER_K;
-            self.dp[idx] = val;
-        }
-    }
-
-    /// Set I-state value.
-    #[inline]
-    pub fn set_imx(&mut self, i: usize, k: usize, val: f32) {
-        if !self.striped_dp.is_empty() && k > 0 {
-            let qi = (k - 1) % self.q;
-            let lane = (k - 1) / self.q;
-            self.striped_dp[self.striped_dp_offset
-                + i * self.striped_row_width
-                + qi * DP_CELLS_PER_K * 4
-                + 8
-                + lane] = val;
-        } else if !self.dp.is_empty() {
-            let idx = i * self.row_width + k * DP_CELLS_PER_K + 1;
-            self.dp[idx] = val;
         }
     }
 
@@ -435,7 +402,7 @@ impl ProbMx {
     /// `dp_simd` must contain at least `3 * q` initialized vectors. The target
     /// row must hold `q * 12` floats. Requires SSE2 on x86_64 or NEON on aarch64.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub unsafe fn write_simd_row(
+    pub(crate) unsafe fn write_simd_row(
         &mut self,
         dp_simd: &[crate::simd::sse::__m128],
         q: usize,
@@ -453,27 +420,6 @@ impl ProbMx {
             _mm_store_ps(dst_q.add(4), *src_q.add(1));
             _mm_store_ps(dst_q.add(8), *src_q.add(2));
         }
-    }
-
-    /// Zero out the entire striped DP row `i`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[inline]
-    pub fn zero_simd_row(&mut self, i: usize) {
-        let row_base = self.striped_dp_offset + i * self.striped_row_width;
-        let row_end = row_base + self.striped_row_width;
-        self.striped_dp[row_base..row_end].fill(0.0);
-    }
-
-    /// Aligned `*mut f32` to the start of striped DP row `i`.
-    ///
-    /// # Safety
-    /// Row `i` must be allocated.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[inline]
-    pub unsafe fn striped_row_ptr(&mut self, i: usize) -> *mut f32 {
-        self.striped_dp
-            .as_mut_ptr()
-            .add(self.striped_dp_offset + i * self.striped_row_width)
     }
 
     /// Number of `f32` cells per striped DP row (== `q * 3 * 4`).
@@ -501,7 +447,7 @@ impl ProbMx {
     /// `i` is a row index in `0..=self.l`. `state` is 0 for M, 1 for D,
     /// and 2 for I in the striped layout. Full DP storage is required; values
     /// are returned or summed in the units currently stored in the matrix.
-    pub fn striped_row_state_sum(&self, i: usize, state: usize) -> f32 {
+    pub(crate) fn striped_row_state_sum(&self, i: usize, state: usize) -> f32 {
         let mut sum = 0.0_f32;
         let row_base = self.striped_dp_offset + i * self.striped_row_width;
         for qi in 0..self.q {
@@ -526,7 +472,7 @@ impl ProbMx {
     /// `i` is a row index in `0..=self.l`. `state` is 0 for M, 1 for D,
     /// and 2 for I in the striped layout. Full DP storage is required; values
     /// are returned or summed in the units currently stored in the matrix.
-    pub fn striped_row_state_sum_all_lanes(&self, i: usize, state: usize) -> f32 {
+    pub(crate) fn striped_row_state_sum_all_lanes(&self, i: usize, state: usize) -> f32 {
         let mut sum = 0.0_f32;
         let row_base = self.striped_dp_offset + i * self.striped_row_width;
         for qi in 0..self.q {
@@ -549,7 +495,7 @@ impl ProbMx {
     /// and 2 for I in the striped layout. Full DP storage is required; values
     /// are returned or summed in the units currently stored in the matrix.
     /// `qi` is a zero-based stripe index smaller than [`Self::q_count`].
-    pub fn striped_row_state_vector(&self, i: usize, state: usize, qi: usize) -> [f32; 4] {
+    pub(crate) fn striped_row_state_vector(&self, i: usize, state: usize, qi: usize) -> [f32; 4] {
         let off = self.striped_dp_offset
             + i * self.striped_row_width
             + qi * DP_CELLS_PER_K * 4
@@ -574,7 +520,7 @@ impl ProbMx {
     /// are returned or summed in the units currently stored in the matrix.
     /// `q_start..q_end` is a half-open stripe range, clipped to the available
     /// stripe count; an empty or reversed range sums to zero.
-    pub fn striped_row_state_q_range_sum(
+    pub(crate) fn striped_row_state_q_range_sum(
         &self,
         i: usize,
         state: usize,
@@ -597,35 +543,6 @@ impl ProbMx {
     }
 }
 
-/// Posterior decoding of domain location from parser-mode Fwd/Bck.
-///
-/// Ports C `p7_DomainDecoding()` (SSE decoding.c): given parser-mode SIMD
-/// Forward `fwd` and Backward `bck`, returns the running `btot`, `etot`, and
-/// per-position match-occupancy `mocc[i] = 1 - njcp` arrays. Uses per-row
-/// scale factors from `fwd.row_scale` and the `[n_loop, j_loop, c_loop]`
-/// transition floats supplied in `njc_loop`.
-///
-/// `m` is the model length in nodes and `l` the target length in residues.
-/// `fwd` and `bck` must come from the same configured profile and sequence,
-/// with compatible row-scaling information. `njc_loop` holds linear
-/// transition probabilities `[N_loop, J_loop, C_loop]`, not log scores.
-/// Outputs have length `l + 1`: entry 0 is zero; entries `1..=l` are
-/// cumulative expected domain starts, cumulative expected domain ends,
-/// and per-residue domain occupancy, respectively.
-pub fn p_domain_decoding(
-    fwd: &ProbMx,
-    bck: &ProbMx,
-    m: usize,
-    l: usize,
-    njc_loop: [f32; 3],
-) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-    let mut btot = Vec::new();
-    let mut etot = Vec::new();
-    let mut mocc = Vec::new();
-    p_domain_decoding_reuse(fwd, bck, m, l, njc_loop, &mut btot, &mut etot, &mut mocc);
-    (btot, etot, mocc)
-}
-
 /// In-place variant of `p_domain_decoding` that reuses caller-allocated
 /// `btot`, `etot`, `mocc` buffers — same algorithm and outputs as
 /// `p7_DomainDecoding()`.
@@ -637,7 +554,7 @@ pub fn p_domain_decoding(
 /// Outputs have length `l + 1`: entry 0 is zero; entries `1..=l` are
 /// cumulative expected domain starts, cumulative expected domain ends,
 /// and per-residue domain occupancy, respectively.
-pub fn p_domain_decoding_reuse(
+pub(crate) fn p_domain_decoding_reuse(
     fwd: &ProbMx,
     bck: &ProbMx,
     m: usize,
@@ -733,6 +650,7 @@ pub fn p_domain_decoding_reuse(
     }
 }
 
+#[cfg(test)]
 /// Compute the null2 log-correction for a domain envelope from full-matrix
 /// probability-space Forward+Backward.
 ///
@@ -749,7 +667,7 @@ pub fn p_domain_decoding_reuse(
 /// coordinates select where to sum its correction, not which rows to fit.
 /// `rsc` contains generic-profile emission log odds in nats; `njc_loop`
 /// contains linear N/J/C loop probabilities. The result is in nats.
-pub fn p_null2_from_pmx(
+pub(crate) fn p_null2_from_pmx(
     fwd: &ProbMx,
     bck: &ProbMx,
     m: usize,
@@ -772,10 +690,11 @@ pub fn p_null2_from_pmx(
     correction
 }
 
+#[cfg(test)]
 /// Convert a profile's `rsc[x][node*P7P_NR + P7P_MSC]` log-odds emissions to
 /// linear odds, packed into a flat `K * (M+1)` array indexed as
 /// `odds[x * (M+1) + node]`. Helper for the null2 SSE path.
-pub fn match_odds_from_rsc(rsc: &[Vec<f32>], k: usize, m: usize) -> Vec<f32> {
+pub(crate) fn match_odds_from_rsc(rsc: &[Vec<f32>], k: usize, m: usize) -> Vec<f32> {
     let p7p_nr = 2usize;
     let width = m + 1;
     let mut odds = vec![0.0_f32; k * width];
@@ -807,7 +726,13 @@ pub fn match_odds_from_rsc(rsc: &[Vec<f32>], k: usize, m: usize) -> Vec<f32> {
 /// loop probabilities in that order. Allocate `pp` for `m` nodes and
 /// `fwd.l` residues before calling. Its active cells are overwritten
 /// with linear posterior probabilities, not log scores.
-pub fn p_decoding_to_gmx(fwd: &ProbMx, bck: &ProbMx, m: usize, njc_loop: [f32; 3], pp: &mut Gmx) {
+pub(crate) fn p_decoding_to_gmx(
+    fwd: &ProbMx,
+    bck: &ProbMx,
+    m: usize,
+    njc_loop: [f32; 3],
+    pp: &mut Gmx,
+) {
     if !fwd.striped_dp.is_empty() && !bck.striped_dp.is_empty() {
         p_decoding_to_gmx_striped(fwd, bck, m, njc_loop, pp);
         return;
@@ -967,6 +892,7 @@ fn p_decoding_to_gmx_striped(
     }
 }
 
+#[cfg(test)]
 /// Compute null2 odds ratios from full-matrix probability-space Fwd/Bck.
 ///
 /// Ports `p7_Null2_ByExpectation()` (SSE null2.c): accumulates per-state
@@ -982,7 +908,7 @@ fn p_decoding_to_gmx_striped(
 /// ratio rather than a log correction.
 /// Use full Forward/Backward matrices for the same nonempty sequence and
 /// profile, and linear N/J/C loop probabilities in `njc_loop`.
-pub fn p_null2_odds_from_pmx(
+pub(crate) fn p_null2_odds_from_pmx(
     fwd: &ProbMx,
     bck: &ProbMx,
     m: usize,
@@ -1077,39 +1003,6 @@ pub fn p_null2_odds_from_pmx(
     null2
 }
 
-/// In-place variant of `p_null2_odds_from_pmx` that reuses caller-allocated
-/// `null2`, `exp_m`, `exp_i` scratch buffers. Dispatches to the striped fast
-/// path when both inputs have striped DP storage.
-///
-/// `m` counts model nodes; `k` is the number of canonical alphabet symbols.
-/// `match_odds` must contain `k * (m + 1)` linear emission odds, indexed as
-/// `match_odds[x * (m + 1) + node]` for `node = 1..=m`. The output has
-/// `k` canonical-symbol entries in alphabet-code order, each a linear odds
-/// ratio rather than a log correction.
-/// Use full Forward/Backward matrices for the same nonempty sequence and
-/// profile, and linear N/J/C loop probabilities in `njc_loop`.
-/// Output and scratch vectors may start empty; they are resized as needed.
-pub fn p_null2_odds_from_pmx_reuse(
-    fwd: &ProbMx,
-    bck: &ProbMx,
-    m: usize,
-    k: usize,
-    match_odds: &[f32],
-    njc_loop: [f32; 3],
-    null2: &mut Vec<f32>,
-    exp_m: &mut Vec<f32>,
-    exp_i: &mut Vec<f32>,
-) {
-    if !fwd.striped_dp.is_empty() && !bck.striped_dp.is_empty() {
-        p_null2_odds_from_striped_pmx_reuse(
-            fwd, bck, m, k, match_odds, njc_loop, null2, exp_m, exp_i,
-        );
-        return;
-    }
-
-    *null2 = p_null2_odds_from_pmx(fwd, bck, m, k, match_odds, njc_loop);
-}
-
 /// Compute null2 odds directly from a striped posterior matrix `pp`.
 ///
 /// Closer to C `p7_Null2_ByExpectation`: uses the (already-decoded) posterior
@@ -1123,7 +1016,7 @@ pub fn p_null2_odds_from_pmx_reuse(
 /// in alphabet-code order. Output and scratch vectors may initially be empty.
 /// Missing striped DP storage causes an early return without updating output.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn p_null2_odds_from_posteriors_reuse(
+pub(crate) fn p_null2_odds_from_posteriors_reuse(
     pp: &ProbMx,
     k: usize,
     rfv: &[Vec<[f32; 4]>],
@@ -1232,7 +1125,7 @@ pub fn p_null2_odds_from_posteriors_reuse(
 /// the input matrices. The output `null2` contains `k` linear odds ratios
 /// in alphabet-code order. Output and scratch vectors may initially be empty.
 /// Missing striped DP storage causes an early return without updating output.
-pub fn p_null2_odds_from_omx_expectation_reuse(
+pub(crate) fn p_null2_odds_from_omx_expectation_reuse(
     fwd: &ProbMx,
     bck: &ProbMx,
     k: usize,
@@ -1420,122 +1313,7 @@ pub fn p_null2_odds_from_omx_expectation_reuse(
     }
 }
 
-/// Compute null2 odds from an already-built generic posterior matrix `pp`.
-/// Convenience wrapper around `p_null2_odds_from_gmx_reuse`.
-///
-/// `m` counts model nodes; `k` is the number of canonical alphabet symbols.
-/// `match_odds` must contain `k * (m + 1)` linear emission odds, indexed as
-/// `match_odds[x * (m + 1) + node]` for `node = 1..=m`. The output has
-/// `k` canonical-symbol entries in alphabet-code order, each a linear odds
-/// ratio rather than a log correction.
-/// `pp` must contain linear posterior probabilities for a nonempty target,
-/// with `m` matching its model dimension.
-pub fn p_null2_odds_from_gmx(pp: &Gmx, m: usize, k: usize, match_odds: &[f32]) -> Vec<f32> {
-    let mut null2 = Vec::new();
-    let mut exp_m = Vec::new();
-    let mut exp_i = Vec::new();
-    p_null2_odds_from_gmx_reuse(pp, m, k, match_odds, &mut null2, &mut exp_m, &mut exp_i);
-    null2
-}
-
-/// Compute null2 odds from a generic posterior matrix `pp` into caller-owned
-/// `null2`/`exp_m`/`exp_i` buffers.
-///
-/// Accumulates the M and I posteriors with striped indexing (so the result
-/// is bit-identical to the striped paths), then forms the same final
-/// `null2[x] = sum_k exp_m[k] * match_odds[x, k] + insert_total + xfactor`.
-///
-/// `m` counts model nodes; `k` is the number of canonical alphabet symbols.
-/// `match_odds` must contain `k * (m + 1)` linear emission odds, indexed as
-/// `match_odds[x * (m + 1) + node]` for `node = 1..=m`. The output has
-/// `k` canonical-symbol entries in alphabet-code order, each a linear odds
-/// ratio rather than a log correction.
-/// `pp` must contain linear posterior probabilities for a nonempty target,
-/// with `m` matching its model dimension.
-/// Output and scratch vectors may start empty; they are resized as needed.
-pub fn p_null2_odds_from_gmx_reuse(
-    pp: &Gmx,
-    m: usize,
-    k: usize,
-    match_odds: &[f32],
-    null2: &mut Vec<f32>,
-    exp_m: &mut Vec<f32>,
-    exp_i: &mut Vec<f32>,
-) {
-    let ld = pp.l;
-    let q = nqf(m);
-    let pp_w = pp.row_width();
-    let pp_stride = pp_w * P7G_NSCELLS;
-    let ppdp = pp.dp_mem.as_ptr();
-    let ppx = pp.xmx.as_ptr();
-
-    let exp_len = q * 4;
-    exp_m.resize(exp_len, 0.0);
-    exp_i.resize(exp_len, 0.0);
-    exp_m.fill(0.0);
-    exp_i.fill(0.0);
-    let exp_m_ptr = exp_m.as_mut_ptr();
-    let exp_i_ptr = exp_i.as_mut_ptr();
-    let mut exp_n = 0.0_f32;
-    let mut exp_c = 0.0_f32;
-    let mut exp_j = 0.0_f32;
-
-    unsafe {
-        for i in 1..=ld {
-            let prow = i * pp_stride;
-            for qi in 0..q {
-                let ebase = qi * 4;
-                for lane in 0..4 {
-                    let node = 1 + qi + lane * q;
-                    if node <= m {
-                        let pidx = prow + node * P7G_NSCELLS;
-                        *exp_m_ptr.add(ebase + lane) += *ppdp.add(pidx + P7G_M);
-                        if node < m {
-                            *exp_i_ptr.add(ebase + lane) += *ppdp.add(pidx + P7G_I);
-                        }
-                    }
-                }
-            }
-            let xrow = i * P7G_NXCELLS;
-            exp_n += *ppx.add(xrow + P7G_N);
-            exp_j += *ppx.add(xrow + P7G_J);
-            exp_c += *ppx.add(xrow + P7G_C);
-        }
-
-        let norm = 1.0 / ld as f32;
-        for idx in 0..exp_len {
-            *exp_m_ptr.add(idx) *= norm;
-            *exp_i_ptr.add(idx) *= norm;
-        }
-        exp_n *= norm;
-        exp_c *= norm;
-        exp_j *= norm;
-        let xfactor = exp_n + exp_c + exp_j;
-        let mut insert_total = 0.0_f32;
-        for idx in 0..exp_len {
-            insert_total += *exp_i_ptr.add(idx);
-        }
-
-        null2.resize(k, 1.0);
-        let null2_ptr = null2.as_mut_ptr();
-        let odds_ptr = match_odds.as_ptr();
-        for x in 0..k {
-            let mut val = 0.0_f32;
-            for qi in 0..q {
-                let ebase = qi * 4;
-                for lane in 0..4 {
-                    let node = 1 + qi + lane * q;
-                    let odds_idx = x * (m + 1) + node;
-                    if node <= m {
-                        val += *exp_m_ptr.add(ebase + lane) * *odds_ptr.add(odds_idx);
-                    }
-                }
-            }
-            *null2_ptr.add(x) = val + insert_total + xfactor;
-        }
-    }
-}
-
+#[cfg(test)]
 /// Striped fast path for `p_null2_odds_from_pmx`: walks the striped Fwd/Bck
 /// DP rows directly, performing per-row denominator normalization before
 /// accumulating into `exp_m`, `exp_i`, and the special-state expectations.
@@ -1665,141 +1443,6 @@ fn p_null2_odds_from_striped_pmx(
             *null2_ptr.add(x) = val + insert_total + xfactor;
         }
         null2
-    }
-}
-
-/// Reuse-buffer variant of `p_null2_odds_from_striped_pmx`. Outputs are
-/// identical; only differs in that `null2`, `exp_m`, `exp_i` are passed in.
-fn p_null2_odds_from_striped_pmx_reuse(
-    fwd: &ProbMx,
-    bck: &ProbMx,
-    m: usize,
-    k: usize,
-    match_odds: &[f32],
-    njc_loop: [f32; 3],
-    null2: &mut Vec<f32>,
-    exp_m: &mut Vec<f32>,
-    exp_i: &mut Vec<f32>,
-) {
-    let ld = fwd.l;
-    let fdp = fwd.striped_dp.as_ptr().wrapping_add(fwd.striped_dp_offset);
-    let bdp = bck.striped_dp.as_ptr().wrapping_add(bck.striped_dp_offset);
-    let fx = fwd.xmx.as_ptr();
-    let bx = bck.xmx.as_ptr();
-    let fs = fwd.scale.as_ptr();
-    let bs = bck.scale.as_ptr();
-
-    let bck_n0 = unsafe { *bx.add(PXN) };
-    let inv_total = if bck_n0 > 0.0 { 1.0 / bck_n0 } else { 0.0 };
-    let bck_scale0 = unsafe { *bs };
-    let q = fwd.q;
-    let exp_len = q * 4;
-
-    exp_m.resize(exp_len, 0.0);
-    exp_i.resize(exp_len, 0.0);
-    exp_m.fill(0.0);
-    exp_i.fill(0.0);
-    let exp_m_ptr = exp_m.as_mut_ptr();
-    let exp_i_ptr = exp_i.as_mut_ptr();
-    let mut exp_n = 0.0_f32;
-    let mut exp_c = 0.0_f32;
-    let mut exp_j = 0.0_f32;
-
-    unsafe {
-        for i in 1..=ld {
-            let dp_scale = c_expf_to_f32((*fs.add(i) + *bs.add(i) - bck_scale0) as f32) * inv_total;
-            let frow = i * fwd.striped_row_width;
-            let brow = i * bck.striped_row_width;
-
-            let mut denom = 0.0_f32;
-            for qi in 0..q {
-                let fbase = frow + qi * DP_CELLS_PER_K * 4;
-                let bbase = brow + qi * DP_CELLS_PER_K * 4;
-                for lane in 0..4 {
-                    let node = 1 + qi + lane * q;
-                    if node <= m {
-                        denom += *fdp.add(fbase + lane) * *bdp.add(bbase + lane) * dp_scale;
-                        if node < m {
-                            denom +=
-                                *fdp.add(fbase + 8 + lane) * *bdp.add(bbase + 8 + lane) * dp_scale;
-                        }
-                    }
-                }
-            }
-
-            let sp_scale =
-                c_expf_to_f32((*fs.add(i - 1) + *bs.add(i) - bck_scale0) as f32) * inv_total;
-            let pn = *fx.add((i - 1) * NXCELLS + PXN)
-                * *bx.add(i * NXCELLS + PXN)
-                * njc_loop[0]
-                * sp_scale;
-            let pj = *fx.add((i - 1) * NXCELLS + PXJ)
-                * *bx.add(i * NXCELLS + PXJ)
-                * njc_loop[1]
-                * sp_scale;
-            let pc = *fx.add((i - 1) * NXCELLS + PXC)
-                * *bx.add(i * NXCELLS + PXC)
-                * njc_loop[2]
-                * sp_scale;
-            denom += pn + pj + pc;
-
-            if denom > 0.0 {
-                let inv = 1.0 / denom;
-                for qi in 0..q {
-                    let fbase = frow + qi * DP_CELLS_PER_K * 4;
-                    let bbase = brow + qi * DP_CELLS_PER_K * 4;
-                    let ebase = qi * 4;
-                    for lane in 0..4 {
-                        let node = 1 + qi + lane * q;
-                        if node <= m {
-                            *exp_m_ptr.add(ebase + lane) +=
-                                *fdp.add(fbase + lane) * *bdp.add(bbase + lane) * dp_scale * inv;
-                            if node < m {
-                                *exp_i_ptr.add(ebase + lane) += *fdp.add(fbase + 8 + lane)
-                                    * *bdp.add(bbase + 8 + lane)
-                                    * dp_scale
-                                    * inv;
-                            }
-                        }
-                    }
-                }
-                exp_n += pn * inv;
-                exp_j += pj * inv;
-                exp_c += pc * inv;
-            }
-        }
-
-        let norm = 1.0 / ld as f32;
-        for idx in 0..exp_len {
-            *exp_m_ptr.add(idx) *= norm;
-            *exp_i_ptr.add(idx) *= norm;
-        }
-        exp_n *= norm;
-        exp_c *= norm;
-        exp_j *= norm;
-        let xfactor = exp_n + exp_c + exp_j;
-        let mut insert_total = 0.0_f32;
-        for idx in 0..exp_len {
-            insert_total += *exp_i_ptr.add(idx);
-        }
-
-        null2.resize(k, 1.0);
-        let null2_ptr = null2.as_mut_ptr();
-        let odds_ptr = match_odds.as_ptr();
-        for x in 0..k {
-            let mut val = 0.0_f32;
-            for qi in 0..q {
-                let ebase = qi * 4;
-                for lane in 0..4 {
-                    let node = 1 + qi + lane * q;
-                    let odds_idx = x * (m + 1) + node;
-                    if node <= m {
-                        val += *exp_m_ptr.add(ebase + lane) * *odds_ptr.add(odds_idx);
-                    }
-                }
-            }
-            *null2_ptr.add(x) = val + insert_total + xfactor;
-        }
     }
 }
 

@@ -1498,7 +1498,7 @@ mod tests {
         bg.set_length(400);
         let mut gm = Profile::new(hmm.m, &abc);
         profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-        OProfile::convert(&gm)
+        OProfile::convert_unchecked(&gm)
     }
 
     fn write_valid_pressed_set(hmm_path: &Path, hmm: &Hmm) {

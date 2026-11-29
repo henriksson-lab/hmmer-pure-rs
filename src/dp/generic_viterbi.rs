@@ -3,6 +3,7 @@
 
 use crate::alphabet::Dsq;
 use crate::dp::gmx::*;
+use crate::errors::HmmerResult;
 use crate::profile::*;
 
 /// The Viterbi algorithm: maximum-scoring single-path alignment.
@@ -21,7 +22,23 @@ use crate::profile::*;
 /// The active matrix cells are overwritten. The returned score is in natural-log
 /// units; converting a null-corrected score to bits also requires division by
 /// `ln(2)`.
-pub fn g_viterbi(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if `dsq` is shorter than `l + 1`
+/// or holds a residue code outside the alphabet at `1..=l`, or if `gx` is
+/// smaller than `gm.m` by `l`.
+///
+/// [`HmmerError::InvalidArg`]: crate::errors::HmmerError::InvalidArg
+pub fn g_viterbi(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> HmmerResult<f32> {
+    crate::dp::check_seq_args(dsq, l, gm, gx)?;
+    Ok(g_viterbi_unchecked(dsq, l, gm, gx))
+}
+
+/// C: p7_GViterbi (generic_viterbi.c)
+///
+/// [`g_viterbi`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn g_viterbi_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
     let m = gm.m;
     let esc: f32 = if gm.is_local() {
         0.0
@@ -149,7 +166,7 @@ mod tests {
         let l = dsq.len() - 2; // subtract sentinels
 
         let mut gx = Gmx::new(gm.m, l);
-        let sc = g_viterbi(&dsq, l, &gm, &mut gx);
+        let sc = g_viterbi_unchecked(&dsq, l, &gm, &mut gx);
 
         // Score should be positive for a matching sequence
         assert!(

@@ -4,6 +4,7 @@
 #![allow(clippy::doc_lazy_continuation, clippy::needless_range_loop)]
 
 use crate::dp::gmx::*;
+use crate::errors::HmmerResult;
 use crate::profile::*;
 use crate::util::cmath::{c_exp_to_f32, c_expf_to_f32};
 
@@ -22,7 +23,25 @@ use crate::util::cmath::{c_exp_to_f32, c_expf_to_f32};
 /// Allocate `pp` for `gm.m` nodes and `fwd.l` residues before calling. Its active
 /// cells are overwritten with probabilities; the returned normalization score
 /// is in nats.
-pub fn g_decoding(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> f32 {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, or if `fwd`, `bck` or `pp` is
+/// smaller than `gm.m` by `fwd.l`.
+///
+/// [`HmmerError::InvalidArg`]: crate::errors::HmmerError::InvalidArg
+pub fn g_decoding(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> HmmerResult<f32> {
+    crate::dp::check_profile(gm)?;
+    fwd.check_fits(gm.m, fwd.l)?;
+    bck.check_fits(gm.m, fwd.l)?;
+    pp.check_fits(gm.m, fwd.l)?;
+    Ok(g_decoding_unchecked(gm, fwd, bck, pp))
+}
+
+/// C: p7_GDecoding (generic_decoding.c)
+///
+/// [`g_decoding`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn g_decoding_unchecked(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> f32 {
     let l = fwd.l;
     let m = gm.m;
     let overall_sc = fwd.xmx(l, P7G_C) + gm.xsc[P7P_C][P7P_MOVE];
@@ -104,6 +123,7 @@ pub fn g_decoding(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> f32 {
     overall_sc
 }
 
+#[cfg(test)]
 /// Compute per-residue domain occupancy from a posterior probability matrix.
 ///
 /// Returns `mocc[0..=L]` where `mocc[i]` = P(residue `i` is emitted by the
@@ -113,7 +133,7 @@ pub fn g_decoding(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> f32 {
 /// `pp` must contain linear posterior probabilities, as produced by
 /// [`g_decoding`], rather than Forward log scores. Entry 0 of the result is 0;
 /// residues occupy entries `1..=pp.l`.
-pub fn domain_occupancy(pp: &Gmx) -> Vec<f32> {
+pub(crate) fn domain_occupancy(pp: &Gmx) -> Vec<f32> {
     let l = pp.l;
     let m = pp.m;
     let mut mocc = vec![0.0_f32; l + 1];
@@ -142,7 +162,11 @@ pub fn domain_occupancy(pp: &Gmx) -> Vec<f32> {
 /// `fwd` and `bck` must describe the same sequence and the same configured
 /// profile `gm`, with full boundary rows and model columns. Their cells contain
 /// log scores in nats, not already decoded posterior probabilities.
-pub fn domain_decoding(gm: &Profile, fwd: &Gmx, bck: &Gmx) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+pub(crate) fn domain_decoding(
+    gm: &Profile,
+    fwd: &Gmx,
+    bck: &Gmx,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let l = fwd.l;
     let overall_sc = fwd.xmx(l, P7G_C) + gm.xsc[P7P_C][P7P_MOVE];
 
@@ -182,8 +206,8 @@ mod tests {
     use super::*;
     use crate::alphabet::Alphabet;
     use crate::bg::Bg;
-    use crate::dp::generic_backward::g_backward;
-    use crate::dp::generic_fwdback::g_forward;
+    use crate::dp::generic_backward::g_backward_unchecked;
+    use crate::dp::generic_fwdback::g_forward_unchecked;
     use std::path::Path;
 
     #[test]
@@ -206,13 +230,13 @@ mod tests {
         let l = dsq.len() - 2;
 
         let mut gx_fwd = Gmx::new(gm.m, l);
-        g_forward(&dsq, l, &gm, &mut gx_fwd);
+        g_forward_unchecked(&dsq, l, &gm, &mut gx_fwd);
 
         let mut gx_bck = Gmx::new(gm.m, l);
-        g_backward(&dsq, l, &gm, &mut gx_bck);
+        g_backward_unchecked(&dsq, l, &gm, &mut gx_bck);
 
         let mut pp = Gmx::new(gm.m, l);
-        g_decoding(&gm, &gx_fwd, &gx_bck, &mut pp);
+        g_decoding_unchecked(&gm, &gx_fwd, &gx_bck, &mut pp);
 
         // Posterior probabilities should be between 0 and 1
         let mocc = domain_occupancy(&pp);

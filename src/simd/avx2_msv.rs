@@ -249,7 +249,7 @@ mod tests {
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-        let om = crate::simd::oprofile::OProfile::convert(&gm);
+        let om = crate::simd::oprofile::OProfile::convert_unchecked(&gm);
         let om_avx2 = OProfileAvx2::from_oprofile(&om);
         let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
         let l = dsq.len() - 2;
@@ -291,7 +291,7 @@ mod tests {
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-        let om = crate::simd::oprofile::OProfile::convert(&gm);
+        let om = crate::simd::oprofile::OProfile::convert_unchecked(&gm);
         let om_avx2 = OProfileAvx2::from_oprofile(&om);
 
         let dsq = abc.digitize(b"AAAAAAAAAAGGGGGGGGGG");

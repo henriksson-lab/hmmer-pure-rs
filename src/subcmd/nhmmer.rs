@@ -4401,7 +4401,7 @@ mod tests {
         bg.set_filter(hmm.m, &hmm.compo);
         let mut gm = Profile::new(hmm.m, &abc);
         profile::profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert_unchecked(&gm);
         let cfg = LongTargetConfig {
             max_length: 20,
             f1: 0.02,

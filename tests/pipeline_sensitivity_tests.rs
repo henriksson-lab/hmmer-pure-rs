@@ -45,7 +45,7 @@ fn run_pipeline(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<(usize, usize,
     let bg_obj = bg::Bg::new(&abc);
     let mut gm = profile::Profile::new(hmm.m, &abc);
     profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
-    let mut om = simd::oprofile::OProfile::convert(&gm);
+    let mut om = simd::oprofile::OProfile::convert(&gm).unwrap();
     let mut pli = pipeline::Pipeline::new();
     pli.new_model(&gm);
     let mut th = tophits::TopHits::new();
@@ -150,7 +150,7 @@ fn ssv_sensitivity_ecoli_genome() {
     let bg_obj = bg::Bg::new(&abc);
     let mut gm = profile::Profile::new(hmm.m, &abc);
     profile::profile_config(&hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
-    let om = simd::oprofile::OProfile::convert(&gm);
+    let om = simd::oprofile::OProfile::convert(&gm).unwrap();
     let dsq = abc.digitize(&genome);
 
     let windows = unsafe {

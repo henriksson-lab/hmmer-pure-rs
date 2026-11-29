@@ -6,6 +6,7 @@
 //! comparing it to the background model.
 
 use crate::dp::gmx::*;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::profile::Profile;
 use crate::trace::{State, Trace};
 use crate::util::cmath::{c_expf_to_f32, c_logf_to_f32};
@@ -22,7 +23,37 @@ use crate::util::cmath::{c_expf_to_f32, c_logf_to_f32};
 /// `1 <= ienv <= jenv <= pp.l`. `pp` must hold posterior probabilities for
 /// `gm`, not log scores. The result has `gm.abc_k` entries in canonical
 /// alphabet-code order; entries are odds ratios, not logarithms.
-pub fn null2_by_expectation(gm: &Profile, pp: &Gmx, ienv: usize, jenv: usize) -> Vec<f32> {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if the envelope is empty or
+/// outside `1..=pp.l`, or if `pp` is smaller than `gm.m` by `pp.l`.
+pub fn null2_by_expectation(
+    gm: &Profile,
+    pp: &Gmx,
+    ienv: usize,
+    jenv: usize,
+) -> HmmerResult<Vec<f32>> {
+    crate::dp::check_profile(gm)?;
+    if ienv == 0 || ienv > jenv || jenv > pp.l {
+        return Err(HmmerError::InvalidArg(format!(
+            "envelope {ienv}..={jenv} is not within residues 1..={}",
+            pp.l
+        )));
+    }
+    pp.check_fits(gm.m, pp.l)?;
+    Ok(null2_by_expectation_unchecked(gm, pp, ienv, jenv))
+}
+
+/// C: p7_GNull2_ByExpectation (generic_null2.c)
+///
+/// [`null2_by_expectation`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn null2_by_expectation_unchecked(
+    gm: &Profile,
+    pp: &Gmx,
+    ienv: usize,
+    jenv: usize,
+) -> Vec<f32> {
     let m = gm.m;
     let k = gm.abc_k;
     let ld = jenv - ienv + 1;
@@ -88,7 +119,7 @@ pub fn null2_by_expectation(gm: &Profile, pp: &Gmx, ienv: usize, jenv: usize) ->
 /// when a correction for every residue is required.
 pub fn null2_score(null2: &[f32], dsq: &[u8], ienv: usize, jenv: usize) -> f32 {
     let mut score = 0.0_f32;
-    for &sym in dsq.iter().take(jenv + 1).skip(ienv) {
+    for &sym in dsq.iter().take(jenv.saturating_add(1)).skip(ienv) {
         let x = sym as usize;
         if x < null2.len() && null2[x] > 0.0 {
             score += c_logf_to_f32(null2[x]);
@@ -108,7 +139,32 @@ pub fn null2_score(null2: &[f32], dsq: &[u8], ienv: usize, jenv: usize) -> f32 {
 /// `zstart` and `zend` are zero-based indices into the trace, not residue
 /// coordinates; `zend` is clipped to the last trace entry. The returned vector
 /// has `gm.abc_k` entries in canonical alphabet-code order.
-pub fn null2_by_trace(gm: &Profile, tr: &Trace, zstart: usize, zend: usize) -> Vec<f32> {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if `tr` is shorter than `tr.n`,
+/// or if a match or insert state in `zstart..=zend` has a node outside
+/// `0..=gm.m`.
+pub fn null2_by_trace(
+    gm: &Profile,
+    tr: &Trace,
+    zstart: usize,
+    zend: usize,
+) -> HmmerResult<Vec<f32>> {
+    crate::dp::check_profile(gm)?;
+    check_trace_nodes(gm.m, tr, zstart, zend)?;
+    Ok(null2_by_trace_unchecked(gm, tr, zstart, zend))
+}
+
+/// C: p7_GNull2_ByTrace (generic_null2.c)
+///
+/// [`null2_by_trace`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn null2_by_trace_unchecked(
+    gm: &Profile,
+    tr: &Trace,
+    zstart: usize,
+    zend: usize,
+) -> Vec<f32> {
     let m = gm.m;
     let k = gm.abc_k;
     let mut exp_m = vec![0.0_f32; m + 1];
@@ -118,7 +174,7 @@ pub fn null2_by_trace(gm: &Profile, tr: &Trace, zstart: usize, zend: usize) -> V
     let mut exp_j = 0.0_f32;
     let mut ld = 0usize;
 
-    for z in zstart..=zend.min(tr.n.saturating_sub(1)) {
+    for z in zstart..zend.saturating_add(1).min(tr.n) {
         match tr.st[z] {
             State::M => {
                 ld += 1;
@@ -171,14 +227,38 @@ pub fn null2_by_trace(gm: &Profile, tr: &Trace, zstart: usize, zend: usize) -> V
     null2
 }
 
+/// C: none (Rust-only)
+///
+/// Check that `tr` holds `tr.n` states and that every match or insert state
+/// [`null2_by_trace`] tallies (in `zstart..=zend`) names a node in `0..=m`.
+fn check_trace_nodes(m: usize, tr: &Trace, zstart: usize, zend: usize) -> HmmerResult<()> {
+    if tr.st.len() < tr.n || tr.k.len() < tr.n {
+        return Err(HmmerError::InvalidArg(
+            "trace is shorter than its state count".into(),
+        ));
+    }
+    let end = zend.saturating_add(1).min(tr.n);
+    if zstart < end
+        && tr.st[zstart..end]
+            .iter()
+            .zip(&tr.k[zstart..end])
+            .any(|(st, &k)| matches!(st, State::M | State::I) && k > m)
+    {
+        return Err(HmmerError::InvalidArg(
+            "trace has a model node outside the profile".into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::alphabet::Alphabet;
     use crate::bg::Bg;
-    use crate::dp::generic_backward::g_backward;
-    use crate::dp::generic_decoding::g_decoding;
-    use crate::dp::generic_fwdback::g_forward;
+    use crate::dp::generic_backward::g_backward_unchecked;
+    use crate::dp::generic_decoding::g_decoding_unchecked;
+    use crate::dp::generic_fwdback::g_forward_unchecked;
     use crate::dp::gmx::Gmx;
     use crate::profile::{profile_config, reconfig_unihit, P7_LOCAL};
     use std::path::Path;
@@ -204,13 +284,13 @@ mod tests {
         let l = dsq.len() - 2;
 
         let mut gx_fwd = Gmx::new(gm.m, l);
-        g_forward(&dsq, l, &gm, &mut gx_fwd);
+        g_forward_unchecked(&dsq, l, &gm, &mut gx_fwd);
         let mut gx_bck = Gmx::new(gm.m, l);
-        g_backward(&dsq, l, &gm, &mut gx_bck);
+        g_backward_unchecked(&dsq, l, &gm, &mut gx_bck);
         let mut pp = Gmx::new(gm.m, l);
-        g_decoding(&gm, &gx_fwd, &gx_bck, &mut pp);
+        g_decoding_unchecked(&gm, &gx_fwd, &gx_bck, &mut pp);
 
-        let null2 = null2_by_expectation(&gm, &pp, 1, l);
+        let null2 = null2_by_expectation_unchecked(&gm, &pp, 1, l);
 
         // Null2 odds ratios should be positive and near 1.0
         for (x, &odds) in null2.iter().enumerate().take(abc.k) {
@@ -246,18 +326,18 @@ mod tests {
 
         // Generic null2
         let mut gx_fwd = Gmx::new(gm.m, l);
-        g_forward(&dsq, l, &gm, &mut gx_fwd);
+        g_forward_unchecked(&dsq, l, &gm, &mut gx_fwd);
         let mut gx_bck = Gmx::new(gm.m, l);
-        g_backward(&dsq, l, &gm, &mut gx_bck);
+        g_backward_unchecked(&dsq, l, &gm, &mut gx_bck);
         let mut pp = Gmx::new(gm.m, l);
-        g_decoding(&gm, &gx_fwd, &gx_bck, &mut pp);
-        let gen_null2 = null2_by_expectation(&gm, &pp, 1, l);
+        g_decoding_unchecked(&gm, &gx_fwd, &gx_bck, &mut pp);
+        let gen_null2 = null2_by_expectation_unchecked(&gm, &pp, 1, l);
         let gen_correction = null2_score(&gen_null2, &dsq, 1, l);
 
         // SIMD null2
         use crate::simd::oprofile::{OProfile, P7O_C, P7O_J, P7O_LOOP, P7O_N};
         use crate::simd::probmx::{p_null2_from_pmx, ProbMx};
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert_unchecked(&gm);
         let mut fwd_pmx = ProbMx::new_full(gm.m, l).unwrap();
         let fwd_sc =
             unsafe { crate::simd::fwd_filter::forward_parser_pmx(&dsq, l, &om, &mut fwd_pmx) };

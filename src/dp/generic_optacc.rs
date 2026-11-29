@@ -2,6 +2,7 @@
 //! Port of generic_optacc.c — finds alignment maximizing expected correct positions.
 
 use crate::dp::gmx::*;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::profile::*;
 use crate::trace::{State, Trace};
 
@@ -10,7 +11,7 @@ use crate::trace::{State, Trace};
 /// Each `tdelta` is 1.0 for a finite transition and a tiny positive (`MIN_POSITIVE`)
 /// for `-INFINITY`, used to multiplicatively suppress impossible paths while
 /// keeping the recursion in probability space.
-pub struct OptAccTDelta {
+pub(crate) struct OptAccTDelta {
     td: Vec<[f32; P7P_NTRANS]>,
     x_n_loop: f32,
     x_n_move: f32,
@@ -27,7 +28,7 @@ impl OptAccTDelta {
     ///
     /// Recompute these factors if `gm` transitions or alignment mode change;
     /// reusing factors from another profile can change the allowed alignments.
-    pub fn from_profile(gm: &Profile) -> Self {
+    pub(crate) fn from_profile(gm: &Profile) -> Self {
         let mut td = vec![[0.0_f32; P7P_NTRANS]; gm.m + 1];
         for (k, row) in td.iter_mut().enumerate().take(gm.m + 1) {
             for (s, cell) in row.iter_mut().enumerate().take(P7P_NTRANS) {
@@ -61,7 +62,22 @@ impl OptAccTDelta {
 /// `gm.m` nodes and `pp.l` residues before calling; this routine overwrites
 /// its active cells without growing it. The result is an expected residue
 /// count, not a log score or a score in bits.
-pub fn g_optimal_accuracy(gm: &Profile, pp: &Gmx, ox: &mut Gmx) -> f32 {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, or if `pp` or `ox` is smaller
+/// than `gm.m` by `pp.l`.
+pub fn g_optimal_accuracy(gm: &Profile, pp: &Gmx, ox: &mut Gmx) -> HmmerResult<f32> {
+    crate::dp::check_profile(gm)?;
+    pp.check_fits(gm.m, pp.l)?;
+    ox.check_fits(gm.m, pp.l)?;
+    Ok(g_optimal_accuracy_unchecked(gm, pp, ox))
+}
+
+/// C: p7_GOptimalAccuracy (generic_optacc.c)
+///
+/// [`g_optimal_accuracy`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn g_optimal_accuracy_unchecked(gm: &Profile, pp: &Gmx, ox: &mut Gmx) -> f32 {
     let deltas = OptAccTDelta::from_profile(gm);
     g_optimal_accuracy_with_deltas(gm, pp, ox, &deltas)
 }
@@ -74,7 +90,7 @@ pub fn g_optimal_accuracy(gm: &Profile, pp: &Gmx, ox: &mut Gmx) -> f32 {
 /// its active cells without growing it. The result is an expected residue
 /// count, not a log score or a score in bits.
 /// `deltas` must have been constructed from the current configuration of `gm`.
-pub fn g_optimal_accuracy_with_deltas(
+pub(crate) fn g_optimal_accuracy_with_deltas(
     gm: &Profile,
     pp: &Gmx,
     ox: &mut Gmx,
@@ -227,7 +243,24 @@ pub fn g_optimal_accuracy_with_deltas(
 /// Use the same `gm` and posterior matrix `pp` that produced `ox` through
 /// [`g_optimal_accuracy`]. Model-node and emitted-residue coordinates in the
 /// returned trace are 1-based; its posterior annotations are probabilities.
-pub fn g_oa_trace(gm: &Profile, pp: &Gmx, ox: &Gmx) -> Trace {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if `pp` or `ox` is smaller than
+/// `gm.m` by `ox.l`, or if `ox` does not hold a traceable OA matrix.
+pub fn g_oa_trace(gm: &Profile, pp: &Gmx, ox: &Gmx) -> HmmerResult<Trace> {
+    crate::dp::check_profile(gm)?;
+    pp.check_fits(gm.m, ox.l)?;
+    ox.check_fits(gm.m, ox.l)?;
+    g_oa_trace_unchecked(gm, pp, ox)
+}
+
+/// C: p7_GOATrace (generic_optacc.c)
+///
+/// [`g_oa_trace`] without its matrix-size checks, for callers that sized
+/// the matrices themselves. A path that would step outside the matrix (only
+/// possible for an `ox` that OA did not fill) is reported as an error.
+pub(crate) fn g_oa_trace_unchecked(gm: &Profile, pp: &Gmx, ox: &Gmx) -> HmmerResult<Trace> {
+    let bad = || HmmerError::InvalidArg("OA matrix has no valid traceback".into());
     let mut tr = Trace::new();
     let mut i = ox.l;
     let mut k = 0usize;
@@ -239,22 +272,32 @@ pub fn g_oa_trace(gm: &Profile, pp: &Gmx, ox: &Gmx) -> Trace {
     while sprv != State::S {
         let scur = match sprv {
             State::M => {
+                if i == 0 || k == 0 {
+                    return Err(bad());
+                }
                 let s = select_m(gm, ox, i, k);
                 k -= 1;
                 i -= 1;
                 s
             }
             State::D => {
+                if k == 0 {
+                    return Err(bad());
+                }
                 let s = select_d(gm, ox, i, k);
                 k -= 1;
                 s
             }
             State::I => {
+                if i == 0 {
+                    return Err(bad());
+                }
                 let s = select_i(gm, ox, i, k);
                 i -= 1;
                 s
             }
             State::N => select_n(i),
+            State::C | State::J if i == 0 => return Err(bad()),
             State::C => select_c(gm, pp, ox, i),
             State::J => select_j(gm, pp, ox, i),
             State::E => select_e(gm, ox, i, &mut k),
@@ -266,7 +309,7 @@ pub fn g_oa_trace(gm: &Profile, pp: &Gmx, ox: &Gmx) -> Trace {
         tr.append_with_pp(scur, k, i, postprob);
 
         if matches!(scur, State::N | State::J | State::C) && scur == sprv {
-            i -= 1;
+            i = i.checked_sub(1).ok_or_else(bad)?;
         }
         sprv = scur;
     }
@@ -274,7 +317,7 @@ pub fn g_oa_trace(gm: &Profile, pp: &Gmx, ox: &Gmx) -> Trace {
     tr.st.reverse();
     tr.k.reverse();
     tr.i.reverse();
-    tr
+    Ok(tr)
 }
 
 /// Map a log-space transition score to its OA multiplicative delta:
@@ -438,7 +481,7 @@ fn argmax_first(values: &[f32]) -> usize {
 /// `scur` is the current trace state and `sprv` the preceding state. `i` is
 /// a 1-based residue coordinate and `k` a 1-based model-node coordinate for
 /// M/I states. `pp` must hold linear posterior probabilities.
-pub fn get_postprob(pp: &Gmx, scur: State, sprv: State, k: usize, i: usize) -> f32 {
+pub(crate) fn get_postprob(pp: &Gmx, scur: State, sprv: State, k: usize, i: usize) -> f32 {
     match scur {
         State::M => pp.mmx(i, k),
         State::I => pp.imx(i, k),

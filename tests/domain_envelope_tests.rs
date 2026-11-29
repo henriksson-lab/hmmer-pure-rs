@@ -60,7 +60,7 @@ fn run_p7_pipeline_full(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<Domain
     let mut gm = profile::Profile::new(hmm.m, &abc);
     profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
 
-    let mut om = simd::oprofile::OProfile::convert(&gm);
+    let mut om = simd::oprofile::OProfile::convert(&gm).unwrap();
 
     let mut pli = pipeline::Pipeline::new();
     pli.new_model(&gm);
@@ -96,7 +96,7 @@ fn run_p7_pipeline(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<(usize, usi
     let mut gm = profile::Profile::new(hmm.m, &abc);
     profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
 
-    let mut om = simd::oprofile::OProfile::convert(&gm);
+    let mut om = simd::oprofile::OProfile::convert(&gm).unwrap();
 
     let mut pli = pipeline::Pipeline::new();
     pli.new_model(&gm);

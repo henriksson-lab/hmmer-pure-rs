@@ -298,7 +298,7 @@ impl Profile {
     /// Returns a natural-log score (nats). `k` is a model table index; `s` must
     /// be a `P7P_*` transition index below [`P7P_NTRANS`]. For B→Mk entry,
     /// use `k - 1` with [`P7P_BM`]. Panics if the flattened index is out of bounds.
-    pub fn tsc(&self, k: usize, s: usize) -> f32 {
+    pub(crate) fn tsc(&self, k: usize, s: usize) -> f32 {
         self.tsc[k * P7P_NTRANS + s]
     }
 
@@ -308,7 +308,7 @@ impl Profile {
     /// `val` is in nats; use negative infinity for an impossible transition.
     /// `k` and `s` use the indexing described by [`Self::tsc`]. Panics if the
     /// flattened index is outside the allocated transition table.
-    pub fn set_tsc(&mut self, k: usize, s: usize, val: f32) {
+    pub(crate) fn set_tsc(&mut self, k: usize, s: usize, val: f32) {
         self.tsc[k * P7P_NTRANS + s] = val;
     }
 
@@ -319,7 +319,7 @@ impl Profile {
     /// code from the profile's alphabet, below `self.abc_kp`. Returns a score
     /// in nats, with negative infinity for an impossible emission. Panics if
     /// an index exceeds the allocated score tables.
-    pub fn msc(&self, k: usize, x: usize) -> f32 {
+    pub(crate) fn msc(&self, k: usize, x: usize) -> f32 {
         self.rsc[x][k * P7P_NR + P7P_MSC]
     }
 
@@ -330,7 +330,7 @@ impl Profile {
     /// code from the profile's alphabet, below `self.abc_kp`. Returns a score
     /// in nats, with negative infinity for an impossible emission. Panics if
     /// an index exceeds the allocated score tables.
-    pub fn isc(&self, k: usize, x: usize) -> f32 {
+    pub(crate) fn isc(&self, k: usize, x: usize) -> f32 {
         self.rsc[x][k * P7P_NR + P7P_ISC]
     }
 

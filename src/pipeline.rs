@@ -914,13 +914,13 @@ impl Pipeline {
                     };
                 } else {
                     let mut gx = Gmx::new(gm.m, l);
-                    usc = crate::dp::generic_msv::g_msv(&sq.dsq, l, gm, &mut gx, 2.0);
+                    usc = crate::dp::generic_msv::g_msv_unchecked(&sq.dsq, l, gm, &mut gx, 2.0);
                 }
             }
             #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             {
                 let mut gx = Gmx::new(gm.m, l);
-                usc = crate::dp::generic_msv::g_msv(&sq.dsq, l, gm, &mut gx, 2.0);
+                usc = crate::dp::generic_msv::g_msv_unchecked(&sq.dsq, l, gm, &mut gx, 2.0);
             }
             if usc != f32::INFINITY {
                 let msv_pval = msv_pvalue(usc, null_sc, &self.evparam);
@@ -1013,13 +1013,16 @@ impl Pipeline {
                         };
                     } else {
                         let mut gx = Gmx::new(gm.m, l);
-                        vit_sc = crate::dp::generic_viterbi::g_viterbi(&sq.dsq, l, gm, &mut gx);
+                        vit_sc = crate::dp::generic_viterbi::g_viterbi_unchecked(
+                            &sq.dsq, l, gm, &mut gx,
+                        );
                     }
                 }
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 {
                     let mut gx = Gmx::new(gm.m, l);
-                    vit_sc = crate::dp::generic_viterbi::g_viterbi(&sq.dsq, l, gm, &mut gx);
+                    vit_sc =
+                        crate::dp::generic_viterbi::g_viterbi_unchecked(&sq.dsq, l, gm, &mut gx);
                 }
                 #[cfg(feature = "tracehash")]
                 {
@@ -1101,13 +1104,13 @@ impl Pipeline {
                 fwd_pmx_for_domains = Some(&self.fwd_pmx);
             } else {
                 let mut gx = Gmx::new(gm.m, l);
-                fwd_sc = crate::dp::generic_fwdback::g_forward(&sq.dsq, l, gm, &mut gx);
+                fwd_sc = crate::dp::generic_fwdback::g_forward_unchecked(&sq.dsq, l, gm, &mut gx);
             }
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             let mut gx = Gmx::new(gm.m, l);
-            fwd_sc = crate::dp::generic_fwdback::g_forward(&sq.dsq, l, gm, &mut gx);
+            fwd_sc = crate::dp::generic_fwdback::g_forward_unchecked(&sq.dsq, l, gm, &mut gx);
         }
 
         let fwd_pval = forward_pvalue(fwd_sc, filtersc, &self.evparam);
@@ -1549,7 +1552,7 @@ mod tests {
         let mut bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
-        let mut om = OProfile::convert(&gm);
+        let mut om = OProfile::convert_unchecked(&gm);
 
         let mut pli = Pipeline::new();
         pli.new_model(&gm);

@@ -40,8 +40,7 @@ under "Behaviour changes" below; those are fixes towards C.
     `Alphabet::dna/rna/amino` stay infallible;
   - `profile::profile_config` and `Pipeline::run`/`run_cloned`;
   - `ProbMx::new`, `new_full`, `resize_parser` and `resize_full` (size
-    overflow), plus new infallible `ProbMx::empty`, `empty_full` and
-    `resize_full_like`;
+    overflow), plus new infallible `ProbMx::empty` and `empty_full`;
   - `included_alignment` on `TopHits` and the search results, now
     `HmmerResult<Option<Msa>>`;
   - `builder::tracealigned_post_msa_rows` and
@@ -50,6 +49,42 @@ under "Behaviour changes" below; those are fixes towards C.
 
   `ScoreMatrix::blosum62()` and `dna1()` return
   `Result<_, ScoreMatrixError>`.
+- **Low-level kernels check their arguments.** The generic DP routines
+  validate lengths, residue codes, the profile's `m` against its tables and
+  the matrix sizes once on entry, and return `HmmerResult` (inner loops are
+  unchanged):
+  - `g_msv`, `g_viterbi`, `g_forward`, `g_backward`, `g_hybrid`,
+    `g_decoding`, `g_optimal_accuracy` return `HmmerResult<f32>`;
+    `g_oa_trace` returns `HmmerResult<Trace>`;
+  - `null2_by_expectation` and `null2_by_trace` return
+    `HmmerResult<Vec<f32>>`;
+  - `OProfile::convert` returns `HmmerResult<OProfile>`;
+  - `Gmx::new`, `grow_to`, `grow_to_zeroed` and the cell accessors
+    (`mmx`, `set_mmx`, ...) are crate-private: use the new `Gmx::try_new`,
+    `Gmx::try_grow_to`, and the checked getters `Gmx::cell` and
+    `Gmx::special` (which return `Option<f32>`);
+  - `Profile::tsc`, `set_tsc`, `msc` and `isc` are crate-private; read the
+    public `tsc`/`rsc` tables instead.
+
+  These became infallible: `vectorops::d_copy`, `f_copy`, `i_copy` and
+  `i_reverse` copy only the shared prefix of mismatched slices;
+  `MersenneTwister::roll` clamps `n` to `1..=u32::MAX` (`roll(0)` returns
+  0); `sample_discrete` returns 0 for an empty slice; `null2_score` accepts
+  any envelope.
+
+  Internal helpers left the public API: `domain_decoding`,
+  `domain_occupancy`, `OptAccTDelta`, `g_optimal_accuracy_with_deltas`,
+  `get_postprob`, `g_stochastic_trace`, `stochastic_trace_pmx*`, the
+  `ProbMx` cell accessors and row helpers, `resize_full_like`, the `p_*`
+  decoding/null2 functions and `match_odds_from_rsc` in `simd::probmx`,
+  `OProfile::get_fwd_emissions` and `update_fwd_emission_scores`, the safe
+  helpers in `simd::ssv_longtarget` (`get_ssv_score_array`,
+  `compute_prefix_suffix_lengths*`, `p7_pli_extend_and_merge_windows`,
+  `split_long_windows`), `random::esl_rand64_deal`, and the modules
+  `simd::{msv_filter, vit_filter, ssv_filter, optacc, fm_ssv, avx2_*,
+  neon_*}`. The `unsafe` parsers in `simd::fwd_filter`, `simd::bck_filter`
+  and `simd::ssv_longtarget::p7_ssv_filter_longtarget` stay public with
+  documented preconditions.
 - **Report writers return `io::Result`.** They no longer panic on write
   errors.
 - **New option fields.** `NucleotideSearchOptions` has new fields

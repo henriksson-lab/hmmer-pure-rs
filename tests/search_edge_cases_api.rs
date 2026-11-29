@@ -292,7 +292,7 @@ mod low_level {
         bg.set_filter(hmm.m, &hmm.compo);
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert(&gm).unwrap();
         Parts {
             hmm: hmm.clone(),
             bg,

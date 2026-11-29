@@ -834,7 +834,7 @@ mod tests {
     use super::*;
     use crate::alphabet::Alphabet;
     use crate::bg::Bg;
-    use crate::dp::generic_viterbi::g_viterbi;
+    use crate::dp::generic_viterbi::g_viterbi_unchecked;
     use crate::dp::gmx::Gmx;
     use std::path::Path;
 
@@ -860,7 +860,7 @@ mod tests {
         let l = dsq.len() - 2;
 
         let mut gx = Gmx::new(gm.m, l);
-        g_viterbi(&dsq, l, &gm, &mut gx);
+        g_viterbi_unchecked(&dsq, l, &gm, &mut gx);
 
         let tr = g_trace(&dsq, l, &gm, &gx);
         assert!(tr.n > 0, "Trace should be non-empty");
@@ -899,7 +899,7 @@ mod tests {
         let l = dsq.len() - 2;
 
         let mut gx = Gmx::new(gm.m, l);
-        g_viterbi(&dsq, l, &gm, &mut gx);
+        g_viterbi_unchecked(&dsq, l, &gm, &mut gx);
 
         let tr = g_trace(&dsq, l, &gm, &gx);
         let ad = alignment_display(&tr, &dsq, &hmm, &abc);

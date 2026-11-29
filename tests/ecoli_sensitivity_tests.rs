@@ -74,7 +74,7 @@ fn ssv_finds_high_scoring_ecoli_trnas() {
         hmmer_pure_rs::profile::P7_LOCAL,
     )
     .unwrap();
-    let om = hmmer_pure_rs::simd::oprofile::OProfile::convert(&gm);
+    let om = hmmer_pure_rs::simd::oprofile::OProfile::convert(&gm).unwrap();
 
     let dsq = abc.digitize(&seq);
     let max_length = (hmm.m * 4) as i32;

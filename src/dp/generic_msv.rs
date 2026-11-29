@@ -5,6 +5,7 @@
 
 use crate::alphabet::Dsq;
 use crate::dp::gmx::*;
+use crate::errors::HmmerResult;
 use crate::profile::Profile;
 use crate::util::cmath::c_logf_to_f32;
 
@@ -28,7 +29,23 @@ use crate::util::cmath::c_logf_to_f32;
 ///
 /// `nu` must be at least 1: it determines the mean number of ungapped hits,
 /// with 1 disabling the transition to another hit.
-pub fn g_msv(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx, nu: f32) -> f32 {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if `dsq` is shorter than `l + 1`
+/// or holds a residue code outside the alphabet at `1..=l`, or if `gx` is
+/// smaller than `gm.m` by `l`.
+///
+/// [`HmmerError::InvalidArg`]: crate::errors::HmmerError::InvalidArg
+pub fn g_msv(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx, nu: f32) -> HmmerResult<f32> {
+    crate::dp::check_seq_args(dsq, l, gm, gx)?;
+    Ok(g_msv_unchecked(dsq, l, gm, gx, nu))
+}
+
+/// C: p7_GMSV (generic_msv.c)
+///
+/// [`g_msv`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn g_msv_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx, nu: f32) -> f32 {
     let m = gm.m;
     let tloop = c_logf_to_f32(l as f32 / (l as f32 + 3.0));
     let tmove = c_logf_to_f32(3.0_f32 / (l as f32 + 3.0));
@@ -109,7 +126,7 @@ mod tests {
         let l = dsq.len() - 2;
 
         let mut gx = Gmx::new(gm.m, l);
-        let sc = g_msv(&dsq, l, &gm, &mut gx, 2.0);
+        let sc = g_msv_unchecked(&dsq, l, &gm, &mut gx, 2.0);
 
         assert!(sc > 0.0, "MSV score {} should be positive", sc);
     }

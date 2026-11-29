@@ -318,7 +318,7 @@ mod tests {
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
 
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert_unchecked(&gm);
         let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWY");
 
         let result = unsafe { p7_msv_filter(&dsq, 20, &om) };

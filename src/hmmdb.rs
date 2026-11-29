@@ -82,7 +82,7 @@ impl HmmDatabase {
             .map(|hmm| {
                 let mut gm = Profile::new(hmm.m, &abc);
                 profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL)?;
-                Ok(OProfile::convert(&gm))
+                OProfile::convert(&gm)
             })
             .collect::<HmmerResult<_>>()?;
         Ok(Self { hmms, profiles })

@@ -33,10 +33,10 @@ use crate::sequence::Sequence;
 use crate::trace::State;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::{
-    dp::generic_backward::g_backward,
-    dp::generic_decoding::g_decoding,
-    dp::generic_fwdback::g_forward,
-    dp::generic_optacc::{g_oa_trace, g_optimal_accuracy},
+    dp::generic_backward::g_backward_unchecked,
+    dp::generic_decoding::g_decoding_unchecked,
+    dp::generic_fwdback::g_forward_unchecked,
+    dp::generic_optacc::{g_oa_trace_unchecked, g_optimal_accuracy_unchecked},
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::{
@@ -153,7 +153,7 @@ fn align_traces_optimized(
 ) -> HmmerResult<Vec<AlignedTrace>> {
     let mut gm = Profile::new(hmm.m, abc);
     profile::profile_config(hmm, bg, &mut gm, 100, P7_UNILOCAL)?;
-    let mut om = OProfile::convert(&gm);
+    let mut om = OProfile::convert_unchecked(&gm);
     let mut fwd = ProbMx::new_full(hmm.m, 0)?;
     let mut bck = ProbMx::new_full(hmm.m, 0)?;
     let mut pp = ProbMx::new_full(hmm.m, 0)?;
@@ -222,11 +222,11 @@ fn align_traces_generic(
         pp.grow_to(hmm.m, sq.n);
         oa.grow_to(hmm.m, sq.n);
 
-        g_forward(&sq.dsq, sq.n, &gm, &mut fwd);
-        g_backward(&sq.dsq, sq.n, &gm, &mut bck);
-        g_decoding(&gm, &fwd, &bck, &mut pp);
-        g_optimal_accuracy(&gm, &pp, &mut oa);
-        let tr = g_oa_trace(&gm, &pp, &oa);
+        g_forward_unchecked(&sq.dsq, sq.n, &gm, &mut fwd);
+        g_backward_unchecked(&sq.dsq, sq.n, &gm, &mut bck);
+        g_decoding_unchecked(&gm, &fwd, &bck, &mut pp);
+        g_optimal_accuracy_unchecked(&gm, &pp, &mut oa);
+        let tr = g_oa_trace_unchecked(&gm, &pp, &oa)?;
         let pp_z = trace_posteriors(&tr, &pp);
         out.push((tr, pp_z));
     }

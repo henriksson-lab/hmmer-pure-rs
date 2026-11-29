@@ -761,6 +761,7 @@ pub fn fm_merge_seeds(seeds: &mut Vec<FmDiag>, fm_n: i64, m: i32, ssv_length: i3
     seeds.truncate(write_pos);
 }
 
+#[cfg(test)]
 /// Faithful port of C `FM_extendSeed`: extend the seed in both directions
 /// within a bounded window and keep the best-scoring sub-diagonal.
 ///

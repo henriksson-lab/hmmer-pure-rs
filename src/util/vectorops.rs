@@ -160,40 +160,48 @@ pub fn i_argmax(vec: &[i32]) -> usize {
 
 // ===== Copy =====
 
-/// Copy `src` into `dst[..src.len()]`. Port of `esl_vec_DCopy`.
+/// Copy `src` into the start of `dst`. Port of `esl_vec_DCopy`.
 ///
-/// Panics if `dst.len() < src.len()`. Entries beyond the copied prefix
-/// of a longer destination remain unchanged.
+/// Only the shared prefix of the two slices is copied: entries beyond it
+/// in a longer destination remain unchanged, and extra source entries are
+/// ignored.
 pub fn d_copy(src: &[f64], dst: &mut [f64]) {
-    dst[..src.len()].copy_from_slice(src);
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
 }
 
-/// Copy `src` into `dst[..src.len()]`. Port of `esl_vec_FCopy`.
+/// Copy `src` into the start of `dst`. Port of `esl_vec_FCopy`.
 ///
-/// Panics if `dst.len() < src.len()`. Entries beyond the copied prefix
-/// of a longer destination remain unchanged.
+/// Only the shared prefix of the two slices is copied: entries beyond it
+/// in a longer destination remain unchanged, and extra source entries are
+/// ignored.
 pub fn f_copy(src: &[f32], dst: &mut [f32]) {
-    dst[..src.len()].copy_from_slice(src);
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
 }
 
-/// Copy `src` into `dst[..src.len()]`. Port of `esl_vec_ICopy`.
+/// Copy `src` into the start of `dst`. Port of `esl_vec_ICopy`.
 ///
-/// Panics if `dst.len() < src.len()`. Entries beyond the copied prefix
-/// of a longer destination remain unchanged.
+/// Only the shared prefix of the two slices is copied: entries beyond it
+/// in a longer destination remain unchanged, and extra source entries are
+/// ignored.
 pub fn i_copy(src: &[i32], dst: &mut [i32]) {
-    dst[..src.len()].copy_from_slice(src);
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
 }
 
 // ===== Reverse =====
 
 /// Write the elements of `vec` into `rev` in reversed order.
 ///
-/// Caller must size `rev` for at least `vec.len()`. Unlike the C version,
-/// this signature requires distinct buffers (no in-place reverse).
+/// `rev[j] = vec[vec.len() - 1 - j]` for every `j` below both lengths: a
+/// shorter `rev` receives the tail of `vec` reversed, and entries of a longer
+/// `rev` past `vec.len()` remain unchanged. Unlike the C version, this
+/// signature requires distinct buffers (no in-place reverse).
 /// Port of `esl_vec_IReverse`.
 pub fn i_reverse(vec: &[i32], rev: &mut [i32]) {
-    for (i, &v) in vec.iter().enumerate() {
-        rev[vec.len() - 1 - i] = v;
+    for (r, &v) in rev.iter_mut().zip(vec.iter().rev()) {
+        *r = v;
     }
 }
 

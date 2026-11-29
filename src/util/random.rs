@@ -84,7 +84,7 @@ impl Mt19937 {
                 return i;
             }
         }
-        p.len() - 1
+        p.len().saturating_sub(1)
     }
 
     ///
@@ -136,9 +136,10 @@ impl MersenneTwister {
     /// Sample an index from a normalized discrete distribution `p[0..n-1]`.
     ///
     /// Returns the index `i` selected with probability `p[i]`. Caller must
-    /// pass nonnegative weights with sum near one (checked by a debug
-    /// assertion). Weights are renormalized during sampling. An empty
-    /// slice is invalid. Port of Easel `esl_rnd_FChoose`.
+    /// pass nonnegative weights with sum near one; they are renormalized
+    /// during sampling. Weights that never reach the roll (an empty slice,
+    /// all zeros, or NaN) select the last index, or 0 for an empty slice.
+    /// Port of Easel `esl_rnd_FChoose`.
     pub fn sample_discrete(&mut self, p: &[f32]) -> usize {
         // Mirror Easel `esl_rnd_FChoose` exactly. Computing in double
         // precision is important: casting `roll` to f32 would give a [0,1]
@@ -150,7 +151,6 @@ impl MersenneTwister {
         for &pi in p.iter() {
             norm += pi as f64;
         }
-        debug_assert!(norm > 0.99 && norm < 1.01);
 
         let mut sum = 0.0_f64;
         for (i, &pi) in p.iter().enumerate() {
@@ -161,8 +161,8 @@ impl MersenneTwister {
         }
         // C reaches `esl_fatal("unreached code...")` here; in practice the
         // loop always returns. Fall back to the last index to keep a total
-        // function for callers.
-        p.len() - 1
+        // function for callers (0 for an empty slice).
+        p.len().saturating_sub(1)
     }
 
     /// Sample a digital residue (0..K-1) drawn from background frequencies.
@@ -184,11 +184,11 @@ impl MersenneTwister {
     /// is the raw u32 comparison `u >= n` (with `n` treated as a u32), so the
     /// RNG stream is consumed identically to the reference.
     ///
-    /// `n` must be in `1..=u32::MAX`; zero panics and larger values cannot
-    /// be represented by this generator's 32-bit rejection bound.
+    /// `n` is clamped to `1..=u32::MAX`, the range this generator's 32-bit
+    /// rejection bound can represent: `roll(0)` returns 0 like `roll(1)`,
+    /// and larger `n` draw from `0..u32::MAX`.
     pub fn roll(&mut self, n: usize) -> usize {
-        assert!(n > 0);
-        let n = n as u32;
+        let n = u32::try_from(n).unwrap_or(u32::MAX).max(1);
         let factor = u32::MAX / n;
         loop {
             let u = self.next_u32() / factor;
@@ -342,8 +342,12 @@ impl Rand64 {
 ///
 /// `m_in` is the number of selections and `n_in` the population size;
 /// require `0 <= m_in <= n_in`. The population is `0..n_in` (upper bound
-/// excluded). The call advances `rng` and returns exactly `m_in` indices.
-pub fn esl_rand64_deal(rng: &mut Rand64, m_in: i64, n_in: i64) -> Vec<i64> {
+/// excluded). The call advances `rng` and returns exactly `m_in` indices;
+/// arguments outside that range return an empty vector without drawing.
+pub(crate) fn esl_rand64_deal(rng: &mut Rand64, m_in: i64, n_in: i64) -> Vec<i64> {
+    if m_in <= 0 || m_in > n_in {
+        return Vec::new();
+    }
     let mut m = m_in;
     let mut n = n_in;
     let mut deal = vec![0i64; m_in as usize];

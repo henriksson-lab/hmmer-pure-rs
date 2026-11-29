@@ -15,28 +15,6 @@ use crate::simd::oprofile::*;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::probmx::{ProbMx, PXB, PXC, PXE, PXJ, PXN};
 
-/// Sample a stochastic traceback directly from a SIMD probability-space Forward matrix.
-///
-/// Convenience wrapper that allocates a `Trace` and forwards to
-/// `stochastic_trace_pmx_into`. Works on the striped `ProbMx` produced by the
-/// SIMD Forward parser.
-///
-/// `l` is the target length in residues. `ox` must store the full Forward
-/// DP matrix for that target and `om`; a parser-only matrix lacks the core
-/// cells needed for traceback. The call advances `rng`. Trace residue and
-/// model-node coordinates are 1-based.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn stochastic_trace_pmx(
-    rng: &mut MersenneTwister,
-    l: usize,
-    om: &OProfile,
-    ox: &ProbMx,
-) -> Trace {
-    let mut tr = Trace::new();
-    stochastic_trace_pmx_into(rng, l, om, ox, &mut tr);
-    tr
-}
-
 /// In-place stochastic traceback from a SIMD probability-space Forward matrix.
 ///
 /// Samples one path from the posterior alignment distribution and appends it
@@ -48,7 +26,7 @@ pub fn stochastic_trace_pmx(
 /// cells needed for traceback. The call advances `rng`. Trace residue and
 /// model-node coordinates are 1-based.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn stochastic_trace_pmx_into(
+pub(crate) fn stochastic_trace_pmx_into(
     rng: &mut MersenneTwister,
     l: usize,
     om: &OProfile,
@@ -318,7 +296,7 @@ fn f_norm(vec: &mut [f32]) {
 /// `gx` must be the full Forward matrix computed for this same sequence
 /// and configured `gm`. The call advances `rng`; repeat calls sample
 /// additional alignments without modifying `gx`.
-pub fn g_stochastic_trace(
+pub(crate) fn g_stochastic_trace(
     rng: &mut MersenneTwister,
     dsq: &[Dsq],
     l: usize,

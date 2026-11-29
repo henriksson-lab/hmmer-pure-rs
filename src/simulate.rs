@@ -15,9 +15,9 @@
 use crate::alphabet::Alphabet;
 use crate::bg::Bg;
 use crate::calibrate::{p7_lambda, CalibrationConfig};
-use crate::dp::generic_fwdback::{g_forward, g_hybrid};
-use crate::dp::generic_msv::g_msv;
-use crate::dp::generic_viterbi::g_viterbi;
+use crate::dp::generic_fwdback::{g_forward_unchecked, g_hybrid_unchecked};
+use crate::dp::generic_msv::g_msv_unchecked;
+use crate::dp::generic_viterbi::g_viterbi_unchecked;
 use crate::dp::gmx::Gmx;
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::Hmm;
@@ -166,10 +166,10 @@ pub fn simulate(
 
         let null_sc = bg.null_one(l);
         let sc = match options.algorithm {
-            SimAlgorithm::Forward => g_forward(&dsq, l, &gm, &mut gx),
-            SimAlgorithm::Hybrid => g_hybrid(&dsq, l, &gm, &mut gx),
-            SimAlgorithm::Msv => g_msv(&dsq, l, &gm, &mut gx, options.msv_nu),
-            SimAlgorithm::Viterbi => g_viterbi(&dsq, l, &gm, &mut gx),
+            SimAlgorithm::Forward => g_forward_unchecked(&dsq, l, &gm, &mut gx),
+            SimAlgorithm::Hybrid => g_hybrid_unchecked(&dsq, l, &gm, &mut gx),
+            SimAlgorithm::Msv => g_msv_unchecked(&dsq, l, &gm, &mut gx, options.msv_nu),
+            SimAlgorithm::Viterbi => g_viterbi_unchecked(&dsq, l, &gm, &mut gx),
         };
         let bits = ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32;
         let alilen = if options.algorithm == SimAlgorithm::Viterbi {
@@ -313,7 +313,7 @@ fn simulate_optimized_calibration_scores(
     bg.set_length(sim_l);
     let mut gm = Profile::new(hmm.m, abc);
     profile::profile_config(hmm, &bg, &mut gm, sim_l as i32, P7_LOCAL)?;
-    let mut om = OProfile::convert(&gm);
+    let mut om = OProfile::convert_unchecked(&gm);
     om.reconfig_length(l as i32);
     bg.set_length(l);
     let msv_maxsc = (255.0 - om.base_b as f32) / om.scale_b;

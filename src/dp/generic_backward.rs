@@ -3,6 +3,7 @@
 
 use crate::alphabet::Dsq;
 use crate::dp::gmx::*;
+use crate::errors::HmmerResult;
 use crate::logsum::p7_flogsum;
 use crate::profile::*;
 
@@ -22,7 +23,23 @@ use crate::profile::*;
 /// The active matrix cells are overwritten. The returned score is in natural-log
 /// units; converting a null-corrected score to bits also requires division by
 /// `ln(2)`.
-pub fn g_backward(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if `dsq` is shorter than `l + 1`
+/// or holds a residue code outside the alphabet at `1..=l`, or if `gx` is
+/// smaller than `gm.m` by `l`.
+///
+/// [`HmmerError::InvalidArg`]: crate::errors::HmmerError::InvalidArg
+pub fn g_backward(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> HmmerResult<f32> {
+    crate::dp::check_seq_args(dsq, l, gm, gx)?;
+    Ok(g_backward_unchecked(dsq, l, gm, gx))
+}
+
+/// C: p7_GBackward (generic_fwdback.c)
+///
+/// [`g_backward`] without its argument checks, for callers that have
+/// already validated them (or built them consistently).
+pub(crate) fn g_backward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
     let m = gm.m;
     let esc: f32 = if gm.is_local() {
         0.0
@@ -152,7 +169,7 @@ mod tests {
     use super::*;
     use crate::alphabet::Alphabet;
     use crate::bg::Bg;
-    use crate::dp::generic_fwdback::g_forward;
+    use crate::dp::generic_fwdback::g_forward_unchecked;
     use std::path::Path;
 
     #[test]
@@ -175,10 +192,10 @@ mod tests {
         let l = dsq.len() - 2;
 
         let mut gx_fwd = Gmx::new(gm.m, l);
-        let fwd_sc = g_forward(&dsq, l, &gm, &mut gx_fwd);
+        let fwd_sc = g_forward_unchecked(&dsq, l, &gm, &mut gx_fwd);
 
         let mut gx_bck = Gmx::new(gm.m, l);
-        let bck_sc = g_backward(&dsq, l, &gm, &mut gx_bck);
+        let bck_sc = g_backward_unchecked(&dsq, l, &gm, &mut gx_bck);
 
         // Forward and Backward should give the same overall score
         assert!(

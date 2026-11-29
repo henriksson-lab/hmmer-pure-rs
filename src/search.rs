@@ -260,7 +260,7 @@ impl Searcher {
         }
         background.set_filter(hmm.m, &composition);
         crate::util::simd_env::init();
-        let optimized = OProfile::convert(&profile);
+        let optimized = OProfile::convert(&profile)?;
         let mut pipeline = Pipeline::from_options(&options.pipeline, false);
         pipeline.new_model(&profile);
         if load_cutoffs {

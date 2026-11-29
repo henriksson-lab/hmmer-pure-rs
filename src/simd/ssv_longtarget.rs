@@ -77,7 +77,7 @@ impl HmmWindow {
 /// Extract SSV emission scores from the oprofile into a flat array.
 /// Returns ssv_scores[(M+1) * Kp] in de-striped layout: ssv_scores[k * Kp + x].
 /// Port of p7_oprofile_GetSSVEmissionScoreArray().
-pub fn get_ssv_score_array(om: &OProfile) -> Vec<u8> {
+pub(crate) fn get_ssv_score_array(om: &OProfile) -> Vec<u8> {
     let m = om.m;
     let kp = om.abc_kp;
     let nq = crate::simd::oprofile::nqb(m); // p7O_NQB, min 2
@@ -348,6 +348,7 @@ pub unsafe fn p7_ssv_filter_longtarget(
     windows
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 /// Compute per-model-position prefix_lengths and suffix_lengths for the
 /// window extension heuristic. Port of `p7_hmm_ScoreDataComputeRest`
 /// (hmmer/src/p7_scoredata.c:314). Returns (prefix_lengths, suffix_lengths)
@@ -358,7 +359,7 @@ pub unsafe fn p7_ssv_filter_longtarget(
 ///   `raw[k]` = 1 + floor(log(BETA/`t_MI[k]`) / log(`t_II[k]`))  (if `t_MI[k]` != 0)
 ///   `raw[k]` = 1                                             (otherwise)
 /// Then `raw` is normalized by sum, suffix-summed, and prefix-summed.
-pub fn compute_prefix_suffix_lengths(hmm: &crate::hmm::Hmm) -> (Vec<f32>, Vec<f32>) {
+pub(crate) fn compute_prefix_suffix_lengths(hmm: &crate::hmm::Hmm) -> (Vec<f32>, Vec<f32>) {
     // Deprecated: uses raw HMM transitions. Prefer `compute_prefix_suffix_lengths_from_om`
     // which mirrors C `p7_hmm_ScoreDataComputeRest` exactly by reading
     // transitions via the optimized profile's tfv array (= round-tripped
@@ -366,6 +367,7 @@ pub fn compute_prefix_suffix_lengths(hmm: &crate::hmm::Hmm) -> (Vec<f32>, Vec<f3
     compute_prefix_suffix_lengths_hmm(hmm)
 }
 
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 /// Legacy variant of `p7_hmm_ScoreDataComputeRest` that reads transitions
 /// straight from the raw HMM (`hmm.t[k][MI]`, `hmm.t[k][II]`). Kept for
 /// callers that don't yet have an `OProfile`; prefer
@@ -426,7 +428,7 @@ fn compute_prefix_suffix_lengths_hmm(hmm: &crate::hmm::Hmm) -> (Vec<f32>, Vec<f3
 /// floating-point results that propagate through p7_pli_extend_and_merge_windows,
 /// changing SSV window lengths by a few residues.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-pub fn compute_prefix_suffix_lengths_from_om(
+pub(crate) fn compute_prefix_suffix_lengths_from_om(
     om: &crate::simd::oprofile::OProfile,
 ) -> (Vec<f32>, Vec<f32>) {
     // C uses the double literal `p7_DEFAULT_WINDOW_BETA == 1e-7` directly in
@@ -497,7 +499,7 @@ pub fn compute_prefix_suffix_lengths_from_om(
 /// `max_length * (0.1 + prefix_lengths[k - length + 1])` for the left side
 /// and `max_length * (0.1 + suffix_lengths[k])` for the right.
 /// Mirrors the per-k branches in p7_pli_ExtendAndMergeWindows:482-487.
-pub fn p7_pli_extend_and_merge_windows(
+pub(crate) fn p7_pli_extend_and_merge_windows(
     windows: &mut Vec<HmmWindow>,
     max_length: usize,
     _target_len: usize,
@@ -656,7 +658,7 @@ fn merge_windows_impl(windows: &mut Vec<HmmWindow>, pct_overlap: f32) {
 /// C exactly with signed `i64` arithmetic; non-positive `ESL_MIN(max_window_len,
 /// new_len)` becomes a 0-length window that downstream `win_len < hmm.m` guards
 /// drop, matching C (where such a window contributes nothing in later passes).
-pub fn split_long_windows(
+pub(crate) fn split_long_windows(
     windows: &[HmmWindow],
     max_window_len: usize,
     overlap_len: usize,

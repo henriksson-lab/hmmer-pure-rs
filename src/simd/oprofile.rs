@@ -702,7 +702,19 @@ impl OProfile {
     /// The result owns newly allocated striped tables and initially uses
     /// `gm.l` as the expected target length. Update this length before scoring
     /// a different target with [`Self::reconfig_length`].
-    pub fn convert(gm: &Profile) -> Self {
+    ///
+    /// Returns [`crate::errors::HmmerError::InvalidArg`] if `gm` has no nodes
+    /// or score tables that do not fit `gm.m` and its alphabet.
+    pub fn convert(gm: &Profile) -> crate::errors::HmmerResult<Self> {
+        crate::dp::check_profile(gm)?;
+        Ok(Self::convert_unchecked(gm))
+    }
+
+    /// C: p7_oprofile_Convert (impl_sse/p7_oprofile.c)
+    ///
+    /// [`Self::convert`] without its profile check, for callers whose profile
+    /// was built by `profile_config` (or already checked).
+    pub(crate) fn convert_unchecked(gm: &Profile) -> Self {
         let m = gm.m;
         let kp = gm.abc_kp;
         let k = gm.abc_k;
@@ -880,7 +892,7 @@ impl OProfile {
     /// `arr[k * Kp + x] = rfv[x][q][z] * bg.f[x]`. Degenerate / ambiguity
     /// codes are filled via `esl_abc_FExpectScVec`-style expectation over
     /// canonical residues weighted by `bg.f`.
-    pub fn get_fwd_emissions(
+    pub(crate) fn get_fwd_emissions(
         &self,
         bg: &crate::bg::Bg,
         abc: &crate::alphabet::Alphabet,
@@ -953,7 +965,7 @@ impl OProfile {
     /// `(q, x, z)` to minimize working scratch. Used by nhmmer long_target
     /// per-envelope reparameterization.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    pub fn update_fwd_emission_scores(
+    pub(crate) fn update_fwd_emission_scores(
         &mut self,
         bg: &crate::bg::Bg,
         fwd_emissions: &[f32],
@@ -1093,7 +1105,7 @@ mod tests {
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
 
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert_unchecked(&gm);
         assert_eq!(om.m, 20);
         assert!(om.scale_b > 4.0 && om.scale_b < 5.0);
         assert_eq!(om.base_b, 190);

@@ -372,7 +372,7 @@ impl NucleotideSearcher {
         // then the search copy gets its window length.
         let mut profile = Profile::new(hmm.m, &alphabet);
         profile::profile_config(hmm, &background, &mut profile, 400, P7_LOCAL)?;
-        let optimized = OProfile::convert(&profile);
+        let optimized = OProfile::convert(&profile)?;
 
         let max_length = nhmmer_max_length(hmm, options.window_length, options.window_beta);
         let mut search_hmm = hmm.clone();

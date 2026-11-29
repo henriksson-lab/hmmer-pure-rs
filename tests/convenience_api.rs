@@ -201,7 +201,7 @@ fn convenience_search_matches_manual_pipeline_setup() {
     bg.set_filter(hmm.m, &hmm.compo);
     let mut gm = Profile::new(hmm.m, &abc);
     profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-    let mut om = OProfile::convert(&gm);
+    let mut om = OProfile::convert(&gm).unwrap();
     let mut pipeline = Pipeline::new();
     pipeline.new_model(&gm);
     let mut hits = TopHits::new();

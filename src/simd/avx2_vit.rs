@@ -391,7 +391,7 @@ mod tests {
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
         profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
-        let om = OProfile::convert(&gm);
+        let om = OProfile::convert_unchecked(&gm);
         let avx_om = OProfileAvx2Vit::from_oprofile(&om);
         let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWYACDEFGHIKLMNPQRSTVWY");
         let l = dsq.len() - 2;

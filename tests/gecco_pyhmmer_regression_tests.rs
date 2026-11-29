@@ -288,7 +288,7 @@ fn run_api_full_precision(hmm_path: &str, proteins_path: &str) -> Vec<FullPrecis
         hmmer::profile::profile_config(hmm_profile, &bg, &mut gm, 100, hmmer::profile::P7_LOCAL)
             .unwrap();
         bg.set_filter(hmm_profile.m, &hmm_profile.compo);
-        let mut om = hmmer::OProfile::convert(&gm);
+        let mut om = hmmer::OProfile::convert(&gm).unwrap();
         let mut pli = hmmer::Pipeline::new();
         pli.new_model(&gm);
         pli.z = 2766.0;

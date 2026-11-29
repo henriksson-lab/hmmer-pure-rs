@@ -312,7 +312,7 @@ fn calibrate_msv(
 
     let mut gm = Profile::new(hmm.m, abc);
     profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let om = OProfile::convert(&gm);
+    let om = OProfile::convert_unchecked(&gm);
     let maxsc = msv_overflow_maxsc(om.base_b, om.scale_b);
 
     let mut scores = Vec::with_capacity(n);
@@ -349,7 +349,7 @@ fn calibrate_viterbi(
 
     let mut gm = Profile::new(hmm.m, abc);
     profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let om = OProfile::convert(&gm);
+    let om = OProfile::convert_unchecked(&gm);
     let maxsc = viterbi_overflow_maxsc(om.base_w, om.scale_w);
 
     let mut scores = Vec::with_capacity(n);
@@ -390,7 +390,7 @@ fn calibrate_forward(
 
     let mut gm = Profile::new(hmm.m, abc);
     profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let om = OProfile::convert(&gm);
+    let om = OProfile::convert_unchecked(&gm);
 
     let mut scores = Vec::with_capacity(n);
 

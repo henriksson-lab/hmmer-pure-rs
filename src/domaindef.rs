@@ -7,11 +7,13 @@
 
 use crate::alphabet::{Alphabet, Dsq};
 use crate::bg::Bg;
-use crate::dp::generic_backward::g_backward;
-use crate::dp::generic_decoding::{domain_decoding, g_decoding};
-use crate::dp::generic_fwdback::g_forward;
+use crate::dp::generic_backward::g_backward_unchecked;
+use crate::dp::generic_decoding::{domain_decoding, g_decoding_unchecked};
+use crate::dp::generic_fwdback::g_forward_unchecked;
 use crate::dp::generic_null2;
-use crate::dp::generic_optacc::{g_oa_trace, g_optimal_accuracy_with_deltas, OptAccTDelta};
+use crate::dp::generic_optacc::{
+    g_oa_trace_unchecked, g_optimal_accuracy_with_deltas, OptAccTDelta,
+};
 use crate::dp::generic_stotrace::g_stochastic_trace;
 use crate::dp::gmx::*;
 use crate::errors::HmmerResult;
@@ -1850,7 +1852,7 @@ fn score_domain_envelope(
             let env_om = if let Some(om) = env_om {
                 om
             } else {
-                env_om_storage = OProfile::convert(env_gm);
+                env_om_storage = OProfile::convert_unchecked(env_gm);
                 &env_om_storage
             };
             // nhmmer (long_target) path: rescore the envelope with the profile's
@@ -2059,12 +2061,13 @@ fn score_domain_envelope(
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let mut gx = Gmx::new(gm.m, env_len);
-            env_fwd_sc = g_forward(&sub_dsq, env_len, env_gm, &mut gx);
+            env_fwd_sc = g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut gx);
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             simd_scratch.env_fwd_gmx.grow_to(gm.m, env_len);
-            env_fwd_sc = g_forward(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
+            env_fwd_sc =
+                g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
         }
     }
 
@@ -2080,18 +2083,18 @@ fn score_domain_envelope(
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let mut gx_fwd = Gmx::new(gm.m, env_len);
-            g_forward(&sub_dsq, env_len, env_gm, &mut gx_fwd);
+            g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut gx_fwd);
             let mut gx_bck = Gmx::new(gm.m, env_len);
-            g_backward(&sub_dsq, env_len, env_gm, &mut gx_bck);
-            g_decoding(env_gm, &gx_fwd, &gx_bck, unsafe { &mut *env_pp_ptr });
+            g_backward_unchecked(&sub_dsq, env_len, env_gm, &mut gx_bck);
+            g_decoding_unchecked(env_gm, &gx_fwd, &gx_bck, unsafe { &mut *env_pp_ptr });
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             simd_scratch.env_fwd_gmx.grow_to(gm.m, env_len);
-            g_forward(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
+            g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
             simd_scratch.env_bck_gmx.grow_to(gm.m, env_len);
-            g_backward(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_bck_gmx);
-            g_decoding(
+            g_backward_unchecked(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_bck_gmx);
+            g_decoding_unchecked(
                 env_gm,
                 &simd_scratch.env_fwd_gmx,
                 &simd_scratch.env_bck_gmx,
@@ -2119,8 +2122,12 @@ fn score_domain_envelope(
                 &mut dom_correction,
             );
         } else {
-            let null2_arr =
-                generic_null2::null2_by_expectation(env_gm, unsafe { &*env_pp_ptr }, 1, env_len);
+            let null2_arr = generic_null2::null2_by_expectation_unchecked(
+                env_gm,
+                unsafe { &*env_pp_ptr },
+                1,
+                env_len,
+            );
             add_null2_correction(&null2_arr, &abc, dsq, ienv, jenv, n2sc, &mut dom_correction);
         }
     }
@@ -2197,7 +2204,7 @@ fn score_domain_envelope(
                     &mut simd_scratch.oa_gmx,
                     optacc_deltas,
                 );
-                let tr = g_oa_trace(env_gm, env_pp, &simd_scratch.oa_gmx);
+                let tr = g_oa_trace_unchecked(env_gm, env_pp, &simd_scratch.oa_gmx)?;
                 if make_alignment_display {
                     let abc = Alphabet::new(hmm.abc_type)?;
                     crate::trace::alignment_display_with_pp_emission_odds(
@@ -2759,7 +2766,7 @@ pub(crate) fn define_domains(
             let om = if let Some(om) = om {
                 om
             } else {
-                om_storage = OProfile::convert(gm);
+                om_storage = OProfile::convert_unchecked(gm);
                 &om_storage
             };
             let mut fwd_pmx_storage = None;
@@ -2913,9 +2920,9 @@ pub(crate) fn define_domains(
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let mut gx_fwd = Gmx::new(gm.m, l);
-            g_forward(dsq, l, gm, &mut gx_fwd);
+            g_forward_unchecked(dsq, l, gm, &mut gx_fwd);
             let mut gx_bck = Gmx::new(gm.m, l);
-            g_backward(dsq, l, gm, &mut gx_bck);
+            g_backward_unchecked(dsq, l, gm, &mut gx_bck);
             let r = domain_decoding(gm, &gx_fwd, &gx_bck);
             btot = r.0;
             etot = r.1;
@@ -2924,9 +2931,9 @@ pub(crate) fn define_domains(
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             simd_scratch.fwd_gmx.grow_to(gm.m, l);
-            g_forward(dsq, l, gm, &mut simd_scratch.fwd_gmx);
+            g_forward_unchecked(dsq, l, gm, &mut simd_scratch.fwd_gmx);
             simd_scratch.bck_gmx.grow_to(gm.m, l);
-            g_backward(dsq, l, gm, &mut simd_scratch.bck_gmx);
+            g_backward_unchecked(dsq, l, gm, &mut simd_scratch.bck_gmx);
             let r = domain_decoding(gm, &simd_scratch.fwd_gmx, &simd_scratch.bck_gmx);
             btot = r.0;
             etot = r.1;
@@ -2971,7 +2978,7 @@ pub(crate) fn define_domains(
             env_om.reconfig_unihit(l as i32);
             Some(env_om)
         } else {
-            Some(crate::simd::oprofile::OProfile::convert(&env_gm))
+            Some(crate::simd::oprofile::OProfile::convert_unchecked(&env_gm))
         }
     } else {
         None
@@ -3063,7 +3070,7 @@ pub(crate) fn define_domains(
                     });
                     let region_fwd: &Gmx = region_fwd_storage.get_or_insert_with(|| {
                         let mut region_fwd = Gmx::new(gm.m, region_len);
-                        g_forward(sub_dsq, region_len, &region_gm, &mut region_fwd);
+                        g_forward_unchecked(sub_dsq, region_len, &region_gm, &mut region_fwd);
                         region_fwd
                     });
                     tr_storage =
@@ -3083,7 +3090,7 @@ pub(crate) fn define_domains(
                     });
                     let region_fwd: &Gmx = region_fwd_storage.get_or_insert_with(|| {
                         let mut region_fwd = Gmx::new(gm.m, region_len);
-                        g_forward(sub_dsq, region_len, &region_gm, &mut region_fwd);
+                        g_forward_unchecked(sub_dsq, region_len, &region_gm, &mut region_fwd);
                         region_fwd
                     });
                     tr_storage =
@@ -3145,10 +3152,10 @@ pub(crate) fn define_domains(
                     let null2 = if let Some((ref region_om, _)) = region_trace_pmx {
                         null2_by_trace_optimized(region_om, tr, tfrom, tto)
                     } else {
-                        generic_null2::null2_by_trace(&region_gm, tr, tfrom, tto)
+                        generic_null2::null2_by_trace_unchecked(&region_gm, tr, tfrom, tto)
                     };
                     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    let null2 = generic_null2::null2_by_trace(&region_gm, tr, tfrom, tto);
+                    let null2 = generic_null2::null2_by_trace_unchecked(&region_gm, tr, tfrom, tto);
                     while pos <= sqfrom && pos <= region_len {
                         n2sc[ri + pos - 1] += 1.0;
                         pos += 1;

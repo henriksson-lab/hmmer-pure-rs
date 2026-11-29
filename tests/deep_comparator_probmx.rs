@@ -24,7 +24,7 @@ fn configured_profile(
         seq.extend_from_slice(&motif[..take]);
     }
     let dsq = abc.digitize(&seq);
-    (dsq, simd::oprofile::OProfile::convert(&gm))
+    (dsq, simd::oprofile::OProfile::convert(&gm).unwrap())
 }
 
 fn assert_probmx_equal(label: &str, got: &simd::probmx::ProbMx, expected: &simd::probmx::ProbMx) {
