@@ -46,7 +46,8 @@ pub(crate) struct PipelineStatistics {
 ///
 /// Write the statistics block. As in all the Rust programs, C's run-time
 /// footer (`# CPU time:` / `# Mc/sec:`) is omitted: it is not deterministic.
-/// Ratios over zero targets or residues print as 0 rather than C's `nan`.
+/// Ratios over zero targets or residues print as C's 0.0/0.0 does on
+/// glibc x86: `-nan`.
 pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
     out: &mut W,
     s: &PipelineStatistics,
@@ -86,9 +87,9 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
         let positions = s.nres.saturating_mul(s.nmodels);
         let frac = |n: u64| {
             if positions > 0 {
-                n as f64 / positions as f64
+                fmt_g3(n as f64 / positions as f64)
             } else {
-                0.0
+                "-nan".to_string()
             }
         };
         for (label, n, f) in [
@@ -100,7 +101,7 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
             writeln!(
                 out,
                 "{label}{n:>15}  ({}); expected ({})",
-                fmt_g3(frac(n)),
+                frac(n),
                 fmt_g3(f)
             )?;
         }
@@ -108,14 +109,14 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
             out,
             "Total number of hits:        {:>15}  ({})",
             s.n_output,
-            fmt_g3(frac(s.pos_output))
+            frac(s.pos_output)
         )?;
     } else {
         let frac = |n: u64| {
             if ntargets > 0 {
-                n as f64 / ntargets as f64
+                fmt_g(n as f64 / ntargets as f64)
             } else {
-                0.0
+                "-nan".to_string()
             }
         };
         let nt = ntargets as f64;
@@ -128,7 +129,7 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
             writeln!(
                 out,
                 "{label}{n:>15}  ({}); expected {} ({})",
-                fmt_g(frac(n)),
+                frac(n),
                 fmt_fixed1(f * nt),
                 fmt_g(f)
             )?;

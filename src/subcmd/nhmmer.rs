@@ -27,14 +27,13 @@ use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::fmt_g;
 use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::report::ReportOptions;
-use hmmer_pure_rs::sequence::{self, Sequence};
+use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::{
     BuildOptions, FmDatabase, FmSeedOptions, ModelBuilder, NucleotideSearchOptions,
     NucleotideSearcher, ScoreMatrixSource, SequenceModelBuilder, SequenceScoring, Strands,
     WindowLayout,
 };
 
-use crate::fm_search::*;
 use crate::subcmd::{GivenOptions, HEADER_RULE};
 
 #[derive(Parser)]
@@ -465,41 +464,24 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
 
-    if let Some(ref format) = args.tformat {
-        if format.eq_ignore_ascii_case("fasta") || is_fmindex_target_format(format) {
-            // FASTA is already accepted by the sequence reader's auto-detection.
-        } else {
-            eprintln!(
-                "nhmmer --tformat={} is not implemented: supported target format assertions are fasta and fmindex",
-            format
-        );
-            std::process::exit(1);
+    // nhmmer.c:408-418: decode --qformat; target-only formats are refused.
+    let qformat = args.qformat.as_deref().map(|f| {
+        let fmt = SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!("{f} is not a recognized input file format\n"))
+        });
+        if matches!(
+            fmt,
+            SequenceFormat::Ncbi
+                | SequenceFormat::Daemon
+                | SequenceFormat::Hmmpgmd
+                | SequenceFormat::FmIndex
+        ) {
+            crate::subcmd::p7_fail(format!("{f} is not a valid query format\n"));
         }
-    }
-    if let Some(ref format) = args.qformat {
-        if is_stockholm_query_format(format) || is_text_msa_query_format(format) {
-            // Supported below by the query loader.
-        } else if query_sequence_format(format).is_some() {
-            // Supported below by the single-sequence query loader.
-        } else {
-            eprintln!(
-                "nhmmer --qformat={} is not implemented: supported query format assertions are fasta, uniprot, genbank, embl, ddbj, afa, a2m, psiblast, clustal, clustallike, selex, phylip, phylips, stockholm, and pfam",
-                format
-            );
-            std::process::exit(1);
-        }
-    }
+        fmt
+    });
     if args.dna && args.rna {
         eprintln!("Error: options --dna and --rna are mutually exclusive");
-        std::process::exit(1);
-    }
-    if args.qsingle_seqs
-        && args
-            .qformat
-            .as_deref()
-            .is_some_and(|f| f.eq_ignore_ascii_case("hmm"))
-    {
-        eprintln!("--qsingle_seqs flag is incompatible with an hmm-formatted query file");
         std::process::exit(1);
     }
     if matches!(args.w_length, Some(0..=3)) {
@@ -522,16 +504,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }
 
-    let hmms = read_query_hmms(&args).unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
-    if hmms.len() > 1 && args.seqdb.as_path() == Path::new("-") {
-        eprintln!(
-            "Error: target sequence file - isn't rewindable; can't search it with multiple queries"
-        );
-        std::process::exit(1);
+    // nhmmer.c:576-655: the query is an HMM file, an alignment file or a
+    // sequence file, as --qformat says or as detected.
+    let (mut queries, abc) = open_query(&args, qformat);
+    // nhmmer.c:657-658.
+    if !matches!(abc.abc_type, AlphabetType::Dna | AlphabetType::Rna) {
+        crate::subcmd::p7_fail("Invalid alphabet type in query for nhmmer. Expect DNA or RNA.\n");
     }
+    // nhmmer.c:665-780: the target database.
+    let seqdb_name = args.seqdb.display().to_string();
+    let mut target_db = open_target(&args, &abc);
 
     // Output destination
     let outfile_handle;
@@ -546,6 +528,46 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         stdout = std::io::stdout();
         Box::new(stdout.lock())
     };
+
+    let mut tblout_file = args.tblout.as_ref().map(|p| {
+        std::fs::File::create(p).unwrap_or_else(|e| {
+            eprintln!("Error creating tblout file: {}", e);
+            std::process::exit(1);
+        })
+    });
+    let mut dfamtblout_file = args.dfamtblout.as_ref().map(|p| {
+        std::fs::File::create(p).unwrap_or_else(|e| {
+            eprintln!("Error creating dfamtblout file: {}", e);
+            std::process::exit(1);
+        })
+    });
+    let mut ali_file = args.ali_outfile.as_ref().map(|p| {
+        std::fs::File::create(p).unwrap_or_else(|e| {
+            eprintln!("Error creating alignment output file: {}", e);
+            std::process::exit(1);
+        })
+    });
+    let mut aliscores_file = args.aliscoresout.as_ref().map(|p| {
+        std::fs::File::create(p).unwrap_or_else(|e| {
+            eprintln!("Error creating alignment scores output file: {}", e);
+            std::process::exit(1);
+        })
+    });
+    let mut hmmout_file = args.hmmout.as_ref().map(|p| {
+        std::fs::File::create(p).unwrap_or_else(|e| {
+            eprintln!("Error creating hmm output file: {}", e);
+            std::process::exit(1);
+        })
+    });
+
+    let background = args.bgfile.as_ref().map(|path| {
+        let mut bg = Bg::new(&abc);
+        if let Err(e) = bg.read_file(&abc, path) {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        }
+        bg
+    });
 
     writeln!(
         out,
@@ -579,84 +601,54 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     };
     let linewidth = report_options.textw();
 
-    // Strand selection
+    // nhmmer.c:874-895: the builders for alignment and sequence queries.
+    let builders = queries.builders(&args, &abc, &mut out);
 
-    let mut tblout_file = args.tblout.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
-            eprintln!("Error creating tblout file: {}", e);
-            std::process::exit(1);
-        })
-    });
-    let mut dfamtblout_file = args.dfamtblout.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
-            eprintln!("Error creating dfamtblout file: {}", e);
-            std::process::exit(1);
-        })
-    });
-    let mut ali_file = args.ali_outfile.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
-            eprintln!("Error creating alignment output file: {}", e);
-            std::process::exit(1);
-        })
-    });
-    let mut aliscores_file = args.aliscoresout.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
-            eprintln!("Error creating alignment scores output file: {}", e);
-            std::process::exit(1);
-        })
-    });
-    let mut hmmout_file = args.hmmout.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
-            eprintln!("Error creating hmm output file: {}", e);
-            std::process::exit(1);
-        })
-    });
-    for (query_idx, hmm) in hmms.iter().enumerate() {
-        let abc = match (args.dna, args.rna, hmm.abc_type) {
-            (true, _, hmmer_pure_rs::alphabet::AlphabetType::Dna) => Alphabet::dna(),
-            (_, true, hmmer_pure_rs::alphabet::AlphabetType::Rna) => Alphabet::rna(),
-            (true, _, _) => {
-                eprintln!(
-                    "Error reading hmm from file {}: expected DNA query HMM",
-                    args.hmmfile.display()
-                );
-                std::process::exit(1);
+    let mut query_idx = 0usize;
+    let mut item = queries.first.take();
+    while let Some(query) = item {
+        let hmm = queries
+            .build(query, &builders, &args, &abc)
+            .unwrap_or_else(|e| {
+                out.flush()
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                crate::subcmd::p7_fail(e)
+            });
+        let searcher = NucleotideSearcher::with_options(
+            &hmm,
+            search_options(&args, &cmdline, background.clone()),
+        )
+        .unwrap_or_else(|e| {
+            match e {
+                HmmerError::MissingCutoff(_) => eprintln!(
+                    "Error: {} for model {}",
+                    crate::subcmd::error_detail(&e),
+                    hmm.name
+                ),
+                e => eprintln!("Error: {}", crate::subcmd::error_detail(&e)),
             }
-            (_, true, _) => {
-                eprintln!(
-                    "Error reading hmm from file {}: expected RNA query HMM",
-                    args.hmmfile.display()
-                );
-                std::process::exit(1);
-            }
-            (_, _, hmmer_pure_rs::alphabet::AlphabetType::Dna) => Alphabet::dna(),
-            (_, _, hmmer_pure_rs::alphabet::AlphabetType::Rna) => Alphabet::rna(),
-            _ => {
-                eprintln!("Error: Invalid alphabet type in query for nhmmer. Expect DNA or RNA.");
-                std::process::exit(1);
-            }
-        };
-        let background = args.bgfile.as_ref().map(|path| {
-            let mut bg = Bg::new(&abc);
-            if let Err(e) = bg.read_file(&abc, path) {
-                eprintln!("Error: {}", e);
-                std::process::exit(1);
-            }
-            bg
+            std::process::exit(1);
         });
-        let searcher =
-            NucleotideSearcher::with_options(hmm, search_options(&args, &cmdline, background))
-                .unwrap_or_else(|e| {
-                    match e {
-                        HmmerError::MissingCutoff(_) => eprintln!(
-                            "Error: {} for model {}",
-                            crate::subcmd::error_detail(&e),
-                            hmm.name
-                        ),
-                        e => eprintln!("Error: {}", crate::subcmd::error_detail(&e)),
-                    }
-                    std::process::exit(1);
-                });
+        // nhmmer.c:945-947: --hmmout, as soon as the model is built.
+        if let Some(f) = hmmout_file.as_mut() {
+            hmmer_pure_rs::hmmfile::write_hmm(f, searcher.hmm()).unwrap_or_else(|e| {
+                eprintln!("Error writing hmm output: {}", e);
+                std::process::exit(1);
+            });
+        }
+        // nhmmer.c:953-967: rewind the target for each query after the first.
+        if query_idx > 0 {
+            if let TargetDatabase::Sequences {
+                rewindable: false, ..
+            } = target_db
+            {
+                out.flush()
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                crate::subcmd::esl_fatal(format!(
+                    "Target sequence file {seqdb_name} isn't rewindable; can't search it with multiple queries"
+                ));
+            }
+        }
 
         crate::report::write_model_query_header(
             &mut out,
@@ -668,54 +660,42 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .and_then(|()| out.flush())
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        let target_db = open_target_database(&args, &abc).unwrap_or_else(|e| {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        });
-        let no_sequences = || -> ! {
-            eprintln!("Error: no sequences found in {}", args.seqdb.display());
-            std::process::exit(1);
-        };
-        let write_hmmout = |hmmout_file: &mut Option<std::fs::File>| {
-            if let Some(f) = hmmout_file.as_mut() {
-                hmmer_pure_rs::hmmfile::write_hmm(f, searcher.hmm()).unwrap_or_else(|e| {
-                    eprintln!("Error writing hmm output: {}", e);
-                    std::process::exit(1);
-                });
-            }
-        };
-        let results = match target_db {
+        let results = match &mut target_db {
             TargetDatabase::Fm(db) => {
                 if db.sequence_count() == 0 {
-                    no_sequences();
-                }
-                write_hmmout(&mut hmmout_file);
-                searcher.search_fm(&db)
-            }
-            TargetDatabase::Sequences { mut file, limit } => {
-                let read_error = |e: HmmerError| -> ! {
-                    eprintln!("Error: {e}");
+                    eprintln!("Error: no sequences found in {}", args.seqdb.display());
                     std::process::exit(1);
-                };
-                let mut sq = Sequence::new();
-                if limit == Some(0) || !file.read(&mut sq).unwrap_or_else(|e| read_error(e)) {
-                    no_sequences();
                 }
-                write_hmmout(&mut hmmout_file);
+                searcher.search_fm(db)
+            }
+            TargetDatabase::Sequences { first, limit, .. } => {
+                let mut file = match first.take() {
+                    Some(f) => f,
+                    None => reopen_target(&args, &abc),
+                };
                 let mut session = searcher.begin_search();
+                let mut sq = Sequence::new();
                 let mut read = 0usize;
                 let mut status = Ok(());
                 loop {
+                    if limit.is_some_and(|n| read >= n) {
+                        break;
+                    }
+                    match file.read(&mut sq) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            // nhmmer.c:1085-1095: esl_fatal("Parse failed ...").
+                            out.flush()
+                                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                            crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, false)
+                        }
+                    }
                     if let Err(e) = session.add(&sq) {
                         status = Err(e);
                         break;
                     }
                     read += 1;
-                    if limit.is_some_and(|n| read >= n)
-                        || !file.read(&mut sq).unwrap_or_else(|e| read_error(e))
-                    {
-                        break;
-                    }
                 }
                 status.and_then(|()| session.finish())
             }
@@ -734,22 +714,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         if let Some(ref mut f) = tblout_file {
             results
                 .write_tblout(f, query_idx == 0)
-                .and_then(|()| {
-                    if query_idx + 1 == hmms.len() {
-                        crate::report::write_table_footer(
-                            f,
-                            &crate::subcmd::table_tail(
-                                "nhmmer",
-                                "SEARCH",
-                                &args.hmmfile,
-                                &args.seqdb,
-                                &table_cmdline,
-                            ),
-                        )
-                    } else {
-                        Ok(())
-                    }
-                })
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if let Some(ref mut f) = dfamtblout_file {
@@ -783,6 +747,31 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             writeln!(out, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        query_idx += 1;
+
+        // nhmmer.c:1205-1214: read the next query.
+        item = queries.read_next().unwrap_or_else(|status| {
+            out.flush()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            crate::subcmd::p7_fail(format!(
+                "reading from query file {} ({status})\n",
+                args.hmmfile.display()
+            ))
+        });
+    }
+
+    if let Some(ref mut f) = tblout_file {
+        crate::report::write_table_footer(
+            f,
+            &crate::subcmd::table_tail(
+                "nhmmer",
+                "SEARCH",
+                &args.hmmfile,
+                &args.seqdb,
+                &table_cmdline,
+            ),
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     writeln!(out, "[ok]").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
@@ -1167,240 +1156,601 @@ fn read_hmms(
     }
 }
 
-fn read_query_hmms(args: &Args) -> Result<Vec<hmmer_pure_rs::Hmm>, String> {
-    if args.qsingle_seqs {
-        return match read_query_sequence_hmms(
-            args,
-            args.qformat.as_deref().and_then(query_sequence_format),
-            true,
-        ) {
-            Ok(hmms) => Ok(hmms),
-            Err(seq_err) => match read_hmms(&args.hmmfile) {
-                Ok(_) => Err(
-                    "--qsingle_seqs flag is incompatible with an hmm-formatted query file"
-                        .to_string(),
-                ),
-                Err(_) => Err(seq_err),
-            },
-        };
+/// C: none (Rust-only).
+///
+/// One query read from the query file, before it is made a model.
+enum QueryItem {
+    Hmm(Hmm),
+    Msa(msa::Msa),
+    Seq(Sequence),
+}
+
+/// C: none (Rust-only).
+///
+/// The open query file (C: `hfp`, `qfp_msa` or `qfp_sq` in serial_master),
+/// with the query read last.
+struct QuerySource {
+    input: QueryInput,
+    /// The first query, read when the file was opened.
+    first: Option<QueryItem>,
+    /// Alignments named after the file so far (C: `msas_named`).
+    msas_named: usize,
+    /// Queries made into models so far (C: `nquery`).
+    nquery: usize,
+}
+
+/// C: none (Rust-only).
+enum QueryInput {
+    Hmms(std::vec::IntoIter<Hmm>),
+    Msa(Box<msa::MsaFile>),
+    Seqs(Box<sequence::SeqFile<Box<dyn Read>>>),
+}
+
+/// C: none (Rust-only).
+///
+/// The builders an alignment or sequence query needs (nhmmer.c:874-895).
+struct QueryBuilders {
+    msa: Option<ModelBuilder>,
+    single: Option<SequenceModelBuilder>,
+}
+
+impl QuerySource {
+    /// C: the builder set-up of serial_master (nhmmer.c:874-895), after the
+    /// output header: a model builder for alignments, and the single-sequence
+    /// score system for sequence queries (or one-sequence alignments under
+    /// --singlemx). A score system failure is fatal.
+    fn builders(&self, args: &Args, abc: &Alphabet, out: &mut dyn Write) -> QueryBuilders {
+        let bg = nhmmer_query_bg(args, abc).unwrap_or_else(|e| {
+            let _ = out.flush();
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+        let is_seq = matches!(self.input, QueryInput::Seqs(_));
+        let is_msa = matches!(self.input, QueryInput::Msa(_));
+        let single = (is_seq || (is_msa && args.singlemx)).then(|| {
+            sequence_model_builder(args, abc.abc_type, &bg).unwrap_or_else(|e| {
+                let _ = out.flush();
+                eprintln!("{e}");
+                std::process::exit(1);
+            })
+        });
+        let msa = is_msa.then(|| {
+            // C: p7_builder_Create(NULL, abc) (nhmmer.c:878): fast
+            // architecture, default weighting, prior and calibration, and seed
+            // 42 whatever --seed says.
+            let mut options = BuildOptions::default();
+            options.background = Some(bg.clone());
+            options.window_length = args.w_length.map(|w| w.max(0) as usize);
+            options.window_beta = args.w_beta;
+            ModelBuilder::new(abc.abc_type, options).unwrap_or_else(|e| {
+                let _ = out.flush();
+                eprintln!("Error: build failed: {}", crate::subcmd::error_detail(&e));
+                std::process::exit(1);
+            })
+        });
+        QueryBuilders { msa, single }
     }
 
-    match args.qformat.as_deref() {
-        Some(format) if is_stockholm_query_format(format) => read_query_msa_hmms(args),
-        Some(format) if is_text_msa_query_format(format) => read_query_msa_hmms(args),
-        Some(format) if query_sequence_format(format).is_some() => {
-            read_query_sequence_hmms(args, query_sequence_format(format), true)
-        }
-        Some(format) => Err(format!(
-            "nhmmer --qformat={} is not implemented: supported query format assertions are fasta, uniprot, genbank, embl, ddbj, afa, a2m, psiblast, clustal, clustallike, selex, phylip, phylips, stockholm, and pfam",
-            format
-        )),
-        None => match read_hmms(&args.hmmfile) {
-            Ok(hmms) => Ok(hmms),
-            Err(hmm_err) => {
-                if args.hmmfile == std::path::Path::new("-") {
-                    Err(
-                        "Must specify query file format (--qformat) to read <query file> from stdin ('-')"
-                            .to_string(),
-                    )
-                } else {
-                    match read_query_msa_hmms(args) {
-                        Ok(hmms) => Ok(hmms),
-                        Err(msa_err) => read_query_sequence_hmms(args, None, false).map_err(
-                            |seq_err| {
-                                format!("Error reading query file: {hmm_err}; {msa_err}; {seq_err}")
-                            },
-                        ),
+    /// C: the top of serial_master's query loop (nhmmer.c:900-935): make the
+    /// query a model. An error is the message for p7_Fail.
+    fn build(
+        &mut self,
+        item: QueryItem,
+        builders: &QueryBuilders,
+        args: &Args,
+        abc: &Alphabet,
+    ) -> Result<Hmm, String> {
+        self.nquery += 1;
+        let strip_error = |e: String| e.strip_prefix("Error: ").unwrap_or(&e).to_string();
+        match item {
+            QueryItem::Hmm(hmm) => Ok(hmm),
+            QueryItem::Seq(sq) => {
+                let single = builders
+                    .single
+                    .as_ref()
+                    .ok_or_else(|| "build failed: no score system".to_string())?;
+                build_single(single, &sq).map_err(strip_error)
+            }
+            QueryItem::Msa(mut alignment) => {
+                if alignment.name.is_empty() {
+                    if self.msas_named > 0 {
+                        return Err(format!(
+                            "Name annotation is required for each alignment in a multi MSA file; failed on #{}",
+                            self.nquery
+                        ));
                     }
+                    alignment.name = file_tail_nosuffix(&args.hmmfile.display().to_string());
+                    self.msas_named += 1;
+                }
+                match (&builders.single, &builders.msa) {
+                    // nhmmer.c:925-931: the alignment's one sequence, dealigned.
+                    (Some(single), _) if alignment.nseq == 1 && args.singlemx => {
+                        let sq = first_sequence(&alignment, abc).map_err(strip_error)?;
+                        build_single(single, &sq).map_err(strip_error)
+                    }
+                    (_, Some(builder)) => builder
+                        .build(&alignment)
+                        .map_err(|e| format!("build failed: {}", crate::subcmd::error_detail(&e))),
+                    _ => Err("build failed: no model builder".to_string()),
                 }
             }
-        },
-    }
-}
-
-fn read_query_sequence_hmms(
-    args: &Args,
-    format: Option<sequence::SequenceFormat>,
-    explicit_format: bool,
-) -> Result<Vec<Hmm>, String> {
-    let bytes = read_query_file_bytes(&args.hmmfile)
-        .map_err(|e| format!("Error reading query sequence file: {e}"))?;
-    let abc_type = if args.dna {
-        AlphabetType::Dna
-    } else if args.rna {
-        AlphabetType::Rna
-    } else {
-        // C: esl_sqfile_GuessAlphabet on the query file.
-        match sequence::guess_sequence_file_alphabet(
-            &bytes,
-            format.unwrap_or(sequence::SequenceFormat::Fasta),
-        ) {
-            Some(t) => t,
-            None => return Err(
-                "Unable to guess alphabet for query sequence file; please specify --dna or --rna"
-                    .to_string(),
-            ),
         }
-    };
-    if abc_type != AlphabetType::Dna && abc_type != AlphabetType::Rna {
-        return Err(
-            "Error: Invalid alphabet type in query for nhmmer. Expect DNA or RNA.".to_string(),
-        );
     }
 
-    let abc = Alphabet::new(abc_type).map_err(|e| e.to_string())?;
-    let mut sqf = sequence::SeqFile::new(std::io::Cursor::new(bytes), abc.clone());
-    if let Some(format) = format {
-        sqf = sqf.with_format(format);
-    } else {
-        sqf = sqf.with_fasta_only();
-    }
-    let format_name = format.map_or("FASTA", |format| match format {
-        sequence::SequenceFormat::Fasta => "FASTA",
-        sequence::SequenceFormat::UniProt => "UniProt",
-        sequence::SequenceFormat::GenBank => "GenBank",
-        sequence::SequenceFormat::Embl => "EMBL",
-        sequence::SequenceFormat::Ddbj => "DDBJ",
-        sequence::SequenceFormat::Stockholm => "Stockholm",
-    });
-    let mut sequences = Vec::new();
-    let mut sq = Sequence::new();
-    while sqf
-        .read(&mut sq)
-        .map_err(|e| format!("Error reading {format_name} query file: {e}"))?
-    {
-        sequences.push(sq.clone());
-        sq.reuse();
-    }
-    if sequences.is_empty() {
-        return Err(format!(
-            "Error reading {format_name} query file: no sequences found in {}",
-            args.hmmfile.display()
-        ));
-    }
-    if !explicit_format && fasta_queries_are_alignment_ambiguous(&sequences) {
-        return Err(
-            "Query file type could be either aligned or unaligned; please specify (--qformat [afa|fasta])"
-                .to_string(),
-        );
-    }
-
-    let bg = nhmmer_query_bg(args, &abc)?;
-    let builder = sequence_model_builder(args, abc_type, &bg)?;
-    // p7_SingleBuilder(), nhmmer.c:905. Unlike hmmbuild.c:966, nhmmer never
-    // sets eff_nseq afterwards, so the written model has no EFFN line.
-    sequences
-        .iter()
-        .map(|seq| build_single(&builder, seq))
-        .collect()
-}
-
-fn read_query_file_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    if path == std::path::Path::new("-") {
-        std::io::stdin().lock().read_to_end(&mut bytes)?;
-    } else {
-        std::fs::File::open(path)?.read_to_end(&mut bytes)?;
-    }
-    Ok(bytes)
-}
-
-fn fasta_queries_are_alignment_ambiguous(sequences: &[Sequence]) -> bool {
-    sequences.len() > 1
-        && sequences
-            .first()
-            .is_some_and(|first| sequences.iter().all(|seq| seq.n == first.n))
-}
-
-fn is_stockholm_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("stockholm")
-        || format.eq_ignore_ascii_case("sto")
-        || format.eq_ignore_ascii_case("pfam")
-}
-
-fn query_sequence_format(format: &str) -> Option<sequence::SequenceFormat> {
-    sequence::SequenceFormat::from_name(format)
-}
-
-fn read_query_msa_hmms(args: &Args) -> Result<Vec<hmmer_pure_rs::Hmm>, String> {
-    // C reads the query through a rewindable buffer: the alphabet is guessed
-    // from the file (esl_msafile_GuessAlphabet) before alignments are read.
-    let bytes = read_query_file_bytes(&args.hmmfile)
-        .map_err(|e| format!("Error reading MSA query file: {e}"))?;
-    let format = query_msa_format(args.qformat.as_deref());
-    let mut msas = read_query_msas(&bytes, format, &args.hmmfile)
-        .map_err(|e| format!("Error reading MSA query file: {e}"))?;
-    if msas.is_empty() {
-        return Err(format!(
-            "Error reading MSA query file: no alignments found in {}",
-            args.hmmfile.display()
-        ));
-    }
-
-    let msa_count = msas.len();
-    let mut unnamed = 0usize;
-    for (idx, alignment) in msas.iter_mut().enumerate() {
-        if alignment.name.is_empty() {
-            if msa_count > 1 {
-                return Err(format!(
-                    "Name annotation is required for each alignment in a multi MSA query file; failed on #{}",
-                    idx + 1
-                ));
+    /// C: the end of serial_master's query loop (nhmmer.c:1205-1214): the
+    /// next query, `None` at the end. An error is Easel's status.
+    fn read_next(&mut self) -> Result<Option<QueryItem>, i32> {
+        match &mut self.input {
+            QueryInput::Hmms(it) => Ok(it.next().map(QueryItem::Hmm)),
+            QueryInput::Msa(afp) => match afp.read() {
+                Ok(m) => Ok(m.map(QueryItem::Msa)),
+                Err(HmmerError::MsaFile(e)) => Err(e.exit_status()),
+                Err(e) => crate::subcmd::exit_on_error(e),
+            },
+            QueryInput::Seqs(sqf) => {
+                let mut sq = Sequence::new();
+                match sqf.read(&mut sq) {
+                    Ok(true) => Ok(Some(QueryItem::Seq(sq))),
+                    Ok(false) => Ok(None),
+                    Err(HmmerError::SeqFile(e)) => Err(e.exit_status()),
+                    Err(e) => crate::subcmd::exit_on_error(e),
+                }
             }
-            alignment.name = query_name_from_path(&args.hmmfile);
-            unnamed += 1;
         }
     }
-    if unnamed > 1 {
-        return Err("Error assigning names to query alignments".to_string());
-    }
+}
 
-    let abc_type = if args.dna {
-        AlphabetType::Dna
-    } else if args.rna {
-        AlphabetType::Rna
-    } else {
-        msa::guess_alignment_file_alphabet(&bytes, format).ok_or_else(|| {
-            "Unable to guess alphabet for query alignment; please specify --dna or --rna"
-                .to_string()
-        })?
-    };
-    if abc_type != AlphabetType::Dna && abc_type != AlphabetType::Rna {
-        return Err(
-            "Error: Invalid alphabet type in query for nhmmer. Expect DNA or RNA.".to_string(),
-        );
+/// C: esl_FileTail(path, TRUE) (hmmer/easel/easel.c): the file name without
+/// its directory and its last suffix.
+fn file_tail_nosuffix(path: &str) -> String {
+    let tail = path.rsplit('/').next().unwrap_or(path);
+    match tail.rfind('.') {
+        Some(i) => tail[..i].to_string(),
+        None => tail.to_string(),
     }
-    let abc = Alphabet::new(abc_type).map_err(|e| e.to_string())?;
-    let bg = nhmmer_query_bg(args, &abc)?;
-    // nhmmer.c:887-894 sets the score system whenever a single sequence may
-    // need it: --qsingle_seqs, or an MSA of one sequence under --singlemx.
-    let single = if args.singlemx {
-        Some(sequence_model_builder(args, abc_type, &bg)?)
+}
+
+/// C: nhmmer_open_hmm_file (nhmmer.c:439-450)
+///
+/// Read the query as an HMM file. `Err` (the file is not an HMM file) lets
+/// the caller try other formats; a missing file or a bad HMM is fatal.
+fn open_hmm_query(args: &Args, abc: &mut Option<Alphabet>) -> Result<Vec<Hmm>, ()> {
+    let name = args.hmmfile.display().to_string();
+    let hmms = if args.hmmfile == Path::new("-") {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut bytes)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_error(HmmerError::Io(e)));
+        if !bytes.starts_with(b"HMMER") {
+            return Err(());
+        }
+        hmmfile::read_hmms_auto(BufReader::new(&bytes[..]))
+    } else {
+        let mut magic = [0u8; 5];
+        let mut file = std::fs::File::open(&args.hmmfile).unwrap_or_else(|_| {
+            crate::subcmd::p7_fail(format!(
+                "File existence/permissions problem in trying to open query file {name}.\nHMM file {name} not found (nor an .h3m binary of it)\n"
+            ))
+        });
+        let _ = file.read(&mut magic);
+        let binary = hmmer_pure_rs::hmmfile_binary::looks_like_binary_hmm_file(&args.hmmfile)
+            .unwrap_or(false);
+        if !(magic.starts_with(b"HMMER") || binary) {
+            return Err(());
+        }
+        read_hmms(&args.hmmfile)
+    };
+    let hmms = match hmms {
+        Ok(h) if !h.is_empty() => h,
+        Ok(_) => crate::subcmd::p7_fail(format!("Error reading hmm from file {name} (3)\n")),
+        Err(e) => {
+            let status = if matches!(e, HmmerError::Alphabet(_)) {
+                10
+            } else {
+                7
+            };
+            crate::subcmd::p7_fail(format!("Error reading hmm from file {name} ({status})\n"))
+        }
+    };
+    // p7_hmmfile_Read with an asserted alphabet: eslEINCOMPAT.
+    let first_type = hmms
+        .first()
+        .map(|h| h.abc_type)
+        .unwrap_or(AlphabetType::Dna);
+    if let Some(a) = abc.as_ref() {
+        if a.abc_type != first_type {
+            crate::subcmd::p7_fail(format!("Error reading hmm from file {name} (10)\n"));
+        }
+    }
+    *abc = Some(Alphabet::new(first_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e)));
+    Ok(hmms)
+}
+
+/// C: nhmmer_open_msa_file (nhmmer.c:452-460)
+///
+/// Open the query as an alignment file (guessing the format with `None`,
+/// and the alphabet unless set) and read the first alignment. `Err` is
+/// Easel's status.
+fn open_msa_query(
+    args: &Args,
+    format: Option<msa::MsaFormat>,
+    abc: &mut Option<Alphabet>,
+) -> Result<(msa::MsaFile, msa::Msa), i32> {
+    let name = args.hmmfile.display().to_string();
+    let mut afp = match msa::MsaFile::open(&args.hmmfile, format, abc.as_ref().map(|a| a.abc_type))
+    {
+        Ok(a) => a,
+        Err(HmmerError::MsaFile(e)) if e.kind == msa::MsaFileErrorKind::NotFound => {
+            crate::subcmd::p7_fail(format!(
+                "File existence/permissions problem in trying to open query file {name}.\n"
+            ))
+        }
+        Err(HmmerError::MsaFile(e)) => return Err(e.exit_status()),
+        Err(e) => crate::subcmd::exit_on_error(e),
+    };
+    *abc = Some(afp.alphabet().clone());
+    match afp.read() {
+        Ok(Some(m)) => Ok((afp, m)),
+        Ok(None) => Err(3),
+        Err(HmmerError::MsaFile(e)) => Err(e.exit_status()),
+        Err(e) => crate::subcmd::exit_on_error(e),
+    }
+}
+
+/// C: nhmmer_open_seq_file (nhmmer.c:463-492)
+///
+/// Open the query as a sequence file, guess its alphabet unless set, and
+/// read the first sequence. `Err` is Easel's status from opening.
+fn open_seq_query(
+    args: &Args,
+    format: Option<SequenceFormat>,
+    abc: &mut Option<Alphabet>,
+) -> Result<(sequence::SeqFile<Box<dyn Read>>, Sequence), i32> {
+    use hmmer_pure_rs::sequence::{SeqFile, SeqFileErrorKind};
+    let name = args.hmmfile.display().to_string();
+    let open = |format| match SeqFile::open(&args.hmmfile, format) {
+        Ok(f) => Ok(f),
+        Err(HmmerError::SeqFile(e)) if e.kind == SeqFileErrorKind::NotFound => {
+            crate::subcmd::p7_fail(format!(
+                "File existence/permissions problem in trying to open query file {name}.\n"
+            ))
+        }
+        Err(HmmerError::SeqFile(e)) => Err(e.exit_status()),
+        Err(e) => crate::subcmd::exit_on_error(e),
+    };
+    let mut sqf = open(format)?;
+    let (fmt_name, formatted) = match format {
+        Some(f) => (f.description(), "-formatted"),
+        None => ("", ""),
+    };
+    if abc.is_none() {
+        let mut guess = sqf.guess_alphabet();
+        // nhmmer.c:468-476: a gap character in a FASTA file under
+        // --qsingle_seqs: read it as aligned FASTA instead.
+        let parse_error =
+            matches!(&guess, Err(HmmerError::SeqFile(e)) if e.kind == SeqFileErrorKind::Parse);
+        if sqf.format() == Some(SequenceFormat::Fasta) && parse_error && args.qsingle_seqs {
+            match open(Some(SequenceFormat::Alignment(msa::MsaFormat::Afa))) {
+                Ok(f) => {
+                    sqf = f;
+                    guess = sqf.guess_alphabet();
+                }
+                Err(_) => guess = Err(HmmerError::NoResult),
+            }
+        }
+        match guess {
+            Ok(t) => {
+                *abc = Some(Alphabet::new(t).unwrap_or_else(|e| crate::subcmd::exit_on_error(e)))
+            }
+            Err(HmmerError::SeqFile(e)) if e.kind == SeqFileErrorKind::Parse => {
+                crate::subcmd::p7_fail(crate::subcmd::seqfile_parse_failed_text(&e))
+            }
+            Err(_) => crate::subcmd::p7_fail(format!(
+                "Unable to guess alphabet for the {fmt_name}{formatted} query file {name}\n"
+            )),
+        }
+    }
+    let Some(a) = abc.clone() else {
+        crate::subcmd::p7_fail(format!(
+            "Unable to guess alphabet for the {fmt_name}{formatted} query file {name}\n"
+        ))
+    };
+    if !matches!(a.abc_type, AlphabetType::Dna | AlphabetType::Rna) {
+        let formatted = if format.is_some() { "-formatted " } else { "" };
+        crate::subcmd::p7_fail(format!(
+            "Invalid alphabet type in the {fmt_name}{formatted}query file {name}. Expect DNA or RNA\n"
+        ));
+    }
+    sqf.set_digital(&a)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+    let mut sq = Sequence::new();
+    match sqf.read(&mut sq) {
+        Ok(true) => Ok((sqf, sq)),
+        Ok(false) => crate::subcmd::p7_fail(format!("reading sequence from file {name} (3): \n\n")),
+        Err(HmmerError::SeqFile(e)) => {
+            let mut msg = format!(
+                "reading sequence from file {name} ({}): \n",
+                e.exit_status()
+            )
+            .into_bytes();
+            msg.extend_from_slice(e.message_bytes());
+            msg.push(b'\n');
+            crate::subcmd::p7_fail(msg)
+        }
+        Err(e) => crate::subcmd::exit_on_error(e),
+    }
+}
+
+/// C: serial_master's query detection (nhmmer.c:576-655)
+///
+/// With --qformat an alignment format (and no --qsingle_seqs), read
+/// alignments; with any other --qformat, sequences. Without --qformat, try
+/// an HMM file; then fail on stdin; then (unless --qsingle_seqs) try an
+/// alignment, where aligned FASTA of more than one sequence is ambiguous;
+/// otherwise read sequences.
+fn open_query(args: &Args, qformat: Option<SequenceFormat>) -> (QuerySource, Alphabet) {
+    let name = args.hmmfile.display().to_string();
+    let mut abc = if args.dna {
+        Some(Alphabet::dna())
+    } else if args.rna {
+        Some(Alphabet::rna())
     } else {
         None
     };
-    // C: p7_builder_Create(NULL, abc) (nhmmer.c:878): fast architecture,
-    // default weighting, prior and calibration, and seed 42 whatever --seed
-    // says.
-    let mut options = BuildOptions::default();
-    options.background = Some(bg);
-    options.window_length = args.w_length.map(|w| w.max(0) as usize);
-    options.window_beta = args.w_beta;
-    let builder = ModelBuilder::new(abc_type, options)
-        .map_err(|e| format!("Error: build failed: {}", crate::subcmd::error_detail(&e)))?;
+    let source = |input, first| QuerySource {
+        input,
+        first: Some(first),
+        msas_named: 0,
+        nquery: 0,
+    };
+    let from_msa = |(afp, m): (msa::MsaFile, msa::Msa)| {
+        source(QueryInput::Msa(Box::new(afp)), QueryItem::Msa(m))
+    };
+    let from_seq = |(sqf, sq): (sequence::SeqFile<Box<dyn Read>>, Sequence)| {
+        source(QueryInput::Seqs(Box::new(sqf)), QueryItem::Seq(sq))
+    };
+    let finish = |src: QuerySource, abc: Option<Alphabet>| {
+        let abc = abc.unwrap_or_else(|| {
+            crate::subcmd::p7_fail(
+                "Invalid alphabet type in query for nhmmer. Expect DNA or RNA.\n",
+            )
+        });
+        (src, abc)
+    };
 
-    msas.iter()
-        .map(|alignment| match &single {
-            // nhmmer.c:925-931: the alignment's one sequence, dealigned.
-            Some(single) if alignment.nseq == 1 => {
-                build_single(single, &first_sequence(alignment, &abc)?)
-            }
-            _ => builder
-                .build(alignment)
-                // nhmmer.c:933: p7_Fail("build failed: %s", builder->errbuf).
-                .map_err(|e| format!("Error: build failed: {}", crate::subcmd::error_detail(&e))),
+    // (1) The format was given.
+    match qformat {
+        Some(SequenceFormat::Alignment(f)) if !args.qsingle_seqs => {
+            let r = open_msa_query(args, Some(f), &mut abc).unwrap_or_else(|status| {
+                crate::subcmd::p7_fail(format!(
+                    "Error reading msa from the {}-formatted file {name} ({status})\n",
+                    f.description()
+                ))
+            });
+            return finish(from_msa(r), abc);
+        }
+        Some(f) => {
+            let r = open_seq_query(args, Some(f), &mut abc).unwrap_or_else(|status| {
+                crate::subcmd::p7_fail(format!(
+                    "Error reading sequence from the {}-formatted file {name} ({status})\n",
+                    f.description()
+                ))
+            });
+            return finish(from_seq(r), abc);
+        }
+        None => {}
+    }
+
+    // (2) Guess: an HMM file first.
+    if let Ok(hmms) = open_hmm_query(args, &mut abc) {
+        if args.qsingle_seqs {
+            crate::subcmd::p7_fail(
+                "--qsingle_seqs flag is incompatible with an hmm-formatted query file\n",
+            );
+        }
+        let mut it = hmms.into_iter();
+        let first = it.next().map(QueryItem::Hmm);
+        let src = QuerySource {
+            input: QueryInput::Hmms(it),
+            first,
+            msas_named: 0,
+            nquery: 0,
+        };
+        return finish(src, abc);
+    }
+    if args.hmmfile == Path::new("-") {
+        crate::subcmd::p7_fail(
+            "Must specify query file format (--qformat) to read <query file> from stdin ('-')",
+        );
+    }
+    let read_seqs = |abc: &mut Option<Alphabet>| {
+        open_seq_query(args, None, abc).unwrap_or_else(|status| {
+            crate::subcmd::p7_fail(format!("Error reading query file {name} ({status})\n"))
         })
-        .collect()
+    };
+    if args.qsingle_seqs {
+        let r = read_seqs(&mut abc);
+        return finish(from_seq(r), abc);
+    }
+    if let Ok((afp, m)) = open_msa_query(args, None, &mut abc) {
+        if afp.format() != msa::MsaFormat::Afa {
+            return finish(from_msa((afp, m)), abc);
+        }
+        if m.nseq > 1 {
+            crate::subcmd::p7_fail(
+                "Query file type could be either aligned or unaligned; please specify (--qformat [afa|fasta])",
+            );
+        }
+    }
+    let r = read_seqs(&mut abc);
+    finish(from_seq(r), abc)
+}
+
+/// The target database: an FM index (`makehmmerdb`), or a sequence file read
+/// one sequence at a time.
+// One per run; the size difference does not matter.
+/// C: none (Rust-only).
+#[allow(clippy::large_enum_variant)]
+enum TargetDatabase {
+    Fm(FmDatabase),
+    Sequences {
+        /// The file as opened, for the first query.
+        first: Option<sequence::SeqFile<Box<dyn std::io::Read>>>,
+        /// Whether the file can be read again for later queries.
+        rewindable: bool,
+        /// `--restrictdb_n`: search at most this many sequences.
+        limit: Option<usize>,
+    },
+}
+
+/// C: esl_sqio_EncodeFormat of --tformat (nhmmer.c:669-673)
+///
+/// The asserted target format (C: esl_sqio_EncodeFormat of --tformat).
+fn target_format(args: &Args) -> Option<SequenceFormat> {
+    args.tformat.as_deref().map(|f| {
+        SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!(
+                "{f} is not a recognized sequence database file format\n"
+            ))
+        })
+    })
+}
+
+/// C: serial_master's target opening (nhmmer.c:665-780): a sequence file
+/// (its alphabet guessed and checked unless --dna/--rna), else, without
+/// --tformat, an FM index.
+fn open_target(args: &Args, abc: &Alphabet) -> TargetDatabase {
+    let path = &args.seqdb;
+    let name = path.display().to_string();
+    let tformat = target_format(args);
+    let restricted = args.restrictdb_stkey.is_some() || args.restrictdb_n.is_some();
+
+    // The crate's own HMMERDB container (makehmmerdb --container).
+    let mut magic = [0u8; 8];
+    let is_container = tformat.is_none()
+        && path != Path::new("-")
+        && std::fs::File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .is_ok()
+        && magic == *b"HMMERDB\0";
+
+    if tformat != Some(SequenceFormat::FmIndex) && !is_container {
+        match sequence::SeqFile::open(path, tformat) {
+            Ok(mut sqf) => {
+                let q_type = if args.dna {
+                    AlphabetType::Dna
+                } else if args.rna {
+                    AlphabetType::Rna
+                } else {
+                    sqf.guess_alphabet().unwrap_or_else(|_| {
+                        crate::subcmd::p7_fail(format!(
+                            "Unable to guess alphabet for target sequence database file {name}\n"
+                        ))
+                    })
+                };
+                if !matches!(q_type, AlphabetType::Dna | AlphabetType::Rna) {
+                    crate::subcmd::p7_fail(
+                        "Invalid alphabet type in target for nhmmer. Expect DNA or RNA.\n",
+                    );
+                }
+                if restricted && sqf.format() != Some(SequenceFormat::Fasta) {
+                    crate::subcmd::p7_fail(
+                        "--restrictdb_stkey and --restrictdb_n flags only allowed for fasta formatted files\n",
+                    );
+                }
+                let rewindable = sqf.is_rewindable();
+                let first = if args.restrictdb_stkey.is_some() {
+                    None
+                } else {
+                    sqf.set_alphabet_text_validated(abc)
+                        .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+                    Some(sqf.with_window_reads())
+                };
+                return TargetDatabase::Sequences {
+                    first,
+                    rewindable,
+                    limit: args.restrictdb_n,
+                };
+            }
+            Err(HmmerError::SeqFile(e)) => match e.kind {
+                sequence::SeqFileErrorKind::BadFormat if tformat.is_none() => {}
+                sequence::SeqFileErrorKind::BadFormat => crate::subcmd::p7_fail(format!(
+                    "Target sequence database file {name} is empty or misformatted\n"
+                )),
+                sequence::SeqFileErrorKind::NotFound => crate::subcmd::p7_fail(format!(
+                    "Failed to open target sequence database {name} for reading\n"
+                )),
+                _ => crate::subcmd::p7_fail(format!(
+                    "Unexpected error {} opening target sequence database file {name}\n",
+                    e.exit_status()
+                )),
+            },
+            Err(e) => crate::subcmd::exit_on_error(e),
+        }
+    }
+
+    // An FM index, as given or as the fallback of format detection.
+    let is_fm = tformat == Some(SequenceFormat::FmIndex);
+    if !is_fm && path == Path::new("-") {
+        crate::subcmd::p7_fail(
+            "Must specify target file type (fmindex, or a sequence file format) to read <dbfile> from stdin ('-')",
+        );
+    }
+    if args.max {
+        if is_fm {
+            crate::subcmd::p7_fail("--max flag is incompatible with the fmindex target type\n");
+        }
+        crate::subcmd::p7_fail(
+            "Failed to autodetect target sequence format; --max flag is compatible only with sequence formats\n",
+        );
+    }
+    if restricted || args.ssifile.is_some() {
+        eprintln!("Error: restricted database options require FASTA targets");
+        std::process::exit(1);
+    }
+    if std::fs::File::open(path).is_err() {
+        crate::subcmd::p7_fail(format!(
+            "Failed to open target sequence database {name} for reading\n"
+        ));
+    }
+    match FmDatabase::open(path) {
+        Ok(db) => TargetDatabase::Fm(db),
+        Err(_) if is_fm => crate::subcmd::p7_fail(format!(
+            "Failed to read FM meta data from target sequence database {name}\n"
+        )),
+        Err(_) => crate::subcmd::p7_fail(format!(
+            "Failed to autodetect format for target sequence database {name}\n"
+        )),
+    }
+}
+
+/// The target sequence file again, for a query after the first (C:
+/// esl_sqfile_Position(dbfp, 0)), or positioned by --restrictdb_stkey.
+fn reopen_target(args: &Args, abc: &Alphabet) -> sequence::SeqFile<Box<dyn Read>> {
+    let name = args.seqdb.display().to_string();
+    if let Some(stkey) = args.restrictdb_stkey.as_deref() {
+        return crate::subcmd::hmmsearch::open_restricted_target_seq_file(
+            &args.seqdb,
+            abc,
+            args.tformat.as_deref(),
+            stkey,
+            args.ssifile.as_deref(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        })
+        .with_window_reads();
+    }
+    let mut sqf = sequence::SeqFile::open(&args.seqdb, target_format(args)).unwrap_or_else(|_| {
+        crate::subcmd::p7_fail(format!(
+            "Failed to open target sequence database {name} for reading\n"
+        ))
+    });
+    sqf.set_alphabet_text_validated(abc)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+    sqf.with_window_reads()
 }
 
 /// The single-sequence score system (nhmmer.c:877-894): `--mxfile` or the
@@ -1475,208 +1825,6 @@ fn nhmmer_query_bg(args: &Args, abc: &Alphabet) -> Result<Bg, String> {
         bg.read_file(abc, path).map_err(|e| format!("Error: {e}"))?;
     }
     Ok(bg)
-}
-
-fn is_afa_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("afa")
-        || format.eq_ignore_ascii_case("afasta")
-        || format.eq_ignore_ascii_case("alignedfasta")
-        || format.eq_ignore_ascii_case("aligned-fasta")
-}
-
-fn is_a2m_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("a2m")
-}
-
-fn is_psiblast_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("psiblast")
-}
-
-fn is_clustal_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("clustal") || format.eq_ignore_ascii_case("clustallike")
-}
-
-fn is_selex_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("selex")
-}
-
-fn is_phylip_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("phylip")
-}
-
-fn is_phylips_query_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("phylips")
-}
-
-fn is_text_msa_query_format(format: &str) -> bool {
-    is_afa_query_format(format)
-        || is_a2m_query_format(format)
-        || is_psiblast_query_format(format)
-        || is_clustal_query_format(format)
-        || is_selex_query_format(format)
-        || is_phylip_query_format(format)
-        || is_phylips_query_format(format)
-}
-
-/// The alignment format of `--qformat` (Stockholm without one).
-fn query_msa_format(format: Option<&str>) -> msa::MsaFormat {
-    match format {
-        Some(f) if is_a2m_query_format(f) => msa::MsaFormat::A2m,
-        Some(f) if is_afa_query_format(f) => msa::MsaFormat::Afa,
-        Some(f) if is_psiblast_query_format(f) => msa::MsaFormat::Psiblast,
-        Some(f) if f.eq_ignore_ascii_case("clustallike") => msa::MsaFormat::ClustalLike,
-        Some(f) if is_clustal_query_format(f) => msa::MsaFormat::Clustal,
-        Some(f) if is_selex_query_format(f) => msa::MsaFormat::Selex,
-        Some(f) if is_phylip_query_format(f) => msa::MsaFormat::Phylip,
-        Some(f) if is_phylips_query_format(f) => msa::MsaFormat::Phylips,
-        Some(f) if f.eq_ignore_ascii_case("pfam") => msa::MsaFormat::Pfam,
-        _ => msa::MsaFormat::Stockholm,
-    }
-}
-
-/// The alignments of a query file's text.
-fn read_query_msas(
-    bytes: &[u8],
-    format: msa::MsaFormat,
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
-    let mut reader = bytes;
-    let name = query_name_from_path(path);
-    match format {
-        msa::MsaFormat::A2m => msa::read_a2m_from_reader(&mut reader, name),
-        msa::MsaFormat::Afa => msa::read_afa_from_reader(&mut reader, name),
-        msa::MsaFormat::Psiblast => msa::read_psiblast_from_reader(&mut reader, name),
-        msa::MsaFormat::ClustalLike => msa::read_clustal_like_from_reader(&mut reader, name),
-        msa::MsaFormat::Clustal => msa::read_clustal_from_reader(&mut reader, name),
-        msa::MsaFormat::Selex => msa::read_selex_from_reader(&mut reader, name),
-        msa::MsaFormat::Phylip => msa::read_phylip_from_reader(&mut reader, name),
-        msa::MsaFormat::Phylips => msa::read_phylips_from_reader(&mut reader, name),
-        _ => msa::read_stockholm_from_reader(BufReader::new(reader)),
-    }
-}
-
-fn query_name_from_path(path: &std::path::Path) -> String {
-    if path == std::path::Path::new("-") {
-        return "Query".to_string();
-    }
-    path.file_stem()
-        .or_else(|| path.file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Query".to_string())
-}
-
-fn open_target_seq_file(
-    path: &Path,
-    abc: &Alphabet,
-    tformat: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn std::io::Read>>> {
-    if tformat.is_some_and(|format| format.eq_ignore_ascii_case("fasta")) {
-        sequence::open_fasta_seq_file(path, abc)
-    } else {
-        sequence::open_seq_file(path, abc)
-    }
-}
-
-/// A target database: an FM index (`makehmmerdb`), or a sequence file read
-/// one sequence at a time, as C's serial_loop reads it.
-// One per query; the size difference does not matter.
-#[allow(clippy::large_enum_variant)]
-enum TargetDatabase {
-    Fm(FmDatabase),
-    Sequences {
-        file: sequence::SeqFile<Box<dyn std::io::Read>>,
-        /// `--restrictdb_n`: search at most this many sequences.
-        limit: Option<usize>,
-    },
-}
-
-fn open_target_database(args: &Args, abc: &Alphabet) -> Result<TargetDatabase, String> {
-    let path = &args.seqdb;
-    let tformat = args.tformat.as_deref();
-    if tformat.is_some_and(|format| format.eq_ignore_ascii_case("fasta"))
-        && path != Path::new("-")
-        && path_looks_like_makehmmerdb_target(path)
-    {
-        return Err(format!(
-            "Unable to guess alphabet for target sequence database file {}",
-            path.display()
-        ));
-    }
-    if tformat.is_some_and(is_fmindex_target_format) {
-        if args.restrictdb_stkey.is_some() || args.restrictdb_n.is_some() || args.ssifile.is_some()
-        {
-            return Err("restricted database options require FASTA targets".to_string());
-        }
-        reject_fmindex_max(args.max)?;
-        return open_fm_database(path);
-    }
-
-    let restrict_requested =
-        args.restrictdb_stkey.is_some() || args.restrictdb_n.is_some() || args.ssifile.is_some();
-    if !restrict_requested && tformat.is_none() && path != Path::new("-") {
-        let mut magic = [0u8; 8];
-        if std::fs::File::open(path)
-            .and_then(|mut file| file.read_exact(&mut magic))
-            .is_ok()
-            && magic == *b"HMMERDB\0"
-        {
-            reject_fmindex_max(args.max)?;
-            return open_fm_database(path);
-        }
-
-        if is_likely_raw_makehmmerdb_c_stream(&magic) {
-            reject_fmindex_max(args.max)?;
-            return open_fm_database(path);
-        }
-    }
-
-    let sqf = if let Some(stkey) = args.restrictdb_stkey.as_deref() {
-        crate::subcmd::hmmsearch::open_restricted_target_seq_file(
-            path,
-            abc,
-            tformat,
-            stkey,
-            args.ssifile.as_deref(),
-        )?
-    } else {
-        open_target_seq_file(path, abc, tformat).map_err(|e| e.to_string())?
-    };
-    Ok(TargetDatabase::Sequences {
-        file: sqf,
-        limit: args.restrictdb_n,
-    })
-}
-
-fn open_fm_database(path: &Path) -> Result<TargetDatabase, String> {
-    if path == Path::new("-") {
-        return Err("nhmmer --tformat fmindex does not support stdin targets yet".to_string());
-    }
-    FmDatabase::open(path)
-        .map(TargetDatabase::Fm)
-        .map_err(|e| crate::subcmd::error_detail(&e))
-}
-
-fn path_looks_like_makehmmerdb_target(path: &Path) -> bool {
-    let mut magic = [0u8; 8];
-    std::fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut magic))
-        .is_ok()
-        && (magic == *b"HMMERDB\0" || is_likely_raw_makehmmerdb_c_stream(&magic))
-}
-
-fn reject_fmindex_max(do_max: bool) -> Result<(), String> {
-    if do_max {
-        Err("--max flag is incompatible with the fmindex target type".to_string())
-    } else {
-        Ok(())
-    }
-}
-
-fn is_fmindex_target_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("fmindex")
-        || format.eq_ignore_ascii_case("fm")
-        || format.eq_ignore_ascii_case("hmmerdb")
 }
 
 // FM-index candidate-window generation. Two complementary mechanisms produce
@@ -1771,6 +1919,7 @@ fn pipeline_options(args: &Args) -> PipelineOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fm_search::*;
     use crate::longtarget::*;
     use crate::report::*;
     use hmmer_pure_rs::fm_index::FmIndex;

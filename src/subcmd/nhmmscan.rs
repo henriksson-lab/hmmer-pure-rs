@@ -246,7 +246,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     );
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
-    validate_sequence_format("nhmmscan --qformat", args.qformat.as_deref());
+    // nhmmscan.c: decode --qformat.
+    let qformat = args.qformat.as_deref().map(|f| {
+        SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!(
+                "{f} is not a recognized input sequence file format\n"
+            ))
+        })
+    });
     if matches!(args.w_length, Some(0..=3)) {
         eprintln!("Invalid window length value");
         std::process::exit(1);
@@ -322,6 +329,24 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     });
 
+    // nhmmscan.c: open the query sequence file once the database's alphabet is
+    // known, before the output files and the header.
+    let seqfile_name = args.seqfile.display().to_string();
+    let mut sqf = sequence::SeqFile::open_digital(&args.seqfile, qformat, scanner.alphabet())
+        .unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqfile_name,
+                crate::subcmd::SeqOpenWording::Sequence,
+            )
+        });
+    // nhmmscan.c:372-373: the query must be unaligned.
+    if sqf.format().is_some_and(SequenceFormat::is_alignment) {
+        crate::subcmd::p7_fail(format!(
+            "{seqfile_name} contains a multiple sequence alignment; expect unaligned sequences, like FASTA\n"
+        ));
+    }
+
     let mut tblout_file = args.tblout.as_ref().map(|p| {
         std::fs::File::create(p).unwrap_or_else(|e| {
             eprintln!("Error creating tblout file: {}", e);
@@ -376,18 +401,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         line_width: (!args.notextw).then(|| args.textw.unwrap_or(120)),
         ..ReportOptions::default()
     };
-    let abc = scanner.alphabet().clone();
-    let mut sqf =
-        open_query_seq_file(&args.seqfile, &abc, args.qformat.as_deref()).unwrap_or_else(|e| {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        });
 
     let mut sq = Sequence::new();
     let mut query_idx = 0usize;
     while sqf.read(&mut sq).unwrap_or_else(|e| {
-        eprintln!("Error reading sequence file: {}", e);
-        std::process::exit(1);
+        out.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        crate::subcmd::exit_seqfile_read_error(e, &seqfile_name, false)
     }) {
         query_idx += 1;
         // C prints the header before searching (nhmmscan.c serial_master).
@@ -417,11 +437,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             .write_report_body(out, &report_options)
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-
-    if query_idx == 0 {
-        eprintln!("Error: no sequences found in {}", args.seqfile.display());
-        std::process::exit(1);
     }
 
     if let Some(ref mut f) = tblout_file {
@@ -642,27 +657,6 @@ fn normalize_nhmmscan_table_cmdline(cmdline: &str) -> String {
             }
         }
         _ => cmdline.to_string(),
-    }
-}
-
-fn validate_sequence_format(label: &str, format: Option<&str>) {
-    if let Some(format) = format {
-        if SequenceFormat::from_name(format).is_none() {
-            eprintln!("{label}={format} is not a recognized input sequence file format");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn open_query_seq_file(
-    path: &std::path::Path,
-    abc: &Alphabet,
-    format: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn std::io::Read>>> {
-    if let Some(format) = format {
-        sequence::open_seq_file_with_format(path, abc, SequenceFormat::from_name(format).unwrap())
-    } else {
-        sequence::open_seq_file(path, abc)
     }
 }
 

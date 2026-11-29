@@ -55,9 +55,19 @@ Resolved 2026-11-29:
   per-format checks, and C's error report and exit status
   (tests/msafile_parity.rs runs ~160 inputs, one per reader error path,
   against the C binaries). An unnamed non-Stockholm alignment from stdin now
-  fails with "Failed to set model name" as in C. Still open: nhmmer's MSA
-  query reading does not use `MsaFile` yet; `.gz` alignments are not
-  decompressed.
+  fails with "Failed to set model name" as in C. Still open: `.gz`
+  alignments are not decompressed by `MsaFile` (as sequence-file alignments
+  they are).
+
+- **Sequence file input** goes through `sequence::SeqFile`, a port of
+  esl_sqio/esl_sqio_ascii (format guessing, every reader's error message and
+  line, the alignment fallback), and every program that reads sequence files
+  reports open, read and empty failures as C does (tests/seqfile_parity.rs).
+  nhmmer's query detection is a port of nhmmer.c:400-665 and reads
+  alignment queries through `MsaFile`. Left open: targets with gap or
+  missing-data characters (`.`, `_`, `~`), which C searches, are rejected by
+  the Rust search engine ("invalid digital residue code"); hmmpgmd still
+  accepts a plain FASTA database (C requires the `#` header line).
 
 - **nhmmer long-genome filter residue counts differed from C.** Rust now
   reads targets in C's windows (esl_sqio_ReadBlock packing with threads,

@@ -120,9 +120,11 @@ pub(crate) fn write_hmmscan_domain_annotation(
     }
 
     if !th.hits.iter().any(|hit| hit.flags & P7_IS_REPORTED != 0) {
+        // hmmscan.c:494 follows the domain list with "\n\n"; the caller
+        // writes the second newline.
         writeln!(
             out,
-            "\n   [No targets detected that satisfy reporting thresholds]"
+            "\n   [No targets detected that satisfy reporting thresholds]\n"
         )?;
         return Ok(());
     }

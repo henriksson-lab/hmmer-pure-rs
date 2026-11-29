@@ -5291,9 +5291,11 @@ fn nhmmer_builds_query_hmm_from_selex_msa_alias() {
 
 #[test]
 fn nhmmer_builds_query_hmm_from_phylip_msa_alias() {
+    // C's PHYLIP reader wants names padded to 10 columns: this alignment
+    // fails to parse in C too ("Error reading msa from the PHYLIP (interleaved)-formatted
+    // file ... (7)").
     let dir = tempfile::tempdir().unwrap();
     let query = dir.path().join("query.phy");
-    let hmmout = dir.path().join("query.hmm");
     std::fs::write(
         &query,
         "2 6\necori_a GAA\necori_b GA-\necori_a TTC\necori_b TTC\n",
@@ -5307,38 +5309,27 @@ fn nhmmer_builds_query_hmm_from_phylip_msa_alias() {
             "phylip",
             "--dna",
             "--noali",
-            "--hmmout",
-            hmmout.to_str().unwrap(),
             query.to_str().unwrap(),
             "hmmer/testsuite/ecori.fa",
         ])
         .output()
         .unwrap();
-
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("Error reading msa from the PHYLIP (interleaved)-formatted file"),
+        "{stderr}"
     );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.contains("# query format asserted:           phylip\n"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("Query:       query  [M=6]"), "{stdout}");
-
-    let saved = std::fs::read_to_string(hmmout).unwrap();
-    assert!(saved.starts_with("HMMER3/f "), "{saved}");
-    assert!(saved.contains("NAME  query\n"), "{saved}");
-    assert!(saved.contains("ALPH  DNA\n"), "{saved}");
-    assert!(saved.contains("NSEQ  2\n"), "{saved}");
+    assert!(stderr.ends_with(" (7)\n\n"), "{stderr}");
 }
 
 #[test]
 fn nhmmer_builds_query_hmm_from_phylips_msa_alias() {
+    // C's PHYLIP reader wants names padded to 10 columns: this alignment
+    // fails to parse in C too ("Error reading msa from the PHYLIP (sequential)-formatted
+    // file ... (7)").
     let dir = tempfile::tempdir().unwrap();
     let query = dir.path().join("query.phys");
-    let hmmout = dir.path().join("query.hmm");
     std::fs::write(&query, "2 6\necori_a GAA\nTTC\necori_b GA-\nTTC\n").unwrap();
 
     let output = Command::new(hmmer())
@@ -5348,31 +5339,18 @@ fn nhmmer_builds_query_hmm_from_phylips_msa_alias() {
             "phylips",
             "--dna",
             "--noali",
-            "--hmmout",
-            hmmout.to_str().unwrap(),
             query.to_str().unwrap(),
             "hmmer/testsuite/ecori.fa",
         ])
         .output()
         .unwrap();
-
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+        stderr.contains("Error reading msa from the PHYLIP (sequential)-formatted file"),
+        "{stderr}"
     );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.contains("# query format asserted:           phylips\n"),
-        "{stdout}"
-    );
-    assert!(stdout.contains("Query:       query  [M=6]"), "{stdout}");
-
-    let saved = std::fs::read_to_string(hmmout).unwrap();
-    assert!(saved.starts_with("HMMER3/f "), "{saved}");
-    assert!(saved.contains("NAME  query\n"), "{saved}");
-    assert!(saved.contains("ALPH  DNA\n"), "{saved}");
-    assert!(saved.contains("NSEQ  2\n"), "{saved}");
+    assert!(stderr.ends_with(" (7)\n\n"), "{stderr}");
 }
 
 #[test]
@@ -5506,13 +5484,13 @@ fn nhmmer_builds_query_hmm_from_embl_sequence() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("Query:       ECORI_EMBL;  [M=6]"),
+        stdout.contains("Query:       ECORI_EMBL  [M=6]"),
         "{stdout}"
     );
 
     let saved = std::fs::read_to_string(hmmout).unwrap();
     assert!(saved.starts_with("HMMER3/f "), "{saved}");
-    assert!(saved.contains("NAME  ECORI_EMBL;\n"), "{saved}");
+    assert!(saved.contains("NAME  ECORI_EMBL\n"), "{saved}");
     assert!(saved.contains("ALPH  DNA\n"), "{saved}");
 }
 
@@ -7594,7 +7572,8 @@ fn hmmalign_accepts_uniprot_informat_assertion() {
 
 #[test]
 fn hmmalign_accepts_stockholm_informat_assertion() {
-    for informat in ["stockholm", "sto"] {
+    // Easel's format name is "stockholm"; "sto" is only a file suffix.
+    for informat in ["stockholm"] {
         let output = Command::new(hmmer())
             .args([
                 "align",

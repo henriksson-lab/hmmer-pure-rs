@@ -134,6 +134,133 @@ pub(crate) fn exit_on_msa_error(e: hmmer_pure_rs::errors::HmmerError) -> ! {
     }
 }
 
+/// C: p7_Fail (hmmer/src/errors.c)
+///
+/// Print `msg` as HMMER's user-error handler does (`"\nError: "`, the
+/// message, a newline, on stderr) and exit with status 1. Stdout is flushed
+/// first, as C's exit() flushes it; callers holding their own buffered
+/// writer must flush it before calling.
+pub(crate) fn p7_fail(msg: impl AsRef<[u8]>) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(b"\nError: ");
+    let _ = err.write_all(msg.as_ref());
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+    std::process::exit(1)
+}
+
+/// C: esl_fatal (hmmer/easel/easel.c)
+///
+/// Print `msg` and a newline on stderr and exit with status 1, flushing
+/// stdout first as [`p7_fail`] does.
+pub(crate) fn esl_fatal(msg: impl AsRef<[u8]>) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let mut err = std::io::stderr().lock();
+    let _ = err.write_all(msg.as_ref());
+    let _ = err.write_all(b"\n");
+    let _ = err.flush();
+    std::process::exit(1)
+}
+
+/// C: none (Rust-only).
+///
+/// How a program words a failure to open a sequence file: the two sets of
+/// messages HMMER's programs use after `esl_sqfile_Open`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeqOpenWording {
+    /// "Failed to open sequence file %s for reading" / "Sequence file %s is
+    /// empty or misformatted" (queries, and hmmsearch's targets).
+    Sequence,
+    /// "Failed to open target sequence database %s for reading" / "Target
+    /// sequence database file %s is empty or misformatted" (phmmer,
+    /// jackhmmer and nhmmer targets).
+    TargetDatabase,
+}
+
+/// C: the `esl_sqfile_Open` failure checks of hmmsearch.c, phmmer.c,
+/// jackhmmer.c, hmmscan.c, nhmmscan.c and hmmalign.c
+///
+/// Report a failure to open the sequence file `file` as those programs do
+/// (with [`p7_fail`]) and exit 1.
+pub(crate) fn exit_seqfile_open_error(
+    e: hmmer_pure_rs::errors::HmmerError,
+    file: &str,
+    wording: SeqOpenWording,
+) -> ! {
+    use hmmer_pure_rs::sequence::SeqFileErrorKind;
+    let hmmer_pure_rs::errors::HmmerError::SeqFile(se) = e else {
+        exit_on_error(e)
+    };
+    let target = wording == SeqOpenWording::TargetDatabase;
+    match se.kind {
+        SeqFileErrorKind::NotFound if target => p7_fail(format!(
+            "Failed to open target sequence database {file} for reading\n"
+        )),
+        SeqFileErrorKind::NotFound => {
+            p7_fail(format!("Failed to open sequence file {file} for reading\n"))
+        }
+        SeqFileErrorKind::BadFormat if target => p7_fail(format!(
+            "Target sequence database file {file} is empty or misformatted\n"
+        )),
+        SeqFileErrorKind::BadFormat => {
+            p7_fail(format!("Sequence file {file} is empty or misformatted\n"))
+        }
+        _ if target => p7_fail(format!(
+            "Unexpected error {} opening target sequence database file {file}\n",
+            se.exit_status()
+        )),
+        _ => p7_fail(format!(
+            "Unexpected error {} opening sequence file {file}\n",
+            se.exit_status()
+        )),
+    }
+}
+
+/// C: the "Parse failed (sequence file %s):\n%s\n" messages of the HMMER programs
+///
+/// The text of C's `"Parse failed (sequence file %s):\n%s\n"` for a read
+/// error, with the message's bytes as C prints them.
+pub(crate) fn seqfile_parse_failed_text(se: &hmmer_pure_rs::sequence::SeqFileError) -> Vec<u8> {
+    let mut msg = format!("Parse failed (sequence file {}):\n", se.file).into_bytes();
+    msg.extend_from_slice(se.message_bytes());
+    msg.push(b'\n');
+    msg
+}
+
+/// C: the `esl_sqio_Read` failure checks of the HMMER programs
+///
+/// Report a failure to read a sequence file as C does: a parse error as
+/// `"Parse failed (sequence file %s):\n%s\n"`, through [`p7_fail`] when
+/// `p7` or else [`esl_fatal`]; anything else as "Unexpected error %d
+/// reading sequence file %s". Exits 1.
+pub(crate) fn exit_seqfile_read_error(
+    e: hmmer_pure_rs::errors::HmmerError,
+    file: &str,
+    p7: bool,
+) -> ! {
+    let text = match &e {
+        hmmer_pure_rs::errors::HmmerError::SeqFile(se)
+            if se.kind == hmmer_pure_rs::sequence::SeqFileErrorKind::Parse =>
+        {
+            seqfile_parse_failed_text(se)
+        }
+        hmmer_pure_rs::errors::HmmerError::SeqFile(se) => format!(
+            "Unexpected error {} reading sequence file {file}",
+            se.exit_status()
+        )
+        .into_bytes(),
+        _ => exit_on_error(e),
+    };
+    if p7 {
+        p7_fail(text)
+    } else {
+        esl_fatal(text)
+    }
+}
+
 /// An option as given on the command line.
 #[derive(Clone, Copy)]
 pub(crate) enum RawOption<'a> {

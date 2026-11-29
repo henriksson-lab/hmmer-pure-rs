@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use clap::Parser;
 
 use crate::subcmd::{GivenOptions, HEADER_RULE};
-use hmmer_pure_rs::alphabet::Alphabet;
 use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
@@ -266,7 +265,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
 
-    validate_sequence_format("hmmscan --qformat", args.qformat.as_deref());
+    // hmmscan.c: decode --qformat.
+    let qformat = args.qformat.as_deref().map(|f| {
+        SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!(
+                "{f} is not a recognized input sequence file format\n"
+            ))
+        })
+    });
 
     logsum::p7_flogsuminit();
 
@@ -324,6 +330,18 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
         std::process::exit(1);
     });
+
+    // hmmscan.c: open the query sequence file once the database's alphabet is
+    // known, before the output files and the header.
+    let seqfile_name = args.seqfile.display().to_string();
+    let mut sqf = sequence::SeqFile::open_digital(&args.seqfile, qformat, scanner.alphabet())
+        .unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqfile_name,
+                crate::subcmd::SeqOpenWording::Sequence,
+            )
+        });
 
     let mut tblout_file = args.tblout.as_ref().map(|p| {
         crate::subcmd::hmmsearch::create_output_file_or_exit(
@@ -385,18 +403,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         line_width: (!args.notextw).then(|| args.textw.unwrap_or(120)),
         ..ReportOptions::default()
     };
-    let abc = scanner.alphabet().clone();
-    let mut sqf =
-        open_query_seq_file(&args.seqfile, &abc, args.qformat.as_deref()).unwrap_or_else(|e| {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        });
 
     let mut sq = Sequence::new();
     let mut query_idx = 0usize;
     while sqf.read(&mut sq).unwrap_or_else(|e| {
-        eprintln!("Error reading sequence file: {}", e);
-        std::process::exit(1);
+        out.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        crate::subcmd::exit_seqfile_read_error(e, &seqfile_name, false)
     }) {
         query_idx += 1;
         crate::report::write_sequence_query_header(
@@ -685,27 +698,6 @@ fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> st
     }
     writeln!(out, "{HEADER_RULE}")?;
     writeln!(out)
-}
-
-fn validate_sequence_format(label: &str, format: Option<&str>) {
-    if let Some(format) = format {
-        if SequenceFormat::from_name(format).is_none() {
-            eprintln!("{label}={format} is not a recognized input sequence file format");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn open_query_seq_file(
-    path: &std::path::Path,
-    abc: &Alphabet,
-    format: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn std::io::Read>>> {
-    if let Some(format) = format {
-        sequence::open_seq_file_with_format(path, abc, SequenceFormat::from_name(format).unwrap())
-    } else {
-        sequence::open_seq_file(path, abc)
-    }
 }
 
 /// Pipeline options from the hmmscan command line (C: the `go` options read by

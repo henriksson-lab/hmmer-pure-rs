@@ -1,7 +1,7 @@
 //! hmmalign — align sequences to a profile HMM.
 
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
@@ -167,15 +167,21 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     });
 
     let mut sequences = Vec::new();
-    let mut sqf = open_seq_file_maybe_stdin(&args.seqfile, &abc, informat).unwrap_or_else(|e| {
-        eprintln!("Error opening sequence file: {}", e);
-        std::process::exit(1);
-    });
+    // hmmalign.c:173-189.
+    let seqfile_name = args.seqfile.display().to_string();
+    let mut sqf =
+        sequence::SeqFile::open_digital(&args.seqfile, informat, &abc).unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqfile_name,
+                crate::subcmd::SeqOpenWording::Sequence,
+            )
+        });
     let mut sq = Sequence::new();
-    while sqf.read(&mut sq).unwrap_or_else(|e| {
-        eprintln!("Error reading sequence file: {}", e);
-        std::process::exit(1);
-    }) {
+    while sqf
+        .read(&mut sq)
+        .unwrap_or_else(|e| crate::subcmd::exit_seqfile_read_error(e, &seqfile_name, false))
+    {
         sequences.push(sq.clone());
     }
 
@@ -223,25 +229,6 @@ fn read_hmms_maybe_stdin(
         hmmfile::read_hmms_auto(BufReader::new(stdin.lock()))
     } else {
         hmmfile::read_hmm_file_auto(path)
-    }
-}
-
-fn open_seq_file_maybe_stdin(
-    path: &std::path::Path,
-    abc: &Alphabet,
-    format: Option<SequenceFormat>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn Read>>> {
-    if path == std::path::Path::new("-") {
-        let sqf = sequence::SeqFile::new(Box::new(std::io::stdin()) as Box<dyn Read>, abc.clone());
-        Ok(if let Some(format) = format {
-            sqf.with_format(format)
-        } else {
-            sqf
-        })
-    } else if let Some(format) = format {
-        sequence::open_seq_file_with_format(path, abc, format)
-    } else {
-        sequence::open_seq_file(path, abc)
     }
 }
 

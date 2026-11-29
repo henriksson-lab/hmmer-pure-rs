@@ -6,6 +6,64 @@ fn hmmer() -> &'static str {
     env!("CARGO_BIN_EXE_hmmer")
 }
 
+/// Run `sub args` with the Rust binary and `c_name args` with the C binary
+/// (from the crate root, `stdin` piped in when given); both must exit with
+/// the same status and print the same stdout and stderr, apart from the
+/// `# CPU time` and `# Mc/sec` lines. Returns the Rust run.
+fn assert_matches_c(
+    c_name: &str,
+    sub: &str,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> std::process::Output {
+    let run = |program: &str, sub: Option<&str>| {
+        let mut cmd = Command::new(program);
+        if let Some(s) = sub {
+            cmd.arg(s);
+        }
+        let mut child = cmd
+            .args(args)
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(input) = stdin {
+            let _ = child.stdin.take().unwrap().write_all(input);
+        }
+        child.wait_with_output().unwrap()
+    };
+    let c = run(&format!("hmmer/src/{c_name}"), None);
+    let r = run(hmmer(), Some(sub));
+    let filter = |b: &[u8]| -> String {
+        String::from_utf8_lossy(b)
+            .lines()
+            .filter(|l| !l.starts_with("# CPU time") && !l.starts_with("# Mc/sec"))
+            .map(|l| format!("{l}\n"))
+            .collect()
+    };
+    assert_eq!(
+        c.status.code(),
+        r.status.code(),
+        "{c_name} {args:?}: exit status"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&c.stderr),
+        String::from_utf8_lossy(&r.stderr),
+        "{c_name} {args:?}: stderr"
+    );
+    assert_eq!(
+        filter(&c.stdout),
+        filter(&r.stdout),
+        "{c_name} {args:?}: stdout"
+    );
+    r
+}
+
 fn write_bad_sequence_pair(dir: &tempfile::TempDir) -> (std::path::PathBuf, std::path::PathBuf) {
     let good = dir.path().join("good.fa");
     let bad = dir.path().join("bad.fa");
@@ -94,79 +152,56 @@ fn search_output_file_open_failures_use_c_style_messages() {
 
 #[test]
 fn hmmsearch_tformat_rejects_unknown_formats_explicitly() {
-    let output = Command::new(hmmer())
-        .args([
-            "search",
+    // C: p7_Fail("%s is not a recognized sequence database file format").
+    let r = assert_matches_c(
+        "hmmsearch",
+        "search",
+        &[
+            "--tformat",
+            "bogus",
+            "missing-query.hmm",
+            "missing-targets.fa",
+        ],
+        None,
+    );
+    assert!(!r.status.success());
+    // selex is an Easel format: the missing file is what fails.
+    assert_matches_c(
+        "hmmsearch",
+        "search",
+        &[
             "--tformat",
             "selex",
             "missing-query.hmm",
             "missing-targets.fa",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("hmmsearch --tformat=selex is not a recognized input sequence file format")
+        ],
+        None,
     );
 }
 
 #[test]
 fn phmmer_qformat_tformat_reject_unknown_formats_explicitly() {
-    for (flag, message) in [
-        (
-            "--qformat",
-            "phmmer --qformat=selex is not a recognized input sequence file format",
-        ),
-        (
-            "--tformat",
-            "phmmer --tformat=selex is not a recognized input sequence file format",
-        ),
-    ] {
-        let output = Command::new(hmmer())
-            .args([
-                "phmmer",
-                flag,
-                "selex",
-                "missing-query.fa",
-                "missing-targets.fa",
-            ])
-            .output()
-            .unwrap();
-
-        assert!(!output.status.success(), "phmmer accepted {flag} selex");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(message), "{stderr}");
+    for flag in ["--qformat", "--tformat"] {
+        let r = assert_matches_c(
+            "phmmer",
+            "phmmer",
+            &[flag, "bogus", "missing-query.fa", "missing-targets.fa"],
+            None,
+        );
+        assert!(!r.status.success(), "phmmer accepted {flag} bogus");
     }
 }
 
 #[test]
 fn jackhmmer_qformat_tformat_reject_unknown_formats_explicitly() {
-    for (flag, message) in [
-        (
-            "--qformat",
-            "jackhmmer --qformat=selex is not a recognized input sequence file format",
-        ),
-        (
-            "--tformat",
-            "jackhmmer --tformat=selex is not a recognized input sequence file format",
-        ),
-    ] {
-        let output = Command::new(hmmer())
-            .args([
-                "jackhmmer",
-                flag,
-                "selex",
-                "missing-query.fa",
-                "missing-targets.fa",
-            ])
-            .output()
-            .unwrap();
-
-        assert!(!output.status.success(), "jackhmmer accepted {flag} selex");
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(message), "{stderr}");
+    for flag in ["--qformat", "--tformat"] {
+        let r = assert_matches_c(
+            "jackhmmer",
+            "jackhmmer",
+            &[flag, "bogus", "missing-query.fa", "missing-targets.fa"],
+            None,
+        );
+        assert!(!r.status.success(), "jackhmmer accepted {flag} bogus");
     }
 }
 
@@ -254,62 +289,40 @@ fn jackhmmer_accepts_then_rejects_hidden_prohibited_c_options() {
 
 #[test]
 fn scan_qformat_rejects_unknown_formats_explicitly() {
-    for (command, message) in [
-        (
-            "scan",
-            "hmmscan --qformat=selex is not a recognized input sequence file format",
-        ),
-        (
-            "nhmmscan",
-            "nhmmscan --qformat=selex is not a recognized input sequence file format",
-        ),
-    ] {
-        let output = Command::new(hmmer())
-            .args([
-                command,
+    for (c_name, sub) in [("hmmscan", "scan"), ("nhmmscan", "nhmmscan")] {
+        let r = assert_matches_c(
+            c_name,
+            sub,
+            &[
                 "--qformat",
-                "selex",
+                "bogus",
                 "missing-models.hmm",
                 "missing-query.fa",
-            ])
-            .output()
-            .unwrap();
-
-        assert!(
-            !output.status.success(),
-            "{command} accepted --qformat selex"
+            ],
+            None,
         );
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains(message), "{stderr}");
+        assert!(!r.status.success(), "{c_name} accepted --qformat bogus");
     }
 }
 
 #[test]
 fn hmmsearch_tformat_fasta_rejects_swissprot_input() {
-    let output = Command::new(hmmer())
-        .args([
-            "search",
+    // C: "Parse failed (sequence file ...): Line 1: unexpected char I;
+    // expected FASTA to start with >", after the query header.
+    let r = assert_matches_c(
+        "hmmsearch",
+        "search",
+        &[
             "--tformat",
             "fasta",
             "--noali",
             "hmmer/tutorial/fn3.hmm",
             "hmmer/tutorial/7LESS_DROME",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.contains("# targ <seqfile> format asserted:  fasta"),
-        "{stdout}"
+        ],
+        None,
     );
-    assert!(stdout.contains("Query:       fn3"), "{stdout}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("unrecognized sequence file record start"),
-        "{stderr}"
-    );
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stdout).contains("Query:       fn3"));
 }
 
 #[test]
@@ -350,22 +363,20 @@ fn hmmscan_rejects_conflicting_model_cutoffs_before_io() {
 
 #[test]
 fn nhmmer_tformat_rejects_non_fasta_explicitly() {
-    let output = Command::new(hmmer())
-        .args([
+    for fmt in ["stockholm", "bogus"] {
+        let r = assert_matches_c(
             "nhmmer",
-            "--tformat",
-            "stockholm",
-            "missing-query.hmm",
-            "missing-targets.fa",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains(
-        "nhmmer --tformat=stockholm is not implemented: supported target format assertions are fasta and fmindex"
-    ));
+            "nhmmer",
+            &[
+                "--tformat",
+                fmt,
+                "hmmer/tutorial/MADE1.hmm",
+                "missing-targets.fa",
+            ],
+            None,
+        );
+        assert!(!r.status.success());
+    }
 }
 
 #[test]
@@ -444,56 +455,52 @@ fn nhmmer_rejects_max_with_fmindex_targets() {
             db.to_str().unwrap(),
         ],
     ] {
+        let explicit = args.contains(&"--tformat");
         let output = Command::new(hmmer()).args(args).output().unwrap();
         assert!(!output.status.success());
         let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(
-            stderr.contains("--max flag is incompatible with the fmindex target type"),
-            "{stderr}"
-        );
+        // nhmmer.c:741-746: the message depends on whether fmindex was given.
+        let expected = if explicit {
+            "--max flag is incompatible with the fmindex target type"
+        } else {
+            "Failed to autodetect target sequence format; --max flag is compatible only with sequence formats"
+        };
+        assert!(stderr.contains(expected), "{stderr}");
     }
 }
 
 #[test]
 fn nhmmer_qformat_rejects_unknown_query_format() {
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmer",
+    let r = assert_matches_c(
+        "nhmmer",
+        "nhmmer",
+        &[
             "--qformat",
             "bogus",
             "missing-query.fa",
             "missing-targets.fa",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
+        ],
+        None,
+    );
     assert!(
-        stderr.contains("nhmmer --qformat=bogus is not implemented"),
-        "{stderr}"
+        String::from_utf8_lossy(&r.stderr).contains("bogus is not a recognized input file format")
     );
 }
 
 #[test]
 fn nhmmer_qformat_rejects_explicit_hmm_like_c() {
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmer",
+    let r = assert_matches_c(
+        "nhmmer",
+        "nhmmer",
+        &[
             "--qformat",
             "hmm",
             "missing-query.hmm",
             "missing-targets.fa",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("nhmmer --qformat=hmm is not implemented"),
-        "{stderr}"
+        ],
+        None,
     );
+    assert!(!r.status.success());
 }
 
 #[test]
@@ -528,26 +535,21 @@ fn nhmmer_qformat_afa_rejects_unequal_aligned_fasta_rows() {
     let dir = tempfile::tempdir().unwrap();
     let query = dir.path().join("bad.afa");
     std::fs::write(&query, ">q1\nGAATTC\n>q2\nGAATT\n").unwrap();
-
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmer",
+    // C: "Error reading msa from the aligned FASTA-formatted file ... (7)".
+    let r = assert_matches_c(
+        "nhmmer",
+        "nhmmer",
+        &[
             "--qformat",
             "afa",
             "--dna",
             "--noali",
             query.to_str().unwrap(),
             "hmmer/testsuite/ecori.fa",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("aligned FASTA sequence q2 has aligned length 5, expected 6"),
-        "{stderr}"
+        ],
+        None,
     );
+    assert!(!r.status.success());
 }
 
 #[test]
@@ -568,27 +570,20 @@ fn nhmmer_requires_qformat_for_non_hmm_query_stdin() {
 
 #[test]
 fn nhmmer_tformat_fasta_rejects_non_fasta_target_without_panic() {
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmer",
+    let r = assert_matches_c(
+        "nhmmer",
+        "nhmmer",
+        &[
             "--tformat",
             "fasta",
             "--noali",
             "hmmer/testsuite/ecori.hmm",
             "hmmer/easel/formats/genbank",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("Query:       ecori"), "{stdout}");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("unrecognized sequence file record start"),
-        "{stderr}"
+        ],
+        None,
     );
-    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!r.status.success());
+    assert!(!String::from_utf8_lossy(&r.stderr).contains("panicked"));
 }
 
 #[test]
@@ -1051,10 +1046,19 @@ fn phmmer_rejects_ambiguous_or_unrewindable_stdin() {
 
 #[test]
 fn jackhmmer_rejects_target_stdin() {
-    let output = run_with_stdin(&["jackhmmer", "hmmer/testsuite/20aa-alitest.fa", "-"], b"");
+    // C rejects `-` as <seqdb> on the command line (with its usage); Rust
+    // reports the C message for a database that cannot be rewound.
+    let target = std::fs::read("hmmer/testsuite/20aa-alitest.fa").unwrap();
+    let output = run_with_stdin(
+        &["jackhmmer", "hmmer/testsuite/20aa-alitest.fa", "-"],
+        &target,
+    );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("may not be '-'"), "{stderr}");
+    assert!(
+        stderr.contains("isn't rewindable; jackhmmer requires that it is"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1516,8 +1520,13 @@ fn hmmer2_ascii_input_gap_is_explicitly_documented() {
     let hmm = dir.path().join("legacy.hmm");
     std::fs::write(&hmm, "HMMER2.0\nNAME  legacy\n//\n").unwrap();
 
+    // The sequence file is opened first, as in C.
     let output = Command::new(hmmer())
-        .args(["search", hmm.to_str().unwrap(), "missing.fa"])
+        .args([
+            "search",
+            hmm.to_str().unwrap(),
+            "hmmer/testsuite/20aa-alitest.fa",
+        ])
         .output()
         .unwrap();
 
@@ -1534,26 +1543,20 @@ fn search_commands_reject_empty_sequence_input() {
     let dir = tempfile::tempdir().unwrap();
     let empty = dir.path().join("empty.fa");
     std::fs::write(&empty, "").unwrap();
-
-    let output = Command::new(hmmer())
-        .args(["search", "hmmer/tutorial/fn3.hmm", empty.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("no sequences found"), "{stderr}");
-
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmer",
-            "hmmer/tutorial/MADE1.hmm",
-            empty.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("no sequences found"), "{stderr}");
+    // C: "Sequence file %s is empty or misformatted"; nhmmer then tries an
+    // FM index: "Failed to autodetect format for target sequence database".
+    assert_matches_c(
+        "hmmsearch",
+        "search",
+        &["hmmer/tutorial/fn3.hmm", empty.to_str().unwrap()],
+        None,
+    );
+    assert_matches_c(
+        "nhmmer",
+        "nhmmer",
+        &["hmmer/tutorial/MADE1.hmm", empty.to_str().unwrap()],
+        None,
+    );
 }
 
 #[test]
@@ -1561,26 +1564,20 @@ fn nhmmscan_rejects_empty_sequence_input() {
     let dir = tempfile::tempdir().unwrap();
     let hmmdb = dir.path().join("made1.hmm");
     std::fs::copy("hmmer/tutorial/MADE1.hmm", &hmmdb).unwrap();
-    let press = Command::new(hmmer())
-        .args(["press", "-f", hmmdb.to_str().unwrap()])
+    let press = Command::new("hmmer/src/hmmpress")
+        .arg(hmmdb.to_str().unwrap())
         .output()
         .unwrap();
-    assert!(
-        press.status.success(),
-        "{}",
-        String::from_utf8_lossy(&press.stderr)
-    );
+    assert!(press.status.success());
     let empty = dir.path().join("empty.fa");
     std::fs::write(&empty, "").unwrap();
-
-    let output = Command::new(hmmer())
-        .args(["nhmmscan", hmmdb.to_str().unwrap(), empty.to_str().unwrap()])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("no sequences found"), "{stderr}");
+    let r = assert_matches_c(
+        "nhmmscan",
+        "nhmmscan",
+        &[hmmdb.to_str().unwrap(), empty.to_str().unwrap()],
+        None,
+    );
+    assert!(!r.status.success());
 }
 
 #[test]
@@ -1606,20 +1603,19 @@ fn nhmmer_rejects_amino_hmm_without_panic() {
 
 #[test]
 fn nhmmer_rna_assertion_rejects_dna_hmm() {
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmer",
+    // C: p7_hmmfile_Read with an RNA alphabet fails with eslEINCOMPAT.
+    let r = assert_matches_c(
+        "nhmmer",
+        "nhmmer",
+        &[
             "--rna",
             "--noali",
             "hmmer/testsuite/ecori.hmm",
             "hmmer/testsuite/ecori.fa",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("expected RNA query HMM"), "{stderr}");
+        ],
+        None,
+    );
+    assert!(!r.status.success());
 }
 
 #[test]
@@ -1627,105 +1623,51 @@ fn phmmer_rejects_empty_sequence_input() {
     let dir = tempfile::tempdir().unwrap();
     let empty = dir.path().join("empty.fa");
     std::fs::write(&empty, "").unwrap();
-
-    let output = Command::new(hmmer())
-        .args([
-            "phmmer",
-            empty.to_str().unwrap(),
-            "hmmer/testsuite/20aa-alitest.fa",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("no sequences found"), "{stderr}");
-
-    let output = Command::new(hmmer())
-        .args([
-            "phmmer",
-            "hmmer/testsuite/20aa-alitest.fa",
-            empty.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("no sequences found"), "{stderr}");
+    for args in [
+        [empty.to_str().unwrap(), "hmmer/testsuite/20aa-alitest.fa"],
+        ["hmmer/testsuite/20aa-alitest.fa", empty.to_str().unwrap()],
+    ] {
+        let r = assert_matches_c("phmmer", "phmmer", &args, None);
+        assert!(!r.status.success());
+    }
 }
 
 #[test]
 fn sequence_commands_reject_malformed_records_without_panic() {
     let dir = tempfile::tempdir().unwrap();
     let (good, bad) = write_bad_sequence_pair(&dir);
+    let good = good.to_string_lossy().into_owned();
+    let bad = bad.to_string_lossy().into_owned();
 
-    let cases: Vec<(&str, Vec<String>)> = vec![
+    // C: "Parse failed (sequence file ...):\nLine 2: illegal character #".
+    for (c_name, sub, args) in [
+        ("phmmer", "phmmer", vec![bad.as_str(), good.as_str()]),
+        ("phmmer", "phmmer", vec![good.as_str(), bad.as_str()]),
         (
-            "phmmer bad query",
-            vec![
-                "phmmer".to_string(),
-                bad.to_string_lossy().into_owned(),
-                good.to_string_lossy().into_owned(),
-            ],
+            "hmmalign",
+            "align",
+            vec!["hmmer/testsuite/20aa.hmm", bad.as_str()],
         ),
         (
-            "phmmer bad target",
-            vec![
-                "phmmer".to_string(),
-                good.to_string_lossy().into_owned(),
-                bad.to_string_lossy().into_owned(),
-            ],
+            "jackhmmer",
+            "jackhmmer",
+            vec!["-N", "1", bad.as_str(), good.as_str()],
         ),
-        (
-            "hmmalign bad sequence",
-            vec![
-                "align".to_string(),
-                "hmmer/testsuite/20aa.hmm".to_string(),
-                bad.to_string_lossy().into_owned(),
-            ],
-        ),
-        (
-            "jackhmmer bad query",
-            vec![
-                "jackhmmer".to_string(),
-                "-N".to_string(),
-                "1".to_string(),
-                bad.to_string_lossy().into_owned(),
-                good.to_string_lossy().into_owned(),
-            ],
-        ),
-    ];
-
-    for (label, args) in cases {
-        let output = Command::new(hmmer()).args(args).output().unwrap();
-        assert!(!output.status.success(), "{label} succeeded unexpectedly");
-        let stdout = String::from_utf8(output.stdout).unwrap();
-        if label == "phmmer bad target" {
-            assert!(stdout.contains("Query:       q  [L=20]"), "{stdout}");
-        }
-        let stderr = String::from_utf8(output.stderr).unwrap();
-        assert!(stderr.contains("Illegal symbol"), "{label}: {stderr}");
-        assert!(!stderr.contains("panicked"), "{label}: {stderr}");
+    ] {
+        let r = assert_matches_c(c_name, sub, &args, None);
+        assert!(!r.status.success(), "{c_name} {args:?} succeeded");
+        assert!(String::from_utf8_lossy(&r.stderr).contains("illegal character #"));
     }
 
     let hmmdb = dir.path().join("models.hmm");
     std::fs::copy("hmmer/tutorial/fn3.hmm", &hmmdb).unwrap();
-    let press = Command::new(hmmer())
-        .args(["press", "-f", hmmdb.to_str().unwrap()])
+    let press = Command::new("hmmer/src/hmmpress")
+        .arg(hmmdb.to_str().unwrap())
         .output()
         .unwrap();
-    assert!(
-        press.status.success(),
-        "{}",
-        String::from_utf8_lossy(&press.stderr)
-    );
-    let output = Command::new(hmmer())
-        .args(["scan", hmmdb.to_str().unwrap(), bad.to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Illegal symbol"), "{stderr}");
-    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(press.status.success());
+    let r = assert_matches_c("hmmscan", "scan", &[hmmdb.to_str().unwrap(), &bad], None);
+    assert!(!r.status.success());
 }
 
 #[test]

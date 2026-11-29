@@ -87,6 +87,18 @@ under "Behaviour changes" below; those are fixes towards C.
   neon_*}`. The `unsafe` parsers in `simd::fwd_filter`, `simd::bck_filter`
   and `simd::ssv_longtarget::p7_ssv_filter_longtarget` stay public with
   documented preconditions.
+- **Sequence file reading is a port of Easel's `esl_sqio`.**
+  `sequence::SeqFile` reports failures as the new `HmmerError::SeqFile`
+  variant (a `SeqFileError` with C's message, file, format and line) instead
+  of `HmmerError::Format`/`Io`. `open_seq_file` and friends fail at open for a
+  missing, empty or unrecognizable file. `SequenceFormat` is
+  `#[non_exhaustive]` and gained `Daemon`, `Hmmpgmd`, `Ncbi`, `FmIndex` and
+  `Alignment(MsaFormat)`; the `Stockholm` variant became
+  `Alignment(MsaFormat::Stockholm)`. Records are parsed as Easel does: an
+  EMBL ID line's name keeps a trailing newline when nothing follows it, the
+  GenBank description is the DEFINITION line only and the accession comes
+  from VERSION, zero-length EMBL/GenBank/alignment records are allowed, and
+  lines have no length limit.
 - **Report writers return `io::Result`.** They no longer panic on write
   errors.
 - **New option fields.** `NucleotideSearchOptions` has new fields
@@ -126,6 +138,14 @@ Also new:
 - **Examples.** There is one runnable example per command in `examples/`.
 - **Threads.** Searchers and scanners take a `threads` option. Results do
   not depend on the thread count.
+- **`sequence::SeqFile::open`/`open_digital`** open a sequence file as
+  Easel's `esl_sqfile_Open`/`OpenDigital` do; `guess_alphabet`,
+  `set_digital`, `format`, `is_rewindable`, `with_window_reads` and
+  `set_alphabet_text_validated` follow Easel. `SeqFileError` carries
+  `kind`, `message` (C's `esl_sqfile_GetErrorBuf` text), `file`, `format`,
+  `line`, `message_bytes()`, `report()` and `exit_status()`.
+  `SequenceFormat::description`/`is_alignment`/`msa_format` and
+  `fm_build::PreparedFmDatabase::from_seq_file` are new.
 - **`msa::MsaFile`** opens an alignment file as Easel's `esl_msafile_Open`
   does: it guesses the format (`esl_msafile_GuessFileFormat`) and the
   alphabet when they are not given, and reads one alignment at a time with
@@ -135,6 +155,42 @@ Also new:
   Easel's format names.
 
 ### Behaviour changes (C-parity fixes)
+
+**Sequence file input (all programs)**
+
+- **Sequence files are read as Easel reads them.** The new
+  `sequence::SeqFile` ports `esl_sqfile_Open` and the `esl_sqio_ascii`
+  readers: the format is guessed from a `.fa`/`.gb` suffix or the first
+  nonblank line, otherwise the file is opened as an alignment; every parse
+  error has C's message and line (`Line 2: illegal character 1`), including
+  non-ASCII characters and `~`/`.`/`_` handling; DAEMON, hmmpgmd and all
+  alignment formats can be read as sequences; `.gz` files are decompressed.
+  A truncated EMBL/GenBank record (no `//`) used to be accepted and searched;
+  it now fails with "Unexpected EOF; file truncated?" as in C.
+- **Each program reports open, read and empty failures as C does**
+  (hmmsearch, phmmer, jackhmmer, hmmscan, nhmmscan, hmmalign, nhmmer,
+  makehmmerdb and hmmpgmd's `--seqdb` loading): C's message ("Failed to
+  open sequence file %s for reading", "Target sequence database file %s is
+  empty or misformatted", "Parse failed (sequence file %s):", ...), on the
+  same stream, after the same stdout (files are opened before the header,
+  as in C), with exit status 1. A file with no sequences is searched as an
+  empty database instead of failing with "no sequences found"; zero-target
+  statistics print C's `-nan`. `--tformat`/`--qformat`/`--informat` accept
+  every Easel format name and reject unknown ones with C's message. A
+  target on stdin fails only when a second query needs it again ("isn't
+  rewindable"), after the first query's output, as in C.
+- **nhmmer query detection is a port of nhmmer.c.** HMM, then (except from
+  stdin) an alignment through `msa::MsaFile`, then sequences; aligned FASTA
+  of several sequences is ambiguous; `--qformat` and `--qsingle_seqs` as in
+  C, with C's messages and statuses ("Error reading msa from the
+  Stockholm-formatted file %s (26)", "Unable to guess alphabet for the
+  query file %s", ...). Queries are read one at a time, so a bad later
+  query fails after the earlier queries' output, as in C. The target is
+  opened once, its alphabet guessed and checked as C does, and an FM index
+  is tried only when the file is not a sequence file.
+- **makehmmerdb prints C's header on stdout** and reads any sequence format.
+- **hmmscan printed one blank line too few** after "[No targets detected
+  that satisfy reporting thresholds]".
 
 **All text output**
 

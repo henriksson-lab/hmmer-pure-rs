@@ -112,12 +112,41 @@ impl PreparedFmDatabase {
                 }
             }
         };
-        let amino = abc_type == AlphabetType::Amino;
         let abc = match abc_type {
             AlphabetType::Amino => Alphabet::amino(),
             AlphabetType::Rna => Alphabet::rna(),
             _ => Alphabet::dna(),
         };
+        let sqf = sequence::SeqFile::new(std::io::Cursor::new(input), abc.clone());
+        // C reads DNA in windows (esl_sqio_ReadBlock, makehmmerdb.c:605).
+        let sqf = if abc_type == AlphabetType::Amino {
+            sqf
+        } else {
+            sqf.with_window_reads()
+        };
+        Self::from_seq_file(sqf, &abc, options)
+    }
+
+    /// C: the input part of makehmmerdb.c `main` after the alphabet is known:
+    /// read every sequence of `sqf` (digitized with `abc`, which must be the
+    /// alphabet `sqf` reads with) and split them into blocks.
+    ///
+    /// Read errors are returned as they come from [`sequence::SeqFile::read`];
+    /// an input without sequences is [`HmmerError::NotFound`].
+    pub fn from_seq_file<R: Read>(
+        sqf: sequence::SeqFile<R>,
+        abc: &Alphabet,
+        options: &FmBuildOptions,
+    ) -> HmmerResult<Self> {
+        validate_bin_length(options.bin_length).map_err(HmmerError::InvalidArg)?;
+        validate_sa_freq(options.sa_freq).map_err(HmmerError::InvalidArg)?;
+        if options.block_size == 0 {
+            return Err(HmmerError::InvalidArg(
+                "Invalid block size: --block_size must be > 0".into(),
+            ));
+        }
+        let amino = abc.abc_type == AlphabetType::Amino;
+        let abc = abc.clone();
         let fm_alphabet = if amino {
             FmAlphabet::amino()
         } else {
@@ -126,7 +155,6 @@ impl PreparedFmDatabase {
         let mut all_text = Vec::new();
         let mut seq_data = Vec::new();
         let mut ambig_ranges = Vec::new();
-        let sqf = sequence::SeqFile::new(std::io::Cursor::new(input), abc.clone());
         read_sequences(
             sqf,
             &abc,

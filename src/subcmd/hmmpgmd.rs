@@ -426,33 +426,117 @@ fn load_hmmdb(hmmdb: &Path) -> ServerState {
     }))
 }
 
+/// C: p7_seqcache_Open (hmmer/src/cachedb.c), as hmmdmstr.c:529-533 calls
+/// it: any failure is "Failed to cache %s (%d)" with Easel's status, after
+/// the sanity-check lines C prints on stdout.
+///
+/// The database is the hmmpgmd format: a `#<residues> <sequences> <dbs>
+/// <count> <K>... <id>` line, then FASTA. A plain FASTA file without the
+/// header line is also accepted (a Rust extension; C rejects it).
 fn load_seqdb(seqdb: &PathBuf) -> ServerState {
     logsum::p7_flogsuminit();
 
     let abc = Alphabet::amino();
-
-    eprintln!("Loading sequence database: {}", seqdb.display());
-    let mut sqf = sequence::SeqFile::new(
-        File::open(seqdb).unwrap_or_else(|e| {
-            eprintln!("Error opening sequence database: {}", e);
-            std::process::exit(1);
-        }),
-        abc.clone(),
-    )
-    .with_fasta_only();
+    let name = seqdb.display().to_string();
+    let fail =
+        |status: i32| -> ! { crate::subcmd::p7_fail(format!("Failed to cache {name} ({status})")) };
+    // cachedb.c:72: esl_sqfile_Open(seqfile, eslSQFILE_FASTA).
+    if let Err(e) = sequence::SeqFile::open(seqdb, Some(sequence::SequenceFormat::Fasta)) {
+        match e {
+            hmmer_pure_rs::errors::HmmerError::SeqFile(se) => fail(se.exit_status()),
+            e => crate::subcmd::exit_on_error(e),
+        }
+    }
+    // cachedb.c:87-115: the header line.
+    let mut first_line = String::new();
+    if let Ok(file) = File::open(seqdb) {
+        let _ = BufReader::new(file).read_line(&mut first_line);
+    }
+    let header = first_line.strip_prefix('#').map(|rest| {
+        let mut nums = rest
+            .split_whitespace()
+            .map(|t| t.parse::<i64>().unwrap_or(0));
+        let res_cnt = nums.next().unwrap_or(0);
+        let seq_cnt = nums.next().unwrap_or(0);
+        let db_cnt = nums.next().unwrap_or(0);
+        (res_cnt, seq_cnt, db_cnt)
+    });
+    if let Some((_, _, db_cnt)) = header {
+        if db_cnt > 32 {
+            fail(7);
+        }
+    }
+    let format = if header.is_some() {
+        sequence::SequenceFormat::Hmmpgmd
+    } else {
+        sequence::SequenceFormat::Fasta
+    };
+    let mut sqf =
+        sequence::SeqFile::open_digital(seqdb, Some(format), &abc).unwrap_or_else(|e| match e {
+            hmmer_pure_rs::errors::HmmerError::SeqFile(se) => fail(se.exit_status()),
+            e => crate::subcmd::exit_on_error(e),
+        });
+    let mut res_size = header.map_or(i64::MAX, |(r, n, _)| r + n + 1);
     let mut sequences = Vec::new();
     let mut sq = Sequence::new();
-    while sqf.read(&mut sq).unwrap_or_else(|e| {
-        eprintln!("Error reading sequence database: {}", e);
-        std::process::exit(1);
-    }) {
+    loop {
+        match sqf.read(&mut sq) {
+            Ok(true) => {}
+            Ok(false) => break,
+            Err(hmmer_pure_rs::errors::HmmerError::SeqFile(se)) => {
+                println!(
+                    "Unexpected error {} at {}",
+                    se.exit_status(),
+                    sequences.len()
+                );
+                fail(se.exit_status());
+            }
+            Err(e) => crate::subcmd::exit_on_error(e),
+        }
+        let inx = sequences.len();
+        if let Some((_, seq_cnt, db_cnt)) = header {
+            // cachedb.c:157-179: the sanity checks.
+            if inx as i64 >= seq_cnt {
+                println!("inx: {inx}");
+                fail(7);
+            }
+            let n1 = sq.n as i64 + 1;
+            if n1 > res_size {
+                println!("inx: {inx} size {n1} {res_size}");
+                fail(7);
+            }
+            let key_word = sq.desc.split(' ').next().unwrap_or("");
+            let mut db_key: i64 = 0;
+            for (bit, c) in key_word.bytes().enumerate() {
+                if c == b'1' && bit < 62 {
+                    db_key += 1 << bit;
+                }
+            }
+            if db_cnt < 62 && db_key >= (1i64 << (db_cnt + 1)) {
+                println!("inx: {inx} db {db_key} {key_word}");
+                fail(7);
+            }
+            res_size -= n1;
+        }
         sequences.push(sq.clone());
-        sq.reuse();
+    }
+    if let Some((_, seq_cnt, _)) = header {
+        // cachedb.c:210-214.
+        let inx = sequences.len();
+        if inx as i64 != seq_cnt {
+            println!("inx:: {inx} {seq_cnt}");
+            fail(7);
+        }
+        if res_size != 1 {
+            println!("inx:: {inx} size 1 {res_size}");
+            fail(7);
+        }
     }
     if sequences.is_empty() {
         eprintln!("Error: no sequences found in {}", seqdb.display());
         std::process::exit(1);
     }
+    eprintln!("Loading sequence database: {}", seqdb.display());
     eprintln!("Loaded {} sequences", sequences.len());
 
     ServerState::Seq(Box::new(SeqDbState {

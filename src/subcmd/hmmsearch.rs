@@ -334,14 +334,26 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     );
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
-    if let Some(format) = args.tformat.as_deref() {
-        if SequenceFormat::from_name(format).is_none() {
-            eprintln!(
-                "hmmsearch --tformat={format} is not a recognized input sequence file format",
-            );
-            std::process::exit(1);
-        }
-    }
+    // C: serial_master decodes --tformat, then opens the target database
+    // before the HMM file (hmmsearch.c:386-396).
+    let tformat = args.tformat.as_deref().map(|format| {
+        SequenceFormat::from_name(format).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!(
+                "{format} is not a recognized sequence database file format\n"
+            ))
+        })
+    });
+    let seqdb_name = args.seqdb.display().to_string();
+    let mut first_sqf = Some(
+        sequence::SeqFile::open(&args.seqdb, tformat).unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqdb_name,
+                crate::subcmd::SeqOpenWording::Sequence,
+            )
+        }),
+    );
+    let db_rewindable = first_sqf.as_ref().is_some_and(|f| f.is_rewindable());
 
     // `--cpu 0` is HMMER's explicit serial/threading-off mode.
     if args.cpu > 0 {
@@ -364,12 +376,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error reading HMM file: {}", e);
         std::process::exit(1);
     });
-    if hmms.len() > 1 && args.seqdb.as_path() == Path::new("-") {
-        eprintln!(
-            "Error: target sequence file - isn't rewindable; can't search it with multiple queries"
-        );
-        std::process::exit(1);
-    }
 
     // Output destination: -o file or stdout
     let outfile_handle;
@@ -468,6 +474,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         });
         let abc = searcher.alphabet().clone();
 
+        // C rewinds the database for each query after the first
+        // (hmmsearch.c:471-479); stdin and .gz input cannot be rewound.
+        let first = first_sqf.take();
+        if query_idx > 0 && !db_rewindable {
+            out.flush()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            crate::subcmd::esl_fatal(format!(
+                "Target sequence file {seqdb_name} isn't rewindable; can't search it with multiple queries"
+            ));
+        }
         // C prints the query header before searching.
         crate::report::write_model_query_header(
             &mut out,
@@ -491,11 +507,21 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 eprintln!("Error opening restricted sequence file: {}", e);
                 std::process::exit(1);
             }),
-            None => open_target_seq_file(&args.seqdb, &abc, args.tformat.as_deref())
-                .unwrap_or_else(|e| {
-                    eprintln!("Error opening sequence file: {}", e);
-                    std::process::exit(1);
-                }),
+            None => {
+                let mut sqf = match first {
+                    Some(f) => f,
+                    None => sequence::SeqFile::open(&args.seqdb, tformat).unwrap_or_else(|e| {
+                        crate::subcmd::exit_seqfile_open_error(
+                            e,
+                            &seqdb_name,
+                            crate::subcmd::SeqOpenWording::Sequence,
+                        )
+                    }),
+                };
+                sqf.set_digital(&abc)
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+                sqf
+            }
         };
         let mut session = searcher.begin_search();
         let mut sq = Sequence::new();
@@ -505,8 +531,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
-                    eprintln!("Error reading sequence file: {}", e);
-                    std::process::exit(1);
+                    // hmmsearch.c:517-528: esl_fatal("Parse failed ...").
+                    out.flush()
+                        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                    crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, false)
                 }
             }
             if args.restrictdb_n.is_some_and(|limit| seen >= limit) {
@@ -522,11 +550,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             eprintln!("Error: {e}");
             std::process::exit(1);
         });
-
-        if results.stats().targets == 0 {
-            eprintln!("Error: no sequences found in {}", args.seqdb.display());
-            std::process::exit(1);
-        }
 
         results
             .write_report_body(&mut out, &report_options)
@@ -879,18 +902,6 @@ fn normalize_hmmsearch_table_cmdline(cmdline: &str) -> String {
             }
         }
         _ => cmdline.to_string(),
-    }
-}
-
-fn open_target_seq_file(
-    path: &Path,
-    abc: &Alphabet,
-    tformat: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn std::io::Read>>> {
-    if let Some(format) = tformat {
-        sequence::open_seq_file_with_format(path, abc, SequenceFormat::from_name(format).unwrap())
-    } else {
-        sequence::open_seq_file(path, abc)
     }
 }
 

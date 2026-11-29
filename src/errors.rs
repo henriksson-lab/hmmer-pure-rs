@@ -98,6 +98,11 @@ pub enum HmmerError {
     #[error("{0}")]
     MsaFile(Box<crate::msa::MsaFileError>),
 
+    /// A sequence file could not be opened or read: Easel's message, the
+    /// file, the format and the line (see [`crate::sequence::SeqFile`]).
+    #[error("{0}")]
+    SeqFile(Box<crate::sequence::SeqFileError>),
+
     /// An internal invariant was violated. This indicates a bug in the
     /// library and is reported instead of panicking.
     #[error("Internal error (please report): {0}")]

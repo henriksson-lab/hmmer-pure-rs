@@ -105,7 +105,11 @@ pub fn seqmodel(
     hmm.t[m][DD] = 0.0;
 
     // Add mandatory annotation (seqmodel.c:87-93).
-    hmm.name = name.to_string();
+    // p7_hmm_SetName chops trailing whitespace (an EMBL name can end in a
+    // newline).
+    hmm.name = name
+        .trim_end_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+        .to_string();
     hmm.comlog = Some("[HMM created from a query sequence]".to_string());
     hmm.nseq = 1;
     hmm.checksum = 0;

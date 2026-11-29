@@ -1,12 +1,13 @@
 //! makehmmerdb — create an FM-index database for nhmmer.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
-use hmmer_pure_rs::alphabet::AlphabetType;
+use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
 use hmmer_pure_rs::errors::HmmerError;
 use hmmer_pure_rs::fm_build::{FmBuildOptions, PreparedFmDatabase};
+use hmmer_pure_rs::sequence::{SeqFile, SeqFileErrorKind, SequenceFormat};
 
 use crate::fm_build::{validate_bin_length, validate_sa_freq};
 
@@ -125,12 +126,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
 
-    if let Some(ref informat) = args.informat {
-        if !informat.eq_ignore_ascii_case("fasta") {
-            eprintln!("{informat} is not a recognized input sequence file format");
-            return std::process::ExitCode::FAILURE;
-        }
-    }
     // Validate the options before reading the input, in C's order.
     if let Err(msg) = validate_bin_length(args.bin_length) {
         eprintln!("{msg}");
@@ -167,31 +162,64 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     options.sa_freq = args.sa_freq;
     options.bin_length = args.bin_length;
 
-    // C makehmmerdb (makehmmerdb.c:492-515) guesses the alphabet on the open
-    // file (`esl_sqfile_GuessAlphabet`) unless asserted. Read the input once
-    // (stdin too: C handles that via its rewindable recording buffer).
-    let raw_input: Vec<u8> = if args.seqfile == std::path::Path::new("-") {
-        let mut buf = Vec::new();
-        if let Err(e) = std::io::stdin().lock().read_to_end(&mut buf) {
-            eprintln!("Error reading stdin: {}", e);
-            return std::process::ExitCode::FAILURE;
-        }
-        buf
-    } else {
-        match read_seqfile_bytes(&args.seqfile) {
-            Ok(buf) => buf,
-            Err(e) => {
-                eprintln!("Error: {}", e);
-                return std::process::ExitCode::FAILURE;
-            }
-        }
-    };
+    // makehmmerdb.c:476: the header goes to stdout before the input is read.
+    write_output_header(&args).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-    let prepared = match PreparedFmDatabase::new(&raw_input, &options) {
+    // makehmmerdb.c:479-486: decode --informat and open the input.
+    let informat = args.informat.as_deref().map(|f| {
+        SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::esl_fatal(format!(
+                "{f} is not a valid input sequence file format for --informat"
+            ))
+        })
+    });
+    let seqfile_name = args.seqfile.display().to_string();
+    let mut sqf = SeqFile::open(&args.seqfile, informat).unwrap_or_else(|e| match e {
+        HmmerError::SeqFile(se) => match se.kind {
+            SeqFileErrorKind::NotFound => {
+                crate::subcmd::esl_fatal(format!("No such file {seqfile_name}"))
+            }
+            SeqFileErrorKind::BadFormat => {
+                crate::subcmd::esl_fatal(format!("Format of seqfile {seqfile_name} unrecognized."))
+            }
+            _ => crate::subcmd::esl_fatal(format!("Open failed, code {}.", se.exit_status())),
+        },
+        e => crate::subcmd::exit_on_error(e),
+    });
+
+    // makehmmerdb.c:491-515: the asserted alphabet, or a guess from the
+    // first sequence (RNA is indexed as DNA).
+    let amino = match options.alphabet {
+        Some(t) => t == AlphabetType::Amino,
+        None => match sqf.guess_alphabet() {
+            Ok(AlphabetType::Amino) => true,
+            Ok(AlphabetType::Dna) | Ok(AlphabetType::Rna) => false,
+            _ => crate::subcmd::esl_fatal("Unable to guess alphabet. Try '--dna' or '--amino'\n"),
+        },
+    };
+    let abc = if amino {
+        Alphabet::amino()
+    } else {
+        Alphabet::dna()
+    };
+    sqf.set_digital(&abc)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+    // esl_sqio_ReadBlock reads DNA in windows (makehmmerdb.c:605).
+    let sqf = if amino { sqf } else { sqf.with_window_reads() };
+
+    let prepared = match PreparedFmDatabase::from_seq_file(sqf, &abc, &options) {
         Ok(p) => p,
-        Err(HmmerError::Alphabet(_)) => {
-            eprintln!("Unable to guess alphabet. Try '--dna' or '--amino'");
-            return std::process::ExitCode::FAILURE;
+        Err(HmmerError::SeqFile(se)) => {
+            // makehmmerdb.c:607-608.
+            let mut msg = format!(
+                "Parse failed (sequence file {}): status:{}\n",
+                se.file,
+                se.exit_status()
+            )
+            .into_bytes();
+            msg.extend_from_slice(se.message_bytes());
+            msg.push(b'\n');
+            crate::subcmd::esl_fatal(msg)
         }
         Err(HmmerError::NotFound(_)) => {
             eprintln!("Error: no sequences found in {}", args.seqfile.display());
@@ -253,15 +281,50 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// Read a (possibly gzip-compressed) sequence file fully into memory, mirroring
-/// the transparent `.gz` handling in `sequence::open_seq_file`.
-fn read_seqfile_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
-    if path.extension().is_some_and(|e| e == "gz") {
-        flate2::read::MultiGzDecoder::new(file).read_to_end(&mut buf)?;
-    } else {
-        std::io::BufReader::new(file).read_to_end(&mut buf)?;
+/// C: output_header (makehmmerdb.c): the banner and the run's settings,
+/// on stdout.
+fn write_output_header(args: &Args) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "# makehmmerdb :: build a HMMER binary-formatted database from an input sequence file"
+    )?;
+    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")?;
+    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.")?;
+    writeln!(
+        out,
+        "# Freely distributed under the BSD open source license."
+    )?;
+    writeln!(out, "{}", crate::subcmd::HEADER_RULE)?;
+    writeln!(
+        out,
+        "# input sequence file:                     {}",
+        args.seqfile.display()
+    )?;
+    writeln!(
+        out,
+        "# output binary-formatted HMMER database:  {}",
+        args.binaryfile.display()
+    )?;
+    writeln!(
+        out,
+        "# bin_length:                              {}",
+        args.bin_length
+    )?;
+    writeln!(
+        out,
+        "# suffix array sample rate:                {}",
+        args.sa_freq
+    )?;
+    if args.amino {
+        writeln!(out, "# input is asserted to be:                 protein")?;
     }
-    Ok(buf)
+    if args.dna {
+        writeln!(out, "# input is asserted to be:                 DNA")?;
+    }
+    if args.rna {
+        writeln!(out, "# input is asserted to be:                 RNA")?;
+    }
+    writeln!(out, "{}\n", crate::subcmd::HEADER_RULE)?;
+    out.flush()
 }

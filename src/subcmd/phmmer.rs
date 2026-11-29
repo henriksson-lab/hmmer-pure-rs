@@ -379,8 +379,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     );
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
-    validate_sequence_format("phmmer --qformat", args.qformat.as_deref());
-    validate_sequence_format("phmmer --tformat", args.tformat.as_deref());
+    // phmmer.c:419-426: decode --qformat and --tformat.
+    let qformat = decode_format(args.qformat.as_deref(), "input sequence file");
+    let tformat = decode_format(args.tformat.as_deref(), "sequence database file");
 
     logsum::p7_flogsuminit();
 
@@ -424,12 +425,28 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error: Either <seqfile> or <seqdb> may be '-' but not both");
         std::process::exit(1);
     }
-    if args.seqdb.as_path() == Path::new("-") && count_query_sequences(&args.seqfile, &abc) > 1 {
-        eprintln!(
-            "Error: target sequence file - isn't rewindable; can't search it with multiple queries"
-        );
-        std::process::exit(1);
-    }
+    // phmmer.c:458-477: open the target database, then the query file.
+    let seqdb_name = args.seqdb.display().to_string();
+    let seqfile_name = args.seqfile.display().to_string();
+    let open_db = || {
+        sequence::SeqFile::open_digital(&args.seqdb, tformat, &abc).unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqdb_name,
+                crate::subcmd::SeqOpenWording::TargetDatabase,
+            )
+        })
+    };
+    let mut first_db = Some(open_db());
+    let db_rewindable = first_db.as_ref().is_some_and(|f| f.is_rewindable());
+    let mut query_sqf = sequence::SeqFile::open_digital(&args.seqfile, qformat, &abc)
+        .unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqfile_name,
+                crate::subcmd::SeqOpenWording::Sequence,
+            )
+        });
 
     let mut tblout_file = args.tblout.as_ref().map(|p| {
         crate::subcmd::hmmsearch::create_output_file_or_exit(
@@ -501,24 +518,28 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     });
 
-    // Read query sequences
-    let mut query_sqf = open_sequence_file(&args.seqfile, &abc, args.qformat.as_deref())
-        .unwrap_or_else(|e| {
-            eprintln!("Error opening query file: {}", e);
-            std::process::exit(1);
-        });
-
     let mut query_sq = Sequence::new();
     let mut n_queries = 0usize;
     while query_sqf.read(&mut query_sq).unwrap_or_else(|e| {
-        eprintln!("Error reading query file: {}", e);
-        std::process::exit(1);
+        // phmmer.c:646-649.
+        out.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        crate::subcmd::exit_seqfile_read_error(e, &seqfile_name, true)
     }) {
         n_queries += 1;
         // phmmer.c:531: skip zero length seqs as if they aren't even present.
         if query_sq.n == 0 {
             query_sq.reuse();
             continue;
+        }
+        // phmmer.c:536-540: rewind the database for each query after the
+        // first; stdin and .gz input cannot be rewound.
+        if n_queries > 1 && !db_rewindable {
+            out.flush()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            crate::subcmd::p7_fail(format!(
+                "Target sequence file {seqdb_name} isn't rewindable; can't search it with multiple queries"
+            ));
         }
         // p7_SingleBuilder(), phmmer.c:557, inside Searcher::for_sequence.
         let options = SearchOptions {
@@ -557,12 +578,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 eprintln!("Error opening restricted target database: {}", e);
                 std::process::exit(1);
             }),
-            None => {
-                open_sequence_file(&args.seqdb, &abc, args.tformat.as_deref()).unwrap_or_else(|e| {
-                    eprintln!("Error opening target database: {}", e);
-                    std::process::exit(1);
-                })
-            }
+            None => first_db.take().unwrap_or_else(open_db),
         };
         let mut session = searcher.begin_search();
         let mut sq = Sequence::new();
@@ -572,8 +588,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(e) => {
-                    eprintln!("Error reading target database: {}", e);
-                    std::process::exit(1);
+                    // phmmer.c:578-588: p7_Fail("Parse failed ...").
+                    out.flush()
+                        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                    crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, true)
                 }
             }
             if args.restrictdb_n.is_some_and(|limit| seen >= limit) {
@@ -589,10 +607,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             eprintln!("Error: {e}");
             std::process::exit(1);
         });
-        if results.stats().targets == 0 {
-            eprintln!("Error: no sequences found in {}", args.seqdb.display());
-            std::process::exit(1);
-        }
 
         results
             .write_report_body(&mut out, &report_options)
@@ -637,10 +651,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
 
         query_sq.reuse();
-    }
-    if n_queries == 0 {
-        eprintln!("Error: no sequences found in {}", args.seqfile.display());
-        std::process::exit(1);
     }
 
     let table_cmdline = normalize_phmmer_table_cmdline(&cmdline);
@@ -1000,26 +1010,6 @@ fn normalize_phmmer_table_cmdline(cmdline: &str) -> String {
     }
 }
 
-fn count_query_sequences(path: &std::path::Path, abc: &Alphabet) -> usize {
-    let mut sqf = sequence::open_seq_file(path, abc).unwrap_or_else(|e| {
-        eprintln!("Error opening query file: {}", e);
-        std::process::exit(1);
-    });
-    let mut sq = Sequence::new();
-    let mut count = 0usize;
-    while sqf.read(&mut sq).unwrap_or_else(|e| {
-        eprintln!("Error reading query file: {}", e);
-        std::process::exit(1);
-    }) {
-        count += 1;
-        if count > 1 {
-            break;
-        }
-        sq.reuse();
-    }
-    count
-}
-
 /// Pipeline options from the phmmer command line (C: the `go` options read by
 /// `p7_pipeline_Create`).
 ///
@@ -1062,25 +1052,14 @@ fn pipeline_options(args: &Args) -> PipelineOptions {
     opts
 }
 
-fn validate_sequence_format(label: &str, format: Option<&str>) {
-    if let Some(format) = format {
-        if SequenceFormat::from_name(format).is_none() {
-            eprintln!("{label}={format} is not a recognized input sequence file format");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn open_sequence_file(
-    path: &std::path::Path,
-    abc: &Alphabet,
-    format: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn std::io::Read>>> {
-    if let Some(format) = format {
-        sequence::open_seq_file_with_format(path, abc, SequenceFormat::from_name(format).unwrap())
-    } else {
-        sequence::open_seq_file(path, abc)
-    }
+/// C: the --qformat/--tformat decoding of phmmer.c (esl_sqio_EncodeFormat):
+/// an unknown name fails with "%s is not a recognized <what> format".
+fn decode_format(format: Option<&str>, what: &str) -> Option<SequenceFormat> {
+    format.map(|f| {
+        SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!("{f} is not a recognized {what} format\n"))
+        })
+    })
 }
 
 #[cfg(test)]

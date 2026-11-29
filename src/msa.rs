@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-mod msafile;
+pub(crate) mod msafile;
 pub use msafile::{MsaFile, MsaFileError, MsaFileErrorKind};
 
 const MAX_TEXT_MSA_BYTES: usize = 512 * 1024 * 1024;

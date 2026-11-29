@@ -494,8 +494,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error: --eid only works in combination with --eclust");
         std::process::exit(1);
     }
-    validate_sequence_format("jackhmmer --qformat", args.qformat.as_deref());
-    validate_sequence_format("jackhmmer --tformat", args.tformat.as_deref());
+    // jackhmmer.c:475-482: decode --qformat and --tformat.
+    let qformat = decode_format(args.qformat.as_deref(), "input sequence file");
+    let tformat = decode_format(args.tformat.as_deref(), "sequence database file");
     let rebuild_weighting = if args.wnone {
         builder::RelativeWeighting::None
     } else if args.wgsc {
@@ -533,11 +534,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     } else {
         PriorStrategy::Default
     };
-    if args.seqdb.as_path() == Path::new("-") {
-        eprintln!("Error: target sequence database may not be '-' for jackhmmer");
-        std::process::exit(1);
-    }
-
     logsum::p7_flogsuminit();
 
     if args.cpu > 0 {
@@ -576,6 +572,33 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     });
+    // jackhmmer.c:509-523: open the target database (which must be
+    // rewindable), then the query file.
+    let seqdb_name = args.seqdb.display().to_string();
+    let seqfile_name = args.seqfile.display().to_string();
+    let open_db = || {
+        sequence::SeqFile::open_digital(&args.seqdb, tformat, &abc).unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqdb_name,
+                crate::subcmd::SeqOpenWording::TargetDatabase,
+            )
+        })
+    };
+    let mut first_db = Some(open_db());
+    if !first_db.as_ref().is_some_and(|f| f.is_rewindable()) {
+        crate::subcmd::p7_fail(format!(
+            "Target sequence file {seqdb_name} isn't rewindable; jackhmmer requires that it is"
+        ));
+    }
+    let mut query_sqf = sequence::SeqFile::open_digital(&args.seqfile, qformat, &abc)
+        .unwrap_or_else(|e| {
+            crate::subcmd::exit_seqfile_open_error(
+                e,
+                &seqfile_name,
+                crate::subcmd::SeqOpenWording::Sequence,
+            )
+        });
     let mut search_options = IterativeSearchOptions::default();
     search_options.search.pipeline = pipeline_opts.clone();
     // jackhmmer searches in parallel batches of 256 targets on the global
@@ -651,28 +674,19 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let table_cmdline = normalize_jackhmmer_table_cmdline(&cmdline);
     // Read query sequences. C jackhmmer runs the full iterative search once
     // for each FASTA record and keeps the outer report/footer shared.
-    let mut query_sqf = open_sequence_file(&args.seqfile, &abc, args.qformat.as_deref())
-        .unwrap_or_else(|e| {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        });
     let mut query_sq = Sequence::new();
-    let mut saw_query = false;
     let mut wrote_tblout_header = false;
     let mut wrote_domtblout_header = false;
     loop {
         query_sq.reuse();
         if !query_sqf.read(&mut query_sq).unwrap_or_else(|e| {
-            eprintln!("Error reading query file: {}", e);
-            std::process::exit(1);
+            // jackhmmer.c:745-748.
+            out.flush()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            crate::subcmd::exit_seqfile_read_error(e, &seqfile_name, true)
         }) {
-            if !saw_query {
-                eprintln!("Error: no query sequence found");
-                std::process::exit(1);
-            }
             break;
         }
-        saw_query = true;
         // jackhmmer.c:582: skip zero length queries as if they aren't even
         // present.
         if query_sq.n == 0 {
@@ -724,11 +738,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 write_hmm_checkpoint(prefix, round.number(), round.hmm());
             }
 
-            let mut sqf = open_sequence_file(&args.seqdb, &abc, args.tformat.as_deref())
-                .unwrap_or_else(|e| {
-                    eprintln!("Error: {}", e);
-                    std::process::exit(1);
-                });
+            let mut sqf = first_db.take().unwrap_or_else(open_db);
             let mut session = round.begin_search();
             let mut sq = Sequence::new();
             loop {
@@ -739,8 +749,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     }),
                     Ok(false) => break,
                     Err(e) => {
-                        eprintln!("Error: {}", e);
-                        std::process::exit(1);
+                        // jackhmmer.c:649-659.
+                        out.flush()
+                            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                        crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, true)
                     }
                 }
             }
@@ -1213,25 +1225,15 @@ fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> st
     writeln!(out)
 }
 
-fn validate_sequence_format(label: &str, format: Option<&str>) {
-    if let Some(format) = format {
-        if SequenceFormat::from_name(format).is_none() {
-            eprintln!("{label}={format} is not a recognized input sequence file format");
-            std::process::exit(1);
-        }
-    }
-}
-
-fn open_sequence_file(
-    path: &std::path::Path,
-    abc: &Alphabet,
-    format: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<sequence::SeqFile<Box<dyn std::io::Read>>> {
-    if let Some(format) = format {
-        sequence::open_seq_file_with_format(path, abc, SequenceFormat::from_name(format).unwrap())
-    } else {
-        sequence::open_seq_file(path, abc)
-    }
+/// C: the --qformat/--tformat decoding of jackhmmer.c
+/// (esl_sqio_EncodeFormat): an unknown name fails with "%s is not a
+/// recognized <what> format".
+fn decode_format(format: Option<&str>, what: &str) -> Option<SequenceFormat> {
+    format.map(|f| {
+        SequenceFormat::from_name(f).unwrap_or_else(|| {
+            crate::subcmd::p7_fail(format!("{f} is not a recognized {what} format\n"))
+        })
+    })
 }
 
 /// Build a degenerate trace for the round-1 single-sequence query that simply
