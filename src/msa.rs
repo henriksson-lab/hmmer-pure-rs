@@ -3198,6 +3198,16 @@ pub fn write_msa(
         String::from_utf8(bytes.to_vec())
             .map_err(|_| Error::new(ErrorKind::InvalidData, "alignment text is not ASCII"))
     };
+    // Stockholm and Pfam write the alignment bytes directly.
+    match format {
+        MsaFormat::Stockholm => {
+            return crate::report::write_stockholm_msa_inner(out, msa, false, 200);
+        }
+        MsaFormat::Pfam => {
+            return crate::report::write_stockholm_msa_inner(out, msa, false, msa.alen.max(1));
+        }
+        _ => {}
+    }
     let aseq: Vec<String> = msa.aseq.iter().map(|r| text(r)).collect::<Result<_, _>>()?;
     let rows: Vec<WriteRow<'_>> = msa
         .sqname
@@ -3205,17 +3215,23 @@ pub fn write_msa(
         .enumerate()
         .map(|(i, name)| WriteRow {
             name,
-            acc: msa.sqacc.get(i).map(String::as_str),
-            desc: msa.sqdesc.get(i).map(String::as_str),
+            // Easel: an unset accession/description is NULL, not "".
+            acc: msa
+                .sqacc
+                .get(i)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty()),
+            desc: msa
+                .sqdesc
+                .get(i)
+                .map(String::as_str)
+                .filter(|s| !s.is_empty()),
             aseq: &aseq[i],
         })
         .collect();
     let rf = msa.rf.as_deref().map(text).transpose()?;
     match format {
-        MsaFormat::Stockholm => crate::report::write_stockholm_msa_inner(out, msa, false, 200),
-        MsaFormat::Pfam => {
-            crate::report::write_stockholm_msa_inner(out, msa, false, msa.alen.max(1))
-        }
+        MsaFormat::Stockholm | MsaFormat::Pfam => Ok(()),
         MsaFormat::A2m => {
             let rf = rf.ok_or_else(|| {
                 Error::new(

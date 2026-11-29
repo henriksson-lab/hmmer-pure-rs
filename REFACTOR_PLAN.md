@@ -284,7 +284,7 @@ Groundwork tasks:
 
 ### 1d. MSA construction and writing — partly done 2026-11-28
 - [x] **`Msa::from_rows`.** Add `Msa::from_rows(name, Vec<(String, Vec<u8>)>)`; it becomes public through the existing private `msa_from_rows`.
-- [ ] **New writers.** Add a Stockholm/Pfam writer for a plain `Msa`, plus `Msa → FullStockholm`. Move the A2M and Stockholm writers out of hmmalign. (A2M moved to `msa::write_a2m`; `write_msa` uses `report::write_stockholm_msa_inner` for Stockholm/Pfam. Still three Stockholm writers — that one, hmmalign's `TextMsa` writer and `write_stockholm_full`; unify when hmmalign returns a real `Msa` in Phase 2 row 9.)
+- [x] **New writers** (Stockholm unified in Phase 2 row 9). Add a Stockholm/Pfam writer for a plain `Msa`, plus `Msa → FullStockholm`. Move the A2M and Stockholm writers out of hmmalign. (A2M moved to `msa::write_a2m`; `write_msa` uses `report::write_stockholm_msa_inner` for Stockholm/Pfam. Still three Stockholm writers — that one, hmmalign's `TextMsa` writer and `write_stockholm_full`; unify when hmmalign returns a real `Msa` in Phase 2 row 9.)
 - [x] **Single entry point.** `msa::write_msa(out, &Msa, MsaFormat, is_amino)` covers Stockholm, Pfam, A2M, PSIBLAST, AFA, Clustal, ClustalLike, SELEX, PHYLIP and PHYLIPS.
 - [x] **Alphabet guessing** (done in Phase 2 row 8, except nhmmer's; see TODO.md). `guess_alphabet(&Msa)` and `guess_alphabet_from_sequences` go in `alphabet.rs`. The copies to remove are in hmmbuild :1395, alimask :616, nhmmer and makehmmerdb :400. (Checked 2026-11-28: hmmbuild and alimask are identical, but nhmmer's and makehmmerdb's differ — verify each against C `esl_msa_GuessAlphabet` / `esl_sq_GuessAlphabet` before merging; do it with Phase 2 rows 3 and 8.)
 
@@ -411,6 +411,21 @@ Progress:
   Follow-up: nhmmer's MSA/sequence query building should use
   `ModelBuilder`/`SequenceModelBuilder` and the shared guessers (row 3
   follow-up); the remaining Easel per-format alphabet scanners.
+- [x] Row 9 hmmalign (2026-11-29). `align.rs`: `AlignOptions { trim }`,
+  `align_sequences(&Hmm, &[Sequence], &AlignOptions) -> Msa` and
+  `align_sequences_with_mapali(.., mapped: &Msa, ..)`; the result is a real
+  `Msa` with `pp`, `rf` and `pp_cons`. The trace-alignment code moved from the
+  CLI (errors instead of exits/panics: mapali checksum/map, J state). The CLI
+  writes with `msa::write_msa`; hmmalign's own Stockholm writer is gone (one
+  shared Stockholm writer now, plus `write_stockholm_full` for hmmbuild -O).
+  The shared Stockholm writer now writes alignment bytes directly (it went
+  through `from_utf8_lossy` per slice: -9% on a 1.6 GB alignment), and
+  `write_msa` passes empty accessions/descriptions as absent, as Easel.
+  CLI change matching C: an asserted alphabet that is not the model's is
+  an error ("HMM in .. is not in the expected .. alphabet"); before, Rust
+  silently re-digitized. Output identical to the baseline in all ten formats
+  and with --trim/--mapali; instructions -0.6%. `tests/hmmalign_api.rs`,
+  `examples/hmmalign.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

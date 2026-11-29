@@ -71,6 +71,7 @@
 // in from the binary) can keep using their existing `hmmer_pure_rs::` paths.
 extern crate self as hmmer_pure_rs;
 
+pub mod align;
 pub mod alphabet;
 pub mod bg;
 pub mod builder;

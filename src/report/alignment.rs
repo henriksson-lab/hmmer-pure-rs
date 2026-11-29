@@ -172,40 +172,25 @@ pub(crate) fn write_stockholm_msa_inner(
             } else {
                 std::borrow::Cow::Borrowed(&row[pos..end])
             };
-            writeln!(
-                out,
-                "{:<width$} {}",
-                name,
-                String::from_utf8_lossy(&rendered),
-                width = margin - 1
-            )?;
+            // Alignment text is written as bytes: Easel writes it unchanged.
+            write!(out, "{:<width$} ", name, width = margin - 1)?;
+            out.write_all(&rendered)?;
+            out.write_all(b"\n")?;
             if let Some(pp) = pp {
-                writeln!(
-                    out,
-                    "#=GR {:<maxname$} {:<gr_tag_width$} {}",
-                    name,
-                    "PP",
-                    String::from_utf8_lossy(&pp[pos..end]),
-                )?;
+                write!(out, "#=GR {:<maxname$} {:<gr_tag_width$} ", name, "PP")?;
+                out.write_all(&pp[pos..end])?;
+                out.write_all(b"\n")?;
             }
         }
         if let Some(pp_cons) = &msa.pp_cons {
-            writeln!(
-                out,
-                "#=GC {:<width$} {}",
-                "PP_cons",
-                String::from_utf8_lossy(&pp_cons[pos..end]),
-                width = margin - 6
-            )?;
+            write!(out, "#=GC {:<width$} ", "PP_cons", width = margin - 6)?;
+            out.write_all(&pp_cons[pos..end])?;
+            out.write_all(b"\n")?;
         }
         if let Some(rf) = &msa.rf {
-            writeln!(
-                out,
-                "#=GC {:<width$} {}",
-                "RF",
-                String::from_utf8_lossy(&rf[pos..end]),
-                width = margin - 6
-            )?;
+            write!(out, "#=GC {:<width$} ", "RF", width = margin - 6)?;
+            out.write_all(&rf[pos..end])?;
+            out.write_all(b"\n")?;
         }
         pos = end;
         if pos < msa.alen {
