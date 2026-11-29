@@ -74,6 +74,9 @@ pub struct BuildOptions {
     /// 0.03125/0.75 nucleotide). As in hmmbuild, alignments of more than one
     /// sequence are then built normally and get those gap probabilities.
     pub single_sequence_matrix: Option<ScoreMatrixSource>,
+    /// Background residue frequencies the model is built against (C: the
+    /// `bg` given to p7_Builder; nhmmer `--bgfile`); `None` uses the default.
+    pub background: Option<Bg>,
 }
 
 impl Default for BuildOptions {
@@ -95,6 +98,7 @@ impl Default for BuildOptions {
             gap_open: None,
             gap_extend: None,
             single_sequence_matrix: None,
+            background: None,
         }
     }
 }
@@ -163,7 +167,15 @@ impl ModelBuilder {
             return Err(HmmerError::Alphabet("alphabet is unknown".into()));
         }
         let abc = Alphabet::new(alphabet);
-        let bg = Bg::new(&abc);
+        let bg = match &options.background {
+            Some(bg) if bg.f.len() != abc.k => {
+                return Err(HmmerError::Alphabet(
+                    "background does not match the alphabet".into(),
+                ))
+            }
+            Some(bg) => bg.clone(),
+            None => Bg::new(&abc),
+        };
         let single = match &options.single_sequence_matrix {
             None => None,
             Some(source) => {

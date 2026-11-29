@@ -19,6 +19,7 @@ use crate::alphabet::{Alphabet, AlphabetType};
 use crate::errors::{HmmerError, HmmerResult};
 use crate::fm_index::FmIndex;
 use crate::sequence::{self, Sequence};
+use crate::util::random::Mt19937;
 
 /// Settings for [`build_fm_database`]; `Default` equals the `makehmmerdb`
 /// defaults.
@@ -57,14 +58,17 @@ impl Default for FmBuildOptions {
 /// cannot be guessed ([`HmmerError::Alphabet`]), malformed input, or no
 /// sequences ([`HmmerError::NotFound`]).
 pub fn build_fm_database(fasta: &[u8], options: &FmBuildOptions) -> HmmerResult<Vec<u8>> {
-    let prepared = prepare(fasta, options)?;
+    let prepared = PreparedFmDatabase::new(fasta, options)?;
     let mut out = Vec::new();
     prepared.write_native(&mut out)?;
     Ok(out)
 }
 
 /// The sequences of an input, split into FM blocks, ready to be written.
-pub(crate) struct PreparedFm {
+///
+/// The suffix arrays and occurrence tables are built block by block while
+/// writing, as `makehmmerdb` does, so the full index is never held in memory.
+pub struct PreparedFmDatabase {
     fm_alphabet: FmAlphabet,
     fwd_only: bool,
     sa_freq: usize,
@@ -75,92 +79,122 @@ pub(crate) struct PreparedFm {
     blocks: Vec<BlockRecord>,
     ambig_ranges: Vec<AmbiguityRange>,
     all_text: Vec<u8>,
-    pub(crate) input_seq_count: usize,
-    pub(crate) input_residue_count: usize,
+    input_seq_count: usize,
+    input_residue_count: usize,
 }
 
-/// C: the input part of makehmmerdb.c `main`: alphabet choice
-/// (`esl_sqfile_GuessAlphabet` unless asserted), reading the sequences, and
-/// splitting them into blocks (`fm_readBlock` windows with overlap).
-pub(crate) fn prepare(input: &[u8], options: &FmBuildOptions) -> HmmerResult<PreparedFm> {
-    validate_bin_length(options.bin_length).map_err(HmmerError::InvalidArg)?;
-    validate_sa_freq(options.sa_freq).map_err(HmmerError::InvalidArg)?;
-    if options.block_size == 0 {
-        return Err(HmmerError::InvalidArg(
-            "Invalid block size: --block_size must be > 0".into(),
-        ));
+impl PreparedFmDatabase {
+    /// C: the input part of makehmmerdb.c `main`: alphabet choice
+    /// (`esl_sqfile_GuessAlphabet` unless asserted), reading the sequences, and
+    /// splitting them into blocks (`fm_readBlock` windows with overlap).
+    ///
+    /// `input` is FASTA text. Errors as [`build_fm_database`].
+    pub fn new(input: &[u8], options: &FmBuildOptions) -> HmmerResult<Self> {
+        validate_bin_length(options.bin_length).map_err(HmmerError::InvalidArg)?;
+        validate_sa_freq(options.sa_freq).map_err(HmmerError::InvalidArg)?;
+        if options.block_size == 0 {
+            return Err(HmmerError::InvalidArg(
+                "Invalid block size: --block_size must be > 0".into(),
+            ));
+        }
+        let abc_type = match options.alphabet {
+            Some(t) => t,
+            None => {
+                match sequence::guess_sequence_file_alphabet(input, sequence::SequenceFormat::Fasta)
+                {
+                    Some(AlphabetType::Amino) => AlphabetType::Amino,
+                    Some(AlphabetType::Dna) | Some(AlphabetType::Rna) => AlphabetType::Dna,
+                    None | Some(AlphabetType::Unknown) => {
+                        return Err(HmmerError::Alphabet("Unable to guess alphabet".into()))
+                    }
+                }
+            }
+        };
+        let amino = abc_type == AlphabetType::Amino;
+        let abc = match abc_type {
+            AlphabetType::Amino => Alphabet::amino(),
+            AlphabetType::Rna => Alphabet::rna(),
+            _ => Alphabet::dna(),
+        };
+        let fm_alphabet = if amino {
+            FmAlphabet::amino()
+        } else {
+            FmAlphabet::dna()
+        };
+        let mut all_text = Vec::new();
+        let mut seq_data = Vec::new();
+        let mut ambig_ranges = Vec::new();
+        let sqf = sequence::SeqFile::new(std::io::Cursor::new(input), abc.clone());
+        read_sequences(
+            sqf,
+            &abc,
+            !amino,
+            &mut all_text,
+            &mut seq_data,
+            &mut ambig_ranges,
+        )?;
+        if seq_data.is_empty() {
+            return Err(HmmerError::NotFound("no sequences found".into()));
+        }
+        let input_seq_count = seq_data.len();
+        // C's `total_char_count` (makehmmerdb.c:679) counts each input residue
+        // exactly once (overlap context re-read into continuation blocks is
+        // excluded): the sum of the original sequence lengths, taken before
+        // `build_readblock_like_records` re-partitions them into windows.
+        let input_residue_count: usize = seq_data.iter().map(|seq| seq.length).sum();
+        let block_size_bases = options.block_size.saturating_mul(1_000_000);
+        let (seq_data, mut blocks) =
+            build_readblock_like_records(&seq_data, block_size_bases, FM_BLOCK_OVERLAP);
+        assign_ambiguities_to_blocks(&seq_data, &ambig_ranges, &mut blocks);
+        Ok(Self {
+            fm_alphabet,
+            fwd_only: options.forward_only || amino,
+            sa_freq: options.sa_freq,
+            bin_length: options.bin_length,
+            block_size: options.block_size,
+            char_count: input_residue_count,
+            seq_data,
+            blocks,
+            ambig_ranges,
+            all_text,
+            input_seq_count,
+            input_residue_count,
+        })
     }
-    let abc_type = match options.alphabet {
-        Some(t) => t,
-        None => match guess_alphabet(input) {
-            Some(GuessedAlphabet::Amino) => AlphabetType::Amino,
-            Some(GuessedAlphabet::Dna) | Some(GuessedAlphabet::Rna) => AlphabetType::Dna,
-            None => return Err(HmmerError::Alphabet("Unable to guess alphabet".into())),
-        },
-    };
-    let amino = abc_type == AlphabetType::Amino;
-    let abc = match abc_type {
-        AlphabetType::Amino => Alphabet::amino(),
-        AlphabetType::Rna => Alphabet::rna(),
-        _ => Alphabet::dna(),
-    };
-    let fm_alphabet = if amino {
-        FmAlphabet::amino()
-    } else {
-        FmAlphabet::dna()
-    };
-    let mut all_text = Vec::new();
-    let mut seq_data = Vec::new();
-    let mut ambig_ranges = Vec::new();
-    let sqf = sequence::SeqFile::new(std::io::Cursor::new(input), abc.clone());
-    read_sequences(
-        sqf,
-        &abc,
-        !amino,
-        &mut all_text,
-        &mut seq_data,
-        &mut ambig_ranges,
-    )?;
-    if seq_data.is_empty() {
-        return Err(HmmerError::NotFound("no sequences found".into()));
-    }
-    let input_seq_count = seq_data.len();
-    // C's `total_char_count` (makehmmerdb.c:679) counts each input residue
-    // exactly once (overlap context re-read into continuation blocks is
-    // excluded): the sum of the original sequence lengths, taken before
-    // `build_readblock_like_records` re-partitions them into windows.
-    let input_residue_count: usize = seq_data.iter().map(|seq| seq.length).sum();
-    let block_size_bases = options.block_size.saturating_mul(1_000_000);
-    let (seq_data, mut blocks) =
-        build_readblock_like_records(&seq_data, block_size_bases, FM_BLOCK_OVERLAP);
-    assign_ambiguities_to_blocks(&seq_data, &ambig_ranges, &mut blocks);
-    Ok(PreparedFm {
-        fm_alphabet,
-        fwd_only: options.forward_only || amino,
-        sa_freq: options.sa_freq,
-        bin_length: options.bin_length,
-        block_size: options.block_size,
-        char_count: input_residue_count,
-        seq_data,
-        blocks,
-        ambig_ranges,
-        all_text,
-        input_seq_count,
-        input_residue_count,
-    })
-}
 
-impl PreparedFm {
-    pub(crate) fn block_count(&self) -> usize {
+    /// C: none (Rust-only)
+    ///
+    /// Number of FM blocks the database will hold.
+    pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
 
-    pub(crate) fn forward_only(&self) -> bool {
+    /// C: none (Rust-only)
+    ///
+    /// Whether only the forward strand is indexed (`--fwd_only`, or protein).
+    pub fn forward_only(&self) -> bool {
         self.fwd_only
     }
 
-    /// C's native makehmmerdb stream (the default output).
-    pub(crate) fn write_native<W: Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
+    /// C: none (Rust-only)
+    ///
+    /// Number of input sequences.
+    pub fn sequence_count(&self) -> usize {
+        self.input_seq_count
+    }
+
+    /// C: none (Rust-only)
+    ///
+    /// Number of input residues, each counted once (C's `total_char_count`).
+    pub fn residue_count(&self) -> usize {
+        self.input_residue_count
+    }
+
+    /// C: the output part of makehmmerdb.c `main` (metadata header, then
+    /// buildAndWriteFMIndex per block)
+    ///
+    /// Write C's native makehmmerdb stream (the default output).
+    pub fn write_native<W: Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
         write_native_c_stream(
             out,
             self.fwd_only,
@@ -175,9 +209,12 @@ impl PreparedFm {
         )
     }
 
-    /// The Rust `HMMERDB` container (`makehmmerdb --container`); returns the
-    /// number of index records written.
-    pub(crate) fn write_container<W: Write + ?Sized>(&self, out: &mut W) -> std::io::Result<usize> {
+    /// C: none (Rust-only)
+    ///
+    /// Write the Rust `HMMERDB` container (`makehmmerdb --container`), which
+    /// [`crate::FmDatabase`] also reads; returns the number of index records
+    /// written.
+    pub fn write_container<W: Write + ?Sized>(&self, out: &mut W) -> std::io::Result<usize> {
         let index_records = build_index_records(&self.all_text, &self.blocks, !self.fwd_only);
         out.write_all(b"HMMERDB\0")?;
         out.write_all(&(self.seq_data.len() as u64).to_le_bytes())?;
@@ -242,116 +279,6 @@ const FM_AMINO_ALPH_SIZE: u8 = 26;
 const FM_AMINO_CHAR_BITS: u8 = 5;
 const FM_FREQ_CNT_SB: u32 = 65_536;
 const FM_AMINO_ALPHABET: &[u8; FM_AMINO_ALPH_SIZE as usize] = b"ACDEFGHIKLMNPQRSTVWYBJZOUX";
-
-/// Read a (possibly gzip-compressed) sequence file fully into memory, mirroring
-/// the transparent `.gz` handling in `sequence::open_seq_file`.
-pub(crate) fn read_seqfile_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let mut buf = Vec::new();
-    if path.extension().is_some_and(|e| e == "gz") {
-        flate2::read::MultiGzDecoder::new(file).read_to_end(&mut buf)?;
-    } else {
-        std::io::BufReader::new(file).read_to_end(&mut buf)?;
-    }
-    Ok(buf)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GuessedAlphabet {
-    Dna,
-    Rna,
-    Amino,
-}
-
-/// Guess the alphabet from raw FASTA input, faithfully porting the C path
-/// `esl_sqfile_GuessAlphabet` -> `sqascii_GuessAlphabet` -> `esl_sq_GuessAlphabet`
-/// -> `esl_abc_GuessAlphabet`.
-///
-/// C inspects only the FIRST sequence, reading at most a 4000-residue leading
-/// window (`sqascii_ReadWindow(sqfp, 0, 4000, sq)`), then counts up to 10000 of
-/// its residues into a 26-letter histogram (`esl_sq_GuessAlphabet`) and applies
-/// the `esl_abc_GuessAlphabet` heuristic. Returns `None` when the alphabet can't
-/// be reliably guessed (C's `eslENOALPHABET`).
-fn guess_alphabet(raw_input: &[u8]) -> Option<GuessedAlphabet> {
-    let counts = first_sequence_residue_counts(raw_input);
-    esl_abc_guess_alphabet(&counts)
-}
-
-/// Histogram of A..Z over the first sequence's leading 4000-residue window,
-/// counting at most 10000 residues. Mirrors `esl_sq_GuessAlphabet` operating on
-/// the window produced by `sqascii_ReadWindow(.., 0, 4000, ..)`.
-fn first_sequence_residue_counts(raw_input: &[u8]) -> [i64; 26] {
-    let mut counts = [0i64; 26];
-    let mut in_first_seq = false;
-    let mut header_done = false;
-    let mut window_residues = 0i64; // residues admitted to the 4000-base window
-    let mut counted = 0i64; // residues actually tallied (cap 10000)
-
-    for line in raw_input.split(|&b| b == b'\n') {
-        let trimmed = trim_ascii(line);
-        if trimmed.first() == Some(&b'>') {
-            if in_first_seq {
-                break; // reached the 2nd sequence; first one is complete
-            }
-            in_first_seq = true;
-            header_done = true;
-            continue;
-        }
-        if !header_done {
-            // skip leading blank lines / comments before the first record
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Non-FASTA leading content: bail out (C would treat differently;
-            // makehmmerdb only supports FASTA here).
-            return counts;
-        }
-        if !in_first_seq {
-            continue;
-        }
-        for &ch in trimmed {
-            if ch.is_ascii_whitespace() {
-                continue;
-            }
-            // ReadWindow caps the recorded window at 4000 residues.
-            if window_residues >= 4000 {
-                return counts;
-            }
-            window_residues += 1;
-            let upper = ch.to_ascii_uppercase();
-            if upper.is_ascii_uppercase() {
-                counts[(upper - b'A') as usize] += 1;
-                counted += 1;
-                if counted > 10000 {
-                    return counts;
-                }
-            }
-        }
-    }
-    counts
-}
-
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace());
-    let start = match start {
-        Some(s) => s,
-        None => return &[],
-    };
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .unwrap_or(start);
-    &bytes[start..=end]
-}
-
-fn esl_abc_guess_alphabet(ct: &[i64; 26]) -> Option<GuessedAlphabet> {
-    match crate::alphabet::guess_alphabet_from_counts(ct)? {
-        AlphabetType::Amino => Some(GuessedAlphabet::Amino),
-        AlphabetType::Dna => Some(GuessedAlphabet::Dna),
-        AlphabetType::Rna => Some(GuessedAlphabet::Rna),
-        AlphabetType::Unknown => None,
-    }
-}
 
 #[derive(Debug, Clone)]
 struct SequenceMetadata {
@@ -446,82 +373,12 @@ impl FmAlphabet {
     }
 }
 
-/// Faithful port of Easel's 32-bit Mersenne Twister (MT19937), the generator
-/// behind `esl_random()` for a randomness object created with
-/// `esl_randomness_Create(seed)` (`r->type == eslRND_MERSENNE`; see
-/// `hmmer/easel/esl_random.c` `mersenne_twister`/`mersenne_seed_table`/
-/// `mersenne_fill_table`).
-///
-/// NOTE on why this lives here rather than in `src/util/random.rs`: that module
-/// owns the RNG API but its `MersenneTwister` type is actually Easel's *fast*
-/// Knuth LCG (`esl_randomness_CreateFast`), and its `Rand64` is the 64-bit
-/// MT19937-64 (`esl_rand64`). Neither matches the 32-bit MT19937 stream that
-/// `esl_random()` produces for makehmmerdb's `esl_randomness_Create(42)` RNG, so
-/// a faithful, byte-identical degenerate-residue replacement needs this exact
-/// generator. It is kept private to makehmmerdb to avoid disturbing the shared
-/// module that another part of the codebase depends on.
-struct Mt19937 {
-    mt: [u32; 624],
-    mti: usize,
-}
-
-impl Mt19937 {
-    /// Seed exactly as Easel `mersenne_seed_table`: `mt[0]=seed`, then
-    /// `mt[z] = 69069 * mt[z-1]` (32-bit wrapping). `mti` is set to 624 so the
-    /// first draw triggers a table fill, matching `esl_randomness_Init`'s
-    /// `r->mti = 0` followed by the `if (r->mti >= 624) mersenne_fill_table`
-    /// guard on the first `mersenne_twister` call (Easel initializes mti=0 but
-    /// fills lazily; starting at 624 reproduces the identical first fill).
-    fn new(seed: u32) -> Self {
-        let mut mt = [0u32; 624];
-        mt[0] = seed;
-        for z in 1..624 {
-            mt[z] = 69069u32.wrapping_mul(mt[z - 1]);
-        }
-        Mt19937 { mt, mti: 624 }
-    }
-
-    fn fill_table(&mut self) {
-        const MAG01: [u32; 2] = [0x0, 0x9908b0df];
-        for z in 0..227 {
-            let y = (self.mt[z] & 0x80000000) | (self.mt[z + 1] & 0x7fffffff);
-            self.mt[z] = self.mt[z + 397] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
-        }
-        for z in 227..623 {
-            let y = (self.mt[z] & 0x80000000) | (self.mt[z + 1] & 0x7fffffff);
-            self.mt[z] = self.mt[z - 227] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
-        }
-        let y = (self.mt[623] & 0x80000000) | (self.mt[0] & 0x7fffffff);
-        self.mt[623] = self.mt[396] ^ (y >> 1) ^ MAG01[(y & 0x1) as usize];
-        self.mti = 0;
-    }
-
-    /// Draw a tempered 32-bit variate (Easel `mersenne_twister`).
-    fn next_u32(&mut self) -> u32 {
-        if self.mti >= 624 {
-            self.fill_table();
-        }
-        let mut x = self.mt[self.mti];
-        self.mti += 1;
-        x ^= x >> 11;
-        x ^= (x << 7) & 0x9d2c5680;
-        x ^= (x << 15) & 0xefc60000;
-        x ^= x >> 18;
-        x
-    }
-
-    /// `esl_random(r)`: uniform double on [0,1) = `next_u32() / 2^32`.
-    fn next_f64(&mut self) -> f64 {
-        self.next_u32() as f64 / 4294967296.0
-    }
-
-    /// Reproduce C's `(int)(esl_random(r) * 4)` -> a canonical DNA code in 0..3.
-    /// makehmmerdb.c:661 picks `meta->alph[(int)(esl_random(r)*4)]` from
-    /// `"ACGT"` and stores `inv_alph[that]`, which equals the drawn index, so
-    /// the FM code is exactly this 0..3 value (A=0,C=1,G=2,T=3).
-    fn dna_replacement_code(&mut self) -> u8 {
-        (self.next_f64() * 4.0) as u8
-    }
+/// Reproduce C's `(int)(esl_random(r) * 4)`: a canonical DNA code in 0..3.
+/// makehmmerdb.c:661 picks `meta->alph[(int)(esl_random(r)*4)]` from `"ACGT"`
+/// and stores `inv_alph[that]`, which equals the drawn index, so the FM code is
+/// exactly this 0..3 value (A=0,C=1,G=2,T=3).
+fn dna_replacement_code(rng: &mut Mt19937) -> u8 {
+    (rng.next_f64() * 4.0) as u8
 }
 
 /// Seed used by C makehmmerdb for degenerate-residue replacement
@@ -1403,7 +1260,7 @@ fn c_dna_text_without_separators(text: &[u8], rng: &mut Mt19937) -> std::io::Res
             b'C' | b'c' => 1,
             b'G' | b'g' => 2,
             b'T' | b't' | b'U' | b'u' => 3,
-            _ if is_dna_degenerate(base) => rng.dna_replacement_code(),
+            _ if is_dna_degenerate(base) => dna_replacement_code(rng),
             _ => {
                 return Err(invalid_data(format!(
                     "base '{}' cannot be encoded in C DNA FM stream",
@@ -1689,7 +1546,7 @@ mod tests {
 
         let mut rng3 = Mt19937::new(42);
         for _ in 0..1000 {
-            assert!(rng3.dna_replacement_code() < 4);
+            assert!(dna_replacement_code(&mut rng3) < 4);
         }
     }
 
@@ -1698,8 +1555,8 @@ mod tests {
         // Two consecutive Ns should be replaced by the first two RNG draws, in
         // order; canonical bases are encoded directly without consuming the RNG.
         let mut rng_ref = Mt19937::new(MAKEHMMERDB_RNG_SEED);
-        let first = rng_ref.dna_replacement_code();
-        let second = rng_ref.dna_replacement_code();
+        let first = dna_replacement_code(&mut rng_ref);
+        let second = dna_replacement_code(&mut rng_ref);
 
         let mut rng = Mt19937::new(MAKEHMMERDB_RNG_SEED);
         let encoded = c_dna_text_without_separators(b"ACNNGT", &mut rng).unwrap();
@@ -1714,7 +1571,10 @@ mod tests {
             .chain(b"ACGTACGTACGTACGTAAAACCCCGGGGTTTT".iter())
             .copied()
             .collect::<Vec<u8>>();
-        assert_eq!(guess_alphabet(&dna), Some(GuessedAlphabet::Dna));
+        assert_eq!(
+            sequence::guess_sequence_file_alphabet(&dna, sequence::SequenceFormat::Fasta),
+            Some(AlphabetType::Dna)
+        );
 
         // RNA: ACGU.
         let rna = b">s\n"
@@ -1722,15 +1582,24 @@ mod tests {
             .chain(b"ACGUACGUACGUACGUAAAACCCCGGGGUUUU".iter())
             .copied()
             .collect::<Vec<u8>>();
-        assert_eq!(guess_alphabet(&rna), Some(GuessedAlphabet::Rna));
+        assert_eq!(
+            sequence::guess_sequence_file_alphabet(&rna, sequence::SequenceFormat::Fasta),
+            Some(AlphabetType::Rna)
+        );
 
         // Amino: contains aa-only giveaway residues (E, F, ...).
         let aa = b">s\nMEEFILKLQPWYACDEFGHIKLMNPQRSTVWY".to_vec();
-        assert_eq!(guess_alphabet(&aa), Some(GuessedAlphabet::Amino));
+        assert_eq!(
+            sequence::guess_sequence_file_alphabet(&aa, sequence::SequenceFormat::Fasta),
+            Some(AlphabetType::Amino)
+        );
 
         // Too few residues -> no guess.
         let tiny = b">s\nACGT".to_vec();
-        assert_eq!(guess_alphabet(&tiny), None);
+        assert_eq!(
+            sequence::guess_sequence_file_alphabet(&tiny, sequence::SequenceFormat::Fasta),
+            None
+        );
     }
 
     #[test]
@@ -1740,7 +1609,10 @@ mod tests {
         input.extend_from_slice(&b"ACGT".repeat(20));
         input.extend_from_slice(b"\n>protein\n");
         input.extend_from_slice(&b"EFILQPWY".repeat(20));
-        assert_eq!(guess_alphabet(&input), Some(GuessedAlphabet::Dna));
+        assert_eq!(
+            sequence::guess_sequence_file_alphabet(&input, sequence::SequenceFormat::Fasta),
+            Some(AlphabetType::Dna)
+        );
     }
 
     #[test]

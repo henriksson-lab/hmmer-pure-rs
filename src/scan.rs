@@ -79,22 +79,7 @@ impl Scanner {
             ));
         };
         let alphabet = Alphabet::new(first.abc_type);
-        let pipeline = Pipeline::from_options(&options.pipeline, false);
-        // C hmmscan.c checks each model's cutoffs as it reaches it; check
-        // them all up front so a scan cannot fail halfway.
-        if pipeline.use_bit_cutoffs != BitCutoff::None {
-            for hmm in db.hmms() {
-                pipeline
-                    .worker()
-                    .new_model_thresholds(&hmm.cutoff)
-                    .map_err(|e| match e {
-                        HmmerError::MissingCutoff(m) => {
-                            HmmerError::MissingCutoff(format!("{m} for model {}", hmm.name))
-                        }
-                        e => e,
-                    })?;
-            }
-        }
+        let pipeline = scan_pipeline(&db, &options.pipeline)?;
         let background = Bg::new(&alphabet);
         let profiles = db
             .hmms()
@@ -142,13 +127,24 @@ impl Scanner {
         self.db
     }
 
-    /// Compare `query` with every model; return the thresholded, sorted hits.
+    /// C: none (Rust-only)
     ///
-    /// The query is validated as in [`crate::SearchSession::add`].
-    ///
-    /// C: the per-query body of `serial_master` (hmmer/src/hmmscan.c).
-    pub fn scan(&mut self, query: &Sequence) -> HmmerResult<ScanResults> {
-        crate::search::validate_target(query, &self.alphabet)?;
+    /// Use new thresholds, filters and cutoffs for the following scans (as
+    /// hmmpgmd does per request), keeping the prepared profiles. Errors as
+    /// [`Self::with_options`].
+    pub fn set_pipeline_options(&mut self, pipeline: PipelineOptions) -> HmmerResult<()> {
+        pipeline.validate()?;
+        self.pipeline = scan_pipeline(&self.db, &pipeline)?;
+        self.options.pipeline = pipeline;
+        Ok(())
+    }
+
+    /// Score `query` against models `models` (positions in the database).
+    fn score_models(
+        &mut self,
+        query: &Sequence,
+        models: std::ops::Range<usize>,
+    ) -> (TopHits, [u64; 4]) {
         crate::util::simd_env::init();
         let scored: Vec<(Option<Hit>, [u64; 4])> = if self.options.threads == 1 {
             let (hmms, oprofiles) = self.db.parts_mut();
@@ -156,6 +152,8 @@ impl Scanner {
                 .zip(oprofiles.iter_mut())
                 .zip(self.profiles.iter_mut())
                 .enumerate()
+                .skip(models.start)
+                .take(models.len())
                 .map(|(idx, ((hmm, om), gm))| {
                     score_model(hmm, gm, om, &self.background, query, &self.pipeline, idx)
                 })
@@ -165,11 +163,15 @@ impl Scanner {
             let (profiles, bg, pli) = (&self.profiles, &self.background, &self.pipeline);
             let work = || {
                 hmms.par_iter()
+                    .zip(oprofiles.par_iter())
+                    .zip(profiles.par_iter())
                     .enumerate()
-                    .map(|(idx, hmm)| {
+                    .skip(models.start)
+                    .take(models.len())
+                    .map(|(idx, ((hmm, om), gm))| {
                         crate::util::simd_env::init();
-                        let mut gm = profiles[idx].clone();
-                        let mut om = oprofiles[idx].clone();
+                        let mut gm = gm.clone();
+                        let mut om = om.clone();
                         score_model(hmm, &mut gm, &mut om, bg, query, pli, idx)
                     })
                     .collect()
@@ -179,7 +181,6 @@ impl Scanner {
                 None => work(),
             }
         };
-
         let mut th = TopHits::new();
         let mut past = [0u64; 4];
         th.hits = scored
@@ -191,6 +192,59 @@ impl Scanner {
                 hit
             })
             .collect();
+        (th, past)
+    }
+
+    /// C: none (Rust-only); what each hmmpgmd worker computes for its share
+    /// of the models (hmmer/src/hmmdaemon worker scan)
+    ///
+    /// Score `query` against the models at positions `models` only,
+    /// returning the scored hits without final E-values, thresholds or
+    /// sorting, which depend on the whole database. Hits carry the model's
+    /// 0-based position as `seqidx`. A range past the end of the database
+    /// is an error ([`HmmerError::Range`]).
+    pub fn scan_shard(
+        &mut self,
+        query: &Sequence,
+        models: std::ops::Range<usize>,
+    ) -> HmmerResult<crate::search::ShardHits<ScanStats>> {
+        crate::search::validate_target(query, &self.alphabet)?;
+        if models.start > models.end || models.end > self.db.len() {
+            return Err(HmmerError::Range(format!(
+                "models {}..{} outside a database of {}",
+                models.start,
+                models.end,
+                self.db.len()
+            )));
+        }
+        let nodes = self.db.hmms()[models.clone()]
+            .iter()
+            .map(|h| h.m as u64)
+            .sum();
+        let count = models.len() as u64;
+        let (hits, past) = self.score_models(query, models);
+        Ok(crate::search::ShardHits::new(
+            hits,
+            ScanStats {
+                models: count,
+                nodes,
+                residues: query.n as u64,
+                past_msv: past[0],
+                past_bias: past[1],
+                past_viterbi: past[2],
+                past_forward: past[3],
+            },
+        ))
+    }
+
+    /// Compare `query` with every model; return the thresholded, sorted hits.
+    ///
+    /// The query is validated as in [`crate::SearchSession::add`].
+    ///
+    /// C: the per-query body of `serial_master` (hmmer/src/hmmscan.c).
+    pub fn scan(&mut self, query: &Sequence) -> HmmerResult<ScanResults> {
+        crate::search::validate_target(query, &self.alphabet)?;
+        let (mut th, past) = self.score_models(query, 0..self.db.len());
         let pipeline = self.pipeline.worker();
         let z = match pipeline.z_setby {
             ZSetBy::Option => pipeline.z,
@@ -243,6 +297,26 @@ impl Scanner {
 /// C: the per-model body of hmmscan.c `serial_loop`: `p7_pli_NewModel`,
 /// `p7_pli_NewModelThresholds`, `p7_bg_SetFilter`, `p7_Pipeline`; the hit
 /// is labelled with the model's name, accession, description and length.
+/// The scan pipeline for `options`. C hmmscan.c checks each model's cutoffs
+/// as it reaches it; check them all up front so a scan cannot fail halfway.
+fn scan_pipeline(db: &HmmDatabase, options: &PipelineOptions) -> HmmerResult<Pipeline> {
+    let pipeline = Pipeline::from_options(options, false);
+    if pipeline.use_bit_cutoffs != BitCutoff::None {
+        for hmm in db.hmms() {
+            pipeline
+                .worker()
+                .new_model_thresholds(&hmm.cutoff)
+                .map_err(|e| match e {
+                    HmmerError::MissingCutoff(m) => {
+                        HmmerError::MissingCutoff(format!("{m} for model {}", hmm.name))
+                    }
+                    e => e,
+                })?;
+        }
+    }
+    Ok(pipeline)
+}
+
 fn score_model(
     hmm: &Hmm,
     gm: &mut Profile,

@@ -17,23 +17,21 @@ use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
-use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
+use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
 use hmmer_pure_rs::bg::Bg;
-use hmmer_pure_rs::builder;
-use hmmer_pure_rs::builder::Builder;
-use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::errors::HmmerError;
-use hmmer_pure_rs::hmm::{self as p7hmm, Hmm};
+use hmmer_pure_rs::hmm::Hmm;
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::fmt_g;
 use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
-use hmmer_pure_rs::prior::PriorStrategy;
 use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence};
 use hmmer_pure_rs::{
-    FmDatabase, FmSeedOptions, NucleotideSearchOptions, NucleotideSearcher, Strands,
+    BuildOptions, FmDatabase, FmSeedOptions, ModelBuilder, NucleotideSearchOptions,
+    NucleotideSearcher, ScoreMatrixSource, SequenceModelBuilder, SequenceScoring, Strands,
+    WindowLayout,
 };
 
 use crate::fm_search::*;
@@ -458,36 +456,7 @@ fn parse_gap_extend(s: &str) -> Result<f64, String> {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
     let table_cmdline = normalize_nhmmer_table_cmdline(&cmdline);
-    let matrix_was_requested = args
-        .iter()
-        .any(|arg| arg == "--mx" || arg.starts_with("--mx="));
-    let mxfile_was_requested = args
-        .iter()
-        .any(|arg| arg == "--mxfile" || arg.starts_with("--mxfile="));
-    let seed_max_depth_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_max_depth" || arg.starts_with("--seed_max_depth="));
-    let seed_sc_thresh_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_sc_thresh" || arg.starts_with("--seed_sc_thresh="));
-    let seed_sc_density_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_sc_density" || arg.starts_with("--seed_sc_density="));
-    let seed_drop_max_len_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_drop_max_len" || arg.starts_with("--seed_drop_max_len="));
-    let seed_drop_lim_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_drop_lim" || arg.starts_with("--seed_drop_lim="));
-    let seed_req_pos_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_req_pos" || arg.starts_with("--seed_req_pos="));
-    let seed_consens_match_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_consens_match" || arg.starts_with("--seed_consens_match="));
-    let seed_ssv_length_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed_ssv_length" || arg.starts_with("--seed_ssv_length="));
+    let raw_args = args.clone();
     let args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
     let args = Args::parse_from(&args);
 
@@ -590,202 +559,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
     .unwrap();
-    writeln!(
-        out,
-        "# query file:                      {}",
-        args.hmmfile.display()
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "# target sequence database:        {}",
-        args.seqdb.display()
-    )
-    .unwrap();
-    if args
-        .tformat
-        .as_deref()
-        .is_some_and(|format| format.eq_ignore_ascii_case("fasta"))
-    {
-        writeln!(out, "# target format asserted:          fasta").unwrap();
-    }
-    if args
-        .tformat
-        .as_deref()
-        .is_some_and(is_fmindex_target_format)
-    {
-        writeln!(out, "# target format asserted:          fmindex").unwrap();
-    }
-    if args.tblout.is_some() {
-        writeln!(
-            out,
-            "# hits tabular output:             {}",
-            args.tblout.as_ref().unwrap().display()
-        )
-        .unwrap();
-    }
-    if args.dfamtblout.is_some() {
-        writeln!(
-            out,
-            "# hits output in Dfam format:      {}",
-            args.dfamtblout.as_ref().unwrap().display()
-        )
-        .unwrap();
-    }
-    if let Some(path) = &args.ali_outfile {
-        writeln!(out, "# MSA of all hits saved to file:   {}", path.display()).unwrap();
-    }
-    if let Some(path) = &args.aliscoresout {
-        writeln!(out, "# alignment scores output:         {}", path.display()).unwrap();
-    }
-    if let Some(path) = &args.hmmout {
-        writeln!(out, "# hmm output:                      {}", path.display()).unwrap();
-    }
-    if args.show_acc {
-        writeln!(out, "# prefer accessions over names:    yes").unwrap();
-    }
-    if args.noali {
-        writeln!(out, "# show alignments in output:       no").unwrap();
-    }
-    write_nhmmer_option_header(&mut out, &args, &cmdline);
-    if args.notextw {
-        writeln!(out, "# max ASCII text line length:      unlimited").unwrap();
-    } else if args.textw != 120 {
-        writeln!(out, "# max ASCII text line length:      {}", args.textw).unwrap();
-    }
-    if args.singlemx {
-        writeln!(out, "# Use score matrix for 1-seq MSAs:  on").unwrap();
-    }
-    if matrix_was_requested {
-        writeln!(out, "# subst score matrix (built-in):   {}", args.matrix).unwrap();
-    }
-    if mxfile_was_requested {
-        writeln!(
-            out,
-            "# subst score matrix (file):       {}",
-            args.mxfile.as_ref().unwrap().display()
-        )
-        .unwrap();
-    }
-    // Mirror C nhmmer.c:341-342 — emit alphabet assertion when flag is used.
-    if args.dna {
-        writeln!(out, "# input query is asserted as:      DNA").unwrap();
-    }
-    if args.rna {
-        writeln!(out, "# input query is asserted as:      RNA").unwrap();
-    }
-    if let Some(format) = &args.qformat {
-        writeln!(out, "# query format asserted:           {}", format).unwrap();
-    }
-    if let Some(w_beta) = args.w_beta {
-        writeln!(out, "# window length beta value:        {}", w_beta).unwrap();
-    }
-    if let Some(w_length) = args.w_length {
-        writeln!(out, "# window length :                  {}", w_length).unwrap();
-    }
-    if let Some(block_length) = args.block_length {
-        writeln!(out, "# block length :                   {}", block_length).unwrap();
-    }
-    if args.qsingle_seqs {
-        writeln!(out, "# query contains individual seqs:  on").unwrap();
-    }
-    if args.b1 != 110 {
-        writeln!(out, "# biased comp SSV window len:      {}", args.b1).unwrap();
-    }
-    if args.b2 != 240 {
-        writeln!(out, "# biased comp Viterbi window len:  {}", args.b2).unwrap();
-    }
-    if args.b3 != 1000 {
-        writeln!(out, "# biased comp Forward window len:  {}", args.b3).unwrap();
-    }
-    if let Some(path) = &args.bgfile {
-        writeln!(out, "# file with custom bg probs:       {}", path.display()).unwrap();
-    }
-    if seed_max_depth_was_requested {
-        writeln!(
-            out,
-            "# FM Seed length:                  {}",
-            args.seed_max_depth
-        )
-        .unwrap();
-    }
-    if seed_sc_thresh_was_requested {
-        writeln!(
-            out,
-            "# FM score threshold (bits):       {}",
-            args.seed_sc_thresh
-        )
-        .unwrap();
-    }
-    if seed_sc_density_was_requested {
-        writeln!(
-            out,
-            "# FM score density (bits/pos):     {}",
-            args.seed_sc_density
-        )
-        .unwrap();
-    }
-    if seed_drop_max_len_was_requested {
-        writeln!(
-            out,
-            "# FM max neg-growth length:        {}",
-            args.seed_drop_max_len
-        )
-        .unwrap();
-    }
-    if seed_drop_lim_was_requested {
-        writeln!(
-            out,
-            "# FM max run drop:                 {}",
-            args.seed_drop_lim
-        )
-        .unwrap();
-    }
-    if seed_req_pos_was_requested {
-        writeln!(
-            out,
-            "# FM req positive run length:      {}",
-            args.seed_req_pos
-        )
-        .unwrap();
-    }
-    if seed_consens_match_was_requested {
-        writeln!(
-            out,
-            "# FM consec consensus match req:   {}",
-            args.seed_consens_match
-        )
-        .unwrap();
-    }
-    if seed_ssv_length_was_requested {
-        writeln!(
-            out,
-            "# FM len used for Vit window:      {}",
-            args.seed_ssv_length
-        )
-        .unwrap();
-    }
-    writeln!(out, "# number of worker threads:        {}", args.cpu).unwrap();
-    if let Some(stkey) = &args.restrictdb_stkey {
-        writeln!(out, "# Restrict db to start at seq key: {}", stkey).unwrap();
-    }
-    if let Some(n) = args.restrictdb_n {
-        writeln!(out, "# Restrict db to # target seqs:    {}", n).unwrap();
-    }
-    if let Some(ssifile) = &args.ssifile {
-        writeln!(
-            out,
-            "# Override ssi file to:            {}",
-            ssifile.display()
-        )
-        .unwrap();
-    }
-    writeln!(
-        out,
-        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    write_option_header(&mut out, &args, &raw_args)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     // Alignment display line width. Mirrors C nhmmer.c:571-572:
     // `textw=0` means unlimited (single-block display), otherwise --textw.
@@ -886,24 +661,57 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .and_then(|()| out.flush())
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        let target_db = read_target_database(&args, &abc).unwrap_or_else(|e| {
+        let target_db = open_target_database(&args, &abc).unwrap_or_else(|e| {
             eprintln!("Error: {}", e);
             std::process::exit(1);
         });
-        if target_db.sequences.is_empty() {
+        let no_sequences = || -> ! {
             eprintln!("Error: no sequences found in {}", args.seqdb.display());
             std::process::exit(1);
-        }
-        if let Some(ref mut f) = hmmout_file {
-            hmmer_pure_rs::hmmfile::write_hmm(f, searcher.hmm()).unwrap_or_else(|e| {
-                eprintln!("Error writing hmm output: {}", e);
-                std::process::exit(1);
-            });
-        }
-        let results = if target_db.fm_index_records.is_empty() {
-            searcher.search(&target_db.sequences)
-        } else {
-            searcher.search_fm(&FmDatabase::from_inner(target_db))
+        };
+        let write_hmmout = |hmmout_file: &mut Option<std::fs::File>| {
+            if let Some(f) = hmmout_file.as_mut() {
+                hmmer_pure_rs::hmmfile::write_hmm(f, searcher.hmm()).unwrap_or_else(|e| {
+                    eprintln!("Error writing hmm output: {}", e);
+                    std::process::exit(1);
+                });
+            }
+        };
+        let results = match target_db {
+            TargetDatabase::Fm(db) => {
+                if db.sequence_count() == 0 {
+                    no_sequences();
+                }
+                write_hmmout(&mut hmmout_file);
+                searcher.search_fm(&db)
+            }
+            TargetDatabase::Sequences { mut file, limit } => {
+                let read_error = |e: HmmerError| -> ! {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                };
+                let mut sq = Sequence::new();
+                if limit == Some(0) || !file.read(&mut sq).unwrap_or_else(|e| read_error(e)) {
+                    no_sequences();
+                }
+                write_hmmout(&mut hmmout_file);
+                let mut session = searcher.begin_search();
+                let mut read = 0usize;
+                let mut status = Ok(());
+                loop {
+                    if let Err(e) = session.add(&sq) {
+                        status = Err(e);
+                        break;
+                    }
+                    read += 1;
+                    if limit.is_some_and(|n| read >= n)
+                        || !file.read(&mut sq).unwrap_or_else(|e| read_error(e))
+                    {
+                        break;
+                    }
+                }
+                status.and_then(|()| session.finish())
+            }
         }
         .unwrap_or_else(|e| {
             eprintln!("Error: {}", crate::subcmd::error_detail(&e));
@@ -971,85 +779,360 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-fn write_nhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str) {
-    if command_line_has_option(cmdline, "-E") {
+/// C: output_header (hmmer/src/nhmmer.c), after the banner
+///
+/// One line per option in use, in C's order. As C's `esl_opt_IsUsed`, an
+/// option counts as used when given with a value other than its default
+/// (compared as text: `--popen 0.03125` is not shown, `-E 10` is).
+fn write_option_header(out: &mut dyn Write, args: &Args, raw: &[String]) -> std::io::Result<()> {
+    let used = |name: &str, default: Option<&str>| match raw_option_value(raw, name) {
+        Some(RawOption::Flag) => true,
+        Some(RawOption::Value(v)) => default != Some(v),
+        None => false,
+    };
+    let text = |name: &str| match raw_option_value(raw, name) {
+        Some(RawOption::Value(v)) => v.to_string(),
+        _ => String::new(),
+    };
+    writeln!(
+        out,
+        "# query file:                      {}",
+        args.hmmfile.display()
+    )?;
+    writeln!(
+        out,
+        "# target sequence database:        {}",
+        args.seqdb.display()
+    )?;
+    let lines: [(bool, String); 9] = [
+        (
+            used("-o", None),
+            format!("# output directed to file:         {}", text("-o")),
+        ),
+        (
+            used("-A", None),
+            format!("# MSA of all hits saved to file:   {}", text("-A")),
+        ),
+        (
+            used("--tblout", None),
+            format!("# hits tabular output:             {}", text("--tblout")),
+        ),
+        (
+            used("--dfamtblout", None),
+            format!(
+                "# hits output in Dfam format:      {}",
+                text("--dfamtblout")
+            ),
+        ),
+        (
+            used("--aliscoresout", None),
+            format!(
+                "# alignment scores output:         {}",
+                text("--aliscoresout")
+            ),
+        ),
+        (
+            used("--hmmout", None),
+            format!("# hmm output:                      {}", text("--hmmout")),
+        ),
+        (
+            used("--acc", None),
+            "# prefer accessions over names:    yes".to_string(),
+        ),
+        (
+            used("--noali", None),
+            "# show alignments in output:       no".to_string(),
+        ),
+        (
+            used("--notextw", None),
+            "# max ASCII text line length:      unlimited".to_string(),
+        ),
+    ];
+    for (on, line) in lines {
+        if on {
+            writeln!(out, "{line}")?;
+        }
+    }
+    if used("--textw", Some("120")) {
+        writeln!(out, "# max ASCII text line length:      {}", args.textw)?;
+    }
+    if used("--singlemx", None) {
+        writeln!(out, "# Use score matrix for 1-seq MSAs:  on")?;
+    }
+    if used("--popen", Some("0.03125")) {
+        writeln!(out, "# gap open probability:            {:.6}", args.popen)?;
+    }
+    if used("--pextend", Some("0.75")) {
+        writeln!(
+            out,
+            "# gap extend probability:          {:.6}",
+            args.pextend
+        )?;
+    }
+    if used("--mx", Some("DNA1")) {
+        writeln!(out, "# subst score matrix (built-in):   {}", text("--mx"))?;
+    }
+    if used("--mxfile", None) {
+        writeln!(
+            out,
+            "# subst score matrix (file):       {}",
+            text("--mxfile")
+        )?;
+    }
+    if used("-E", Some("10.0")) {
         writeln!(
             out,
             "# sequence reporting threshold:    E-value <= {}",
             fmt_g(args.e_value)
-        )
-        .unwrap();
+        )?;
     }
-    if let Some(score) = args.score_threshold {
+    if let (true, Some(t)) = (used("-T", None), args.score_threshold) {
         writeln!(
             out,
             "# sequence reporting threshold:    score >= {}",
-            fmt_g(score)
-        )
-        .unwrap();
+            fmt_g(t)
+        )?;
     }
-    if command_line_has_option(cmdline, "--incE") {
+    if used("--incE", Some("0.01")) {
         writeln!(
             out,
             "# sequence inclusion threshold:    E-value <= {}",
             fmt_g(args.inc_e)
-        )
-        .unwrap();
+        )?;
     }
-    if let Some(score) = args.inc_t {
+    if let (true, Some(t)) = (used("--incT", None), args.inc_t) {
         writeln!(
             out,
             "# sequence inclusion threshold:    score >= {}",
-            fmt_g(score)
-        )
-        .unwrap();
+            fmt_g(t)
+        )?;
     }
-    if args.cut_ga {
-        writeln!(out, "# model-specific thresholding:     GA cutoffs").unwrap();
+    for (name, line) in [
+        ("--cut_ga", "# model-specific thresholding:     GA cutoffs"),
+        ("--cut_nc", "# model-specific thresholding:     NC cutoffs"),
+        ("--cut_tc", "# model-specific thresholding:     TC cutoffs"),
+        (
+            "--max",
+            "# Max sensitivity mode:            on [all heuristic filters off]",
+        ),
+    ] {
+        if used(name, None) {
+            writeln!(out, "{line}")?;
+        }
     }
-    if args.cut_nc {
-        writeln!(out, "# model-specific thresholding:     NC cutoffs").unwrap();
+    if used("--F1", None) {
+        writeln!(out, "# SSV filter P threshold:       <= {}", fmt_g(args.f1))?;
     }
-    if args.cut_tc {
-        writeln!(out, "# model-specific thresholding:     TC cutoffs").unwrap();
+    if used("--F2", Some("3e-3")) {
+        writeln!(out, "# Vit filter P threshold:       <= {}", fmt_g(args.f2))?;
     }
-    if args.max {
+    if used("--F3", Some("3e-5")) {
+        writeln!(out, "# Fwd filter P threshold:       <= {}", fmt_g(args.f3))?;
+    }
+    if used("--nobias", None) {
+        writeln!(out, "# biased composition HMM filter:   off")?;
+    }
+    if used("--B1", Some("110")) {
+        writeln!(out, "# biased comp SSV window len:      {}", args.b1)?;
+    }
+    if used("--B2", Some("240")) {
+        writeln!(out, "# biased comp Viterbi window len:  {}", args.b2)?;
+    }
+    if used("--B3", Some("1000")) {
+        writeln!(out, "# biased comp Forward window len:  {}", args.b3)?;
+    }
+    if used("--bgfile", None) {
         writeln!(
             out,
-            "# Max sensitivity mode:            on [all heuristic filters off]"
-        )
-        .unwrap();
+            "# file with custom bg probs:       {}",
+            text("--bgfile")
+        )?;
     }
-    if command_line_has_option(cmdline, "--F1") {
-        writeln!(out, "# SSV filter P threshold:       <= {}", fmt_g(args.f1)).unwrap();
+    if used("--dna", None) {
+        writeln!(out, "# input query is asserted as:      DNA")?;
     }
-    if command_line_has_option(cmdline, "--F2") {
-        writeln!(out, "# Vit filter P threshold:       <= {}", fmt_g(args.f2)).unwrap();
+    if used("--rna", None) {
+        writeln!(out, "# input query is asserted as:      RNA")?;
     }
-    if command_line_has_option(cmdline, "--F3") {
-        writeln!(out, "# Fwd filter P threshold:       <= {}", fmt_g(args.f3)).unwrap();
+    if used("--seed_max_depth", Some("15")) {
+        writeln!(
+            out,
+            "# FM Seed length:                  {}",
+            args.seed_max_depth
+        )?;
     }
-    if args.nobias {
-        writeln!(out, "# biased composition HMM filter:   off").unwrap();
+    if used("--seed_sc_thresh", Some("14")) {
+        writeln!(
+            out,
+            "# FM score threshold (bits):       {}",
+            fmt_g(args.seed_sc_thresh as f64)
+        )?;
     }
-    if args.nonull2 {
-        writeln!(out, "# null2 bias corrections:          off").unwrap();
+    if used("--seed_sc_density", Some("0.75")) {
+        writeln!(
+            out,
+            "# FM score density (bits/pos):     {}",
+            fmt_g(args.seed_sc_density as f64)
+        )?;
     }
-    if args.watson {
-        writeln!(out, "# search only top strand:          on").unwrap();
+    if used("--seed_drop_max_len", Some("4")) {
+        writeln!(
+            out,
+            "# FM max neg-growth length:        {}",
+            args.seed_drop_max_len
+        )?;
     }
-    if args.crick {
-        writeln!(out, "# search only bottom strand:       on").unwrap();
+    if used("--seed_drop_lim", Some("0.3")) {
+        writeln!(
+            out,
+            "# FM max run drop:                 {}",
+            fmt_g(args.seed_drop_lim as f64)
+        )?;
     }
-    if let Some(z) = args.z_value {
-        writeln!(out, "# database size is set to:         {:.1} Mb", z).unwrap();
+    if used("--seed_req_pos", Some("5")) {
+        writeln!(
+            out,
+            "# FM req positive run length:      {}",
+            args.seed_req_pos
+        )?;
     }
-    if command_line_has_option(cmdline, "--seed") {
-        if args.seed == 0 {
-            writeln!(out, "# random number seed:              one-time arbitrary").unwrap();
+    if used("--seed_consens_match", Some("11")) {
+        writeln!(
+            out,
+            "# FM consec consensus match req:   {}",
+            args.seed_consens_match
+        )?;
+    }
+    if used("--seed_ssv_length", Some("100")) {
+        writeln!(
+            out,
+            "# FM len used for Vit window:      {}",
+            args.seed_ssv_length
+        )?;
+    }
+    if used("--restrictdb_stkey", None) {
+        writeln!(
+            out,
+            "# Restrict db to start at seq key: {}",
+            text("--restrictdb_stkey")
+        )?;
+    }
+    if let (true, Some(n)) = (used("--restrictdb_n", Some("-1")), args.restrictdb_n) {
+        writeln!(out, "# Restrict db to # target seqs:    {n}")?;
+    }
+    if used("--ssifile", None) {
+        writeln!(
+            out,
+            "# Override ssi file to:            {}",
+            text("--ssifile")
+        )?;
+    }
+    for (name, line) in [
+        ("--nonull2", "# null2 bias corrections:          off"),
+        ("--watson", "# search only top strand:          on"),
+        ("--crick", "# search only bottom strand:       on"),
+    ] {
+        if used(name, None) {
+            writeln!(out, "{line}")?;
         }
-        writeln!(out, "# random number seed set to:       {}", args.seed).unwrap();
     }
+    if let (true, Some(z)) = (used("-Z", None), args.z_value) {
+        writeln!(out, "# database size is set to:         {z:.1} Mb")?;
+    }
+    if used("--seed", Some("42")) {
+        // C: `if (seed == 0 && fprintf(...) < 0) ...; else if (fprintf(...)
+        // < 0)`: the first fprintf succeeds, so the else branch runs too.
+        if args.seed == 0 {
+            writeln!(out, "# random number seed:              one-time arbitrary")?;
+        }
+        writeln!(out, "# random number seed set to:       {}", args.seed)?;
+    }
+    if used("--qformat", None) {
+        writeln!(
+            out,
+            "# query format asserted:           {}",
+            text("--qformat")
+        )?;
+    }
+    if used("--qsingle_seqs", None) {
+        writeln!(out, "# query contains individual seqs:  on")?;
+    }
+    if used("--tformat", None) {
+        writeln!(
+            out,
+            "# target format asserted:          {}",
+            text("--tformat")
+        )?;
+    }
+    if let (true, Some(beta)) = (used("--w_beta", None), args.w_beta) {
+        writeln!(out, "# window length beta value:        {}", fmt_g(beta))?;
+    }
+    if let (true, Some(w)) = (used("--w_length", None), args.w_length) {
+        writeln!(out, "# window length :                  {w}")?;
+    }
+    if let (true, Some(b)) = (used("--block_length", None), args.block_length) {
+        writeln!(out, "# block length :                   {b}")?;
+    }
+    writeln!(out, "# number of worker threads:        {}", args.cpu)?;
+    writeln!(
+        out,
+        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
+    )?;
+    writeln!(out)
+}
+
+/// An option as given on the command line.
+enum RawOption<'a> {
+    Flag,
+    Value(&'a str),
+}
+
+/// The last occurrence of option `name` in `raw` (`--name value`,
+/// `--name=value`, or `-Xvalue` for a one-letter option). Options that take
+/// no value are reported as [`RawOption::Flag`].
+fn raw_option_value<'a>(raw: &'a [String], name: &str) -> Option<RawOption<'a>> {
+    const FLAGS: &[&str] = &[
+        "--acc",
+        "--noali",
+        "--notextw",
+        "--singlemx",
+        "--cut_ga",
+        "--cut_nc",
+        "--cut_tc",
+        "--max",
+        "--nobias",
+        "--dna",
+        "--rna",
+        "--qsingle_seqs",
+        "--nonull2",
+        "--watson",
+        "--crick",
+    ];
+    let takes_value = !FLAGS.contains(&name);
+    let short = name.len() == 2 && !name.starts_with("--");
+    let mut found = None;
+    // Skip the program and subcommand names.
+    let mut i = 1;
+    while i < raw.len() {
+        let arg = raw[i].as_str();
+        if arg == name {
+            if takes_value {
+                found = raw.get(i + 1).map(|v| RawOption::Value(v.as_str()));
+                i += 1;
+            } else {
+                found = Some(RawOption::Flag);
+            }
+        } else if let Some(v) = arg
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            found = Some(RawOption::Value(v));
+        } else if short && takes_value && arg.len() > 2 && arg.starts_with(name) {
+            found = Some(RawOption::Value(&arg[2..]));
+        }
+        i += 1;
+    }
+    found
 }
 
 fn command_line_has_option(cmdline: &str, option: &str) -> bool {
@@ -1152,13 +1235,18 @@ fn read_query_sequence_hmms(
         AlphabetType::Dna
     } else if args.rna {
         AlphabetType::Rna
-    } else if format == Some(sequence::SequenceFormat::Fasta) || format.is_none() {
-        guess_fasta_alphabet(&bytes)?
     } else {
-        return Err(
-            "Unable to guess alphabet for query sequence file; please specify --dna or --rna"
-                .to_string(),
-        );
+        // C: esl_sqfile_GuessAlphabet on the query file.
+        match sequence::guess_sequence_file_alphabet(
+            &bytes,
+            format.unwrap_or(sequence::SequenceFormat::Fasta),
+        ) {
+            Some(t) => t,
+            None => return Err(
+                "Unable to guess alphabet for query sequence file; please specify --dna or --rna"
+                    .to_string(),
+            ),
+        }
     };
     if abc_type != AlphabetType::Dna && abc_type != AlphabetType::Rna {
         return Err(
@@ -1204,18 +1292,12 @@ fn read_query_sequence_hmms(
     }
 
     let bg = nhmmer_query_bg(args, &abc)?;
-    let builder = nhmmer_builder(args, &abc, &bg)?;
+    let builder = sequence_model_builder(args, abc_type, &bg)?;
+    // p7_SingleBuilder(), nhmmer.c:905. Unlike hmmbuild.c:966, nhmmer never
+    // sets eff_nseq afterwards, so the written model has no EFFN line.
     sequences
         .iter()
-        .map(|seq| {
-            // p7_SingleBuilder(), nhmmer.c:905.
-            let hmm = builder
-                .single_builder(&seq.name, &seq.dsq, seq.n, &abc, &bg)
-                .map_err(|e| format!("Error: build failed: {e}"))?;
-            // Note: unlike hmmbuild.c:966, nhmmer never sets eff_nseq after
-            // p7_SingleBuilder, so the written model carries no EFFN line.
-            Ok(hmm)
-        })
+        .map(|seq| build_single(&builder, seq))
         .collect()
 }
 
@@ -1236,72 +1318,6 @@ fn fasta_queries_are_alignment_ambiguous(sequences: &[Sequence]) -> bool {
             .is_some_and(|first| sequences.iter().all(|seq| seq.n == first.n))
 }
 
-fn guess_fasta_alphabet(bytes: &[u8]) -> Result<AlphabetType, String> {
-    let mut counts = [0usize; 256];
-    let mut total = 0usize;
-    let mut in_header = false;
-    let mut at_line_start = true;
-
-    for &raw in bytes {
-        if at_line_start && raw == b'>' {
-            in_header = true;
-            at_line_start = false;
-            continue;
-        }
-        if raw == b'\n' || raw == b'\r' {
-            in_header = false;
-            at_line_start = true;
-            continue;
-        }
-        if in_header {
-            at_line_start = false;
-            continue;
-        }
-        at_line_start = false;
-        if raw.is_ascii_whitespace() {
-            continue;
-        }
-        if raw == b'-' || raw == b'.' || raw == b'_' || raw == b'~' {
-            continue;
-        }
-        if raw.is_ascii_alphabetic() {
-            let ch = raw.to_ascii_uppercase();
-            counts[ch as usize] += 1;
-            total += 1;
-        }
-    }
-
-    if total == 0 {
-        return Err("Unable to guess alphabet for empty query sequence file".to_string());
-    }
-
-    let idx = |ch: u8| ch as usize;
-    let a = counts[idx(b'A')];
-    let c = counts[idx(b'C')];
-    let g = counts[idx(b'G')];
-    let t = counts[idx(b'T')];
-    let u = counts[idx(b'U')];
-    let n = counts[idx(b'N')] + counts[idx(b'X')];
-    let dna_iupac = b"RYMKSWHBVD"
-        .iter()
-        .map(|&ch| counts[idx(ch)])
-        .sum::<usize>();
-    let dna_core = a + c + g + t + n + dna_iupac;
-    let rna_core = a + c + g + u + n + dna_iupac;
-    let frac = |count: usize| count as f64 / total as f64;
-
-    if frac(dna_core) >= 0.98 && u == 0 {
-        return Ok(AlphabetType::Dna);
-    }
-    if frac(rna_core) >= 0.98 && t == 0 {
-        return Ok(AlphabetType::Rna);
-    }
-    Err(
-        "Unable to guess alphabet for query sequence file; please specify --dna or --rna"
-            .to_string(),
-    )
-}
-
 fn is_stockholm_query_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("stockholm")
         || format.eq_ignore_ascii_case("sto")
@@ -1313,14 +1329,13 @@ fn query_sequence_format(format: &str) -> Option<sequence::SequenceFormat> {
 }
 
 fn read_query_msa_hmms(args: &Args) -> Result<Vec<hmmer_pure_rs::Hmm>, String> {
-    let mut msas = match args.qformat.as_deref() {
-        Some(format) if is_text_msa_query_format(format) => {
-            read_text_msa_query(format, &args.hmmfile)
-                .map_err(|e| format!("Error reading MSA query file: {e}"))?
-        }
-        _ => read_stockholm_query(&args.hmmfile)
-            .map_err(|e| format!("Error reading MSA query file: {e}"))?,
-    };
+    // C reads the query through a rewindable buffer: the alphabet is guessed
+    // from the file (esl_msafile_GuessAlphabet) before alignments are read.
+    let bytes = read_query_file_bytes(&args.hmmfile)
+        .map_err(|e| format!("Error reading MSA query file: {e}"))?;
+    let format = query_msa_format(args.qformat.as_deref());
+    let mut msas = read_query_msas(&bytes, format, &args.hmmfile)
+        .map_err(|e| format!("Error reading MSA query file: {e}"))?;
     if msas.is_empty() {
         return Err(format!(
             "Error reading MSA query file: no alignments found in {}",
@@ -1346,70 +1361,111 @@ fn read_query_msa_hmms(args: &Args) -> Result<Vec<hmmer_pure_rs::Hmm>, String> {
         return Err("Error assigning names to query alignments".to_string());
     }
 
-    let first_abc_type = if args.dna {
+    let abc_type = if args.dna {
         AlphabetType::Dna
     } else if args.rna {
         AlphabetType::Rna
     } else {
-        guess_msa_alphabet(&msas[0])?
+        msa::guess_alignment_file_alphabet(&bytes, format).ok_or_else(|| {
+            "Unable to guess alphabet for query alignment; please specify --dna or --rna"
+                .to_string()
+        })?
     };
-    if first_abc_type != AlphabetType::Dna && first_abc_type != AlphabetType::Rna {
+    if abc_type != AlphabetType::Dna && abc_type != AlphabetType::Rna {
         return Err(
             "Error: Invalid alphabet type in query for nhmmer. Expect DNA or RNA.".to_string(),
         );
     }
-    let abc = Alphabet::new(first_abc_type);
+    let abc = Alphabet::new(abc_type);
     let bg = nhmmer_query_bg(args, &abc)?;
     // nhmmer.c:887-894 sets the score system whenever a single sequence may
     // need it: --qsingle_seqs, or an MSA of one sequence under --singlemx.
-    let single_builder = if args.singlemx || args.mxfile.is_some() {
-        Some(nhmmer_builder(args, &abc, &bg)?)
+    let single = if args.singlemx {
+        Some(sequence_model_builder(args, abc_type, &bg)?)
     } else {
         None
     };
+    // C: p7_builder_Create(NULL, abc) (nhmmer.c:878): fast architecture,
+    // default weighting, prior and calibration, and seed 42 whatever --seed
+    // says.
+    let mut options = BuildOptions::default();
+    options.background = Some(bg);
+    options.window_length = args.w_length.map(|w| w.max(0) as usize);
+    options.window_beta = args.w_beta;
+    let builder = ModelBuilder::new(abc_type, options)
+        .map_err(|e| format!("Error: build failed: {}", crate::subcmd::error_detail(&e)))?;
 
-    let mut hmms = Vec::with_capacity(msas.len());
-    for alignment in &msas {
-        if args.dna && guess_msa_alphabet(alignment)? != AlphabetType::Dna {
-            return Err(format!(
-                "Error reading alignment from file {}: expected DNA query alignment",
-                args.hmmfile.display()
-            ));
-        }
-        if args.rna && guess_msa_alphabet(alignment)? != AlphabetType::Rna {
-            return Err(format!(
-                "Error reading alignment from file {}: expected RNA query alignment",
-                args.hmmfile.display()
-            ));
-        }
-        let hmm = if args.singlemx && alignment.nseq == 1 {
-            build_nhmmer_singlemx_msa_hmm(alignment, &abc, &bg, single_builder.as_ref().unwrap())?
-        } else {
-            builder::build_hmm_from_msa_with_prior(
-                alignment,
-                &abc,
-                &bg,
-                0.5,
-                0.5,
-                // nhmmer has no --hand: p7_Builder always uses the fast
-                // (--symfrac) architecture, even for A2M queries whose reader
-                // supplies an implied RF line.
-                false,
-                builder::RelativeWeighting::PositionBased,
-                builder::EffectiveSeqNumber::Entropy {
-                    target_re: None,
-                    target_sigma: Some(45.0),
-                },
-                PriorStrategy::Default,
-                CalibrationConfig::default(),
-                args.seed,
+    msas.iter()
+        .map(|alignment| match &single {
+            // nhmmer.c:925-931: the alignment's one sequence, dealigned.
+            Some(single) if alignment.nseq == 1 => {
+                build_single(single, &first_sequence(alignment, &abc)?)
+            }
+            _ => builder
+                .build(alignment)
+                // nhmmer.c:933: p7_Fail("build failed: %s", builder->errbuf).
+                .map_err(|e| format!("Error: build failed: {}", crate::subcmd::error_detail(&e))),
+        })
+        .collect()
+}
+
+/// The single-sequence score system (nhmmer.c:877-894): `--mxfile` or the
+/// `--mx` built-in, with `--popen`/`--pextend` and the query background.
+///
+/// The builder is `p7_builder_Create(NULL, abc)` (nhmmer.c:878): `go` is
+/// NULL, so it keeps seed 42 and the default calibration; nhmmer's `--seed`
+/// does not reach the query model.
+fn sequence_model_builder(
+    args: &Args,
+    abc_type: AlphabetType,
+    bg: &Bg,
+) -> Result<SequenceModelBuilder, String> {
+    let mut scoring = SequenceScoring::nucleotide();
+    scoring.matrix = match &args.mxfile {
+        Some(path) => ScoreMatrixSource::File(path.clone()),
+        None => ScoreMatrixSource::Builtin(args.matrix.clone()),
+    };
+    scoring.popen = args.popen;
+    scoring.pextend = args.pextend;
+    scoring.background = Some(bg.clone());
+    SequenceModelBuilder::new(abc_type, &scoring, 42)
+        .map(|b| b.with_window(args.w_length, args.w_beta))
+        .map_err(|e| {
+            format!(
+                "\nError: Failed to set single query seq score system:\n{}\n",
+                crate::subcmd::error_detail(&e)
             )
-            // nhmmer.c:933: p7_Fail("build failed: %s", builder->errbuf).
-            .map_err(|e| format!("Error: build failed: {e}"))?
-        };
-        hmms.push(hmm);
+        })
+}
+
+/// C: p7_SingleBuilder for one query sequence (nhmmer.c:905, 931).
+fn build_single(builder: &SequenceModelBuilder, seq: &Sequence) -> Result<Hmm, String> {
+    builder
+        .build(seq)
+        .map_err(|e| format!("Error: build failed: {}", crate::subcmd::error_detail(&e)))
+}
+
+/// The first sequence of an alignment, dealigned, as nhmmer.c:928-929 makes
+/// it (`esl_sq_CreateDigitalFrom` + `esl_abc_XDealign`): named after the
+/// sequence, not the alignment.
+fn first_sequence(alignment: &msa::Msa, abc: &Alphabet) -> Result<Sequence, String> {
+    let (Some(name), Some(row)) = (alignment.sqname.first(), alignment.aseq.first()) else {
+        return Err("Error: build failed: empty alignment".to_string());
+    };
+    let residues: Vec<u8> = row
+        .iter()
+        .copied()
+        .filter(|&c| !matches!(c, b'-' | b'.' | b'_' | b'~') && !c.is_ascii_whitespace())
+        .collect();
+    if residues.is_empty() {
+        return Err("Error: nhmmer --singlemx requires at least one residue".to_string());
     }
-    Ok(hmms)
+    Sequence::from_text(name.clone(), &residues, abc).map_err(|e| {
+        format!(
+            "Error: nhmmer --singlemx sequence: {}",
+            crate::subcmd::error_detail(&e)
+        )
+    })
 }
 
 /// The background model the query builder must use.
@@ -1425,68 +1481,6 @@ fn nhmmer_query_bg(args: &Args, abc: &Alphabet) -> Result<Bg, String> {
         bg.read_file(abc, path).map_err(|e| format!("Error: {e}"))?;
     }
     Ok(bg)
-}
-
-/// Port of nhmmer.c:877-894: create the builder, give it the window settings,
-/// and set its score system from `--mxfile` or the `--mx` built-in.
-///
-/// Note the builder is `p7_builder_Create(NULL, abc)` (nhmmer.c:878), i.e. `go`
-/// is NULL, so it keeps the default seed 42 and the default EmL..Eft
-/// calibration config. nhmmer's own `--seed` is *not* threaded into the query
-/// model builder in C, and must not be here either.
-fn nhmmer_builder(args: &Args, abc: &Alphabet, bg: &Bg) -> Result<Builder, String> {
-    let mut builder = Builder::new(abc.abc_type).with_window(args.w_length, args.w_beta);
-    let result = if args.mxfile.is_some() {
-        builder.set_score_system(args.mxfile.as_deref(), args.popen, args.pextend, bg, abc)
-    } else {
-        builder.load_score_system(&args.matrix, args.popen, args.pextend, bg, abc)
-    };
-    result.map_err(|e| format!("\nError: Failed to set single query seq score system:\n{e}\n"))?;
-    Ok(builder)
-}
-
-fn build_nhmmer_singlemx_msa_hmm(
-    alignment: &msa::Msa,
-    abc: &Alphabet,
-    bg: &Bg,
-    builder: &Builder,
-) -> Result<Hmm, String> {
-    let mut dsq = vec![DSQ_SENTINEL];
-    for &sym in &alignment.aseq[0] {
-        if matches!(sym, b'-' | b'.' | b'_' | b'~') || sym.is_ascii_whitespace() {
-            continue;
-        }
-        let code = abc.digitize_symbol(sym);
-        if !abc.is_residue(code) {
-            return Err(format!(
-                "Error: nhmmer --singlemx sequence contains non-residue '{}'",
-                sym as char
-            ));
-        }
-        dsq.push(code);
-    }
-    if dsq.len() == 1 {
-        return Err("Error: nhmmer --singlemx requires at least one residue".to_string());
-    }
-    dsq.push(DSQ_SENTINEL);
-    let name = if !alignment.name.is_empty() {
-        alignment.name.as_str()
-    } else {
-        alignment.sqname[0].as_str()
-    };
-    // p7_SingleBuilder(), nhmmer.c:931.
-    let mut hmm = builder
-        .single_builder(name, &dsq, dsq.len() - 2, abc, bg)
-        .map_err(|e| format!("Error: build failed: {e}"))?;
-    if let Some(ref acc) = alignment.acc {
-        hmm.acc = Some(acc.clone());
-        hmm.flags |= p7hmm::P7H_ACC;
-    }
-    if let Some(ref desc) = alignment.desc {
-        hmm.desc = Some(desc.clone());
-        hmm.flags |= p7hmm::P7H_DESC;
-    }
-    Ok(hmm)
 }
 
 fn is_afa_query_format(format: &str) -> bool {
@@ -1530,39 +1524,41 @@ fn is_text_msa_query_format(format: &str) -> bool {
         || is_phylips_query_format(format)
 }
 
-fn read_stockholm_query(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
-    if path == std::path::Path::new("-") {
-        msa::read_stockholm_from_reader(BufReader::new(std::io::stdin().lock()))
-    } else {
-        msa::read_stockholm(path)
+/// The alignment format of `--qformat` (Stockholm without one).
+fn query_msa_format(format: Option<&str>) -> msa::MsaFormat {
+    match format {
+        Some(f) if is_a2m_query_format(f) => msa::MsaFormat::A2m,
+        Some(f) if is_afa_query_format(f) => msa::MsaFormat::Afa,
+        Some(f) if is_psiblast_query_format(f) => msa::MsaFormat::Psiblast,
+        Some(f) if f.eq_ignore_ascii_case("clustallike") => msa::MsaFormat::ClustalLike,
+        Some(f) if is_clustal_query_format(f) => msa::MsaFormat::Clustal,
+        Some(f) if is_selex_query_format(f) => msa::MsaFormat::Selex,
+        Some(f) if is_phylip_query_format(f) => msa::MsaFormat::Phylip,
+        Some(f) if is_phylips_query_format(f) => msa::MsaFormat::Phylips,
+        Some(f) if f.eq_ignore_ascii_case("pfam") => msa::MsaFormat::Pfam,
+        _ => msa::MsaFormat::Stockholm,
     }
 }
 
-fn read_text_msa_query(format: &str, path: &std::path::Path) -> Result<Vec<msa::Msa>, String> {
-    let bytes = read_query_file_bytes(path)
-        .map_err(|e| format!("Error reading {} file: {e}", format.to_ascii_uppercase()))?;
-    let mut reader = std::io::Cursor::new(bytes);
+/// The alignments of a query file's text.
+fn read_query_msas(
+    bytes: &[u8],
+    format: msa::MsaFormat,
+    path: &std::path::Path,
+) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
+    let mut reader = bytes;
     let name = query_name_from_path(path);
-    let result = if is_a2m_query_format(format) {
-        msa::read_a2m_from_reader(&mut reader, name)
-    } else if is_afa_query_format(format) {
-        msa::read_afa_from_reader(&mut reader, name)
-    } else if is_psiblast_query_format(format) {
-        msa::read_psiblast_from_reader(&mut reader, name)
-    } else if is_clustal_query_format(format) {
-        msa::read_clustal_from_reader(&mut reader, name)
-    } else if is_selex_query_format(format) {
-        msa::read_selex_from_reader(&mut reader, name)
-    } else if is_phylip_query_format(format) {
-        msa::read_phylip_from_reader(&mut reader, name)
-    } else if is_phylips_query_format(format) {
-        msa::read_phylips_from_reader(&mut reader, name)
-    } else {
-        unreachable!("unsupported text MSA query format {format}")
-    };
-    result.map_err(|e| e.to_string())
+    match format {
+        msa::MsaFormat::A2m => msa::read_a2m_from_reader(&mut reader, name),
+        msa::MsaFormat::Afa => msa::read_afa_from_reader(&mut reader, name),
+        msa::MsaFormat::Psiblast => msa::read_psiblast_from_reader(&mut reader, name),
+        msa::MsaFormat::ClustalLike => msa::read_clustal_like_from_reader(&mut reader, name),
+        msa::MsaFormat::Clustal => msa::read_clustal_from_reader(&mut reader, name),
+        msa::MsaFormat::Selex => msa::read_selex_from_reader(&mut reader, name),
+        msa::MsaFormat::Phylip => msa::read_phylip_from_reader(&mut reader, name),
+        msa::MsaFormat::Phylips => msa::read_phylips_from_reader(&mut reader, name),
+        _ => msa::read_stockholm_from_reader(BufReader::new(reader)),
+    }
 }
 
 fn query_name_from_path(path: &std::path::Path) -> String {
@@ -1574,47 +1570,6 @@ fn query_name_from_path(path: &std::path::Path) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "Query".to_string())
-}
-
-fn guess_msa_alphabet(msa: &msa::Msa) -> Result<AlphabetType, String> {
-    let mut counts = [0usize; 256];
-    let mut total = 0usize;
-    for row in &msa.aseq {
-        for &raw in row {
-            if matches!(raw, b'-' | b'.' | b'_' | b'~') || raw.is_ascii_whitespace() {
-                continue;
-            }
-            let ch = raw.to_ascii_uppercase();
-            counts[ch as usize] += 1;
-            total += 1;
-        }
-    }
-    if total == 0 {
-        return Err("Unable to guess alphabet for empty query alignment".to_string());
-    }
-
-    let idx = |ch: u8| ch as usize;
-    let a = counts[idx(b'A')];
-    let c = counts[idx(b'C')];
-    let g = counts[idx(b'G')];
-    let t = counts[idx(b'T')];
-    let u = counts[idx(b'U')];
-    let n = counts[idx(b'N')] + counts[idx(b'X')];
-    let dna_iupac = b"RYMKSWHBVD"
-        .iter()
-        .map(|&ch| counts[idx(ch)])
-        .sum::<usize>();
-    let dna_core = a + c + g + t + n + dna_iupac;
-    let rna_core = a + c + g + u + n + dna_iupac;
-    let frac = |count: usize| count as f64 / total as f64;
-
-    if frac(dna_core) >= 0.98 && u == 0 {
-        return Ok(AlphabetType::Dna);
-    }
-    if frac(rna_core) >= 0.98 && t == 0 {
-        return Ok(AlphabetType::Rna);
-    }
-    Err("Unable to guess alphabet for query alignment; please specify --dna or --rna".to_string())
 }
 
 fn open_target_seq_file(
@@ -1629,7 +1584,18 @@ fn open_target_seq_file(
     }
 }
 
-fn read_target_database(args: &Args, abc: &Alphabet) -> Result<NhmmerTargetDb, String> {
+/// A target database: an FM index (`makehmmerdb`), or a sequence file read
+/// one sequence at a time, as C's serial_loop reads it.
+enum TargetDatabase {
+    Fm(FmDatabase),
+    Sequences {
+        file: sequence::SeqFile<Box<dyn std::io::Read>>,
+        /// `--restrictdb_n`: search at most this many sequences.
+        limit: Option<usize>,
+    },
+}
+
+fn open_target_database(args: &Args, abc: &Alphabet) -> Result<TargetDatabase, String> {
     let path = &args.seqdb;
     let tformat = args.tformat.as_deref();
     if tformat.is_some_and(|format| format.eq_ignore_ascii_case("fasta"))
@@ -1647,7 +1613,7 @@ fn read_target_database(args: &Args, abc: &Alphabet) -> Result<NhmmerTargetDb, S
             return Err("restricted database options require FASTA targets".to_string());
         }
         reject_fmindex_max(args.max)?;
-        return read_makehmmerdb_target_database(path, abc);
+        return open_fm_database(path);
     }
 
     let restrict_requested =
@@ -1660,16 +1626,16 @@ fn read_target_database(args: &Args, abc: &Alphabet) -> Result<NhmmerTargetDb, S
             && magic == *b"HMMERDB\0"
         {
             reject_fmindex_max(args.max)?;
-            return read_makehmmerdb_target_database(path, abc);
+            return open_fm_database(path);
         }
 
         if is_likely_raw_makehmmerdb_c_stream(&magic) {
             reject_fmindex_max(args.max)?;
-            return read_makehmmerdb_target_database(path, abc);
+            return open_fm_database(path);
         }
     }
 
-    let mut sqf = if let Some(stkey) = args.restrictdb_stkey.as_deref() {
+    let sqf = if let Some(stkey) = args.restrictdb_stkey.as_deref() {
         crate::subcmd::hmmsearch::open_restricted_target_seq_file(
             path,
             abc,
@@ -1680,26 +1646,19 @@ fn read_target_database(args: &Args, abc: &Alphabet) -> Result<NhmmerTargetDb, S
     } else {
         open_target_seq_file(path, abc, tformat).map_err(|e| e.to_string())?
     };
-    let mut sequences = Vec::new();
-    let mut sq = Sequence::new();
-    let mut restrict_seen = 0usize;
-    while sqf.read(&mut sq).map_err(|e| e.to_string())? {
-        if args
-            .restrictdb_n
-            .is_some_and(|limit| restrict_seen >= limit)
-        {
-            break;
-        }
-        restrict_seen += 1;
-        sequences.push(sq.clone());
-        sq.reuse();
-    }
-    Ok(NhmmerTargetDb {
-        sequences,
-        fm_sequence_meta: Vec::new(),
-        fm_ambiguities: Vec::new(),
-        fm_index_records: Vec::new(),
+    Ok(TargetDatabase::Sequences {
+        file: sqf,
+        limit: args.restrictdb_n,
     })
+}
+
+fn open_fm_database(path: &Path) -> Result<TargetDatabase, String> {
+    if path == Path::new("-") {
+        return Err("nhmmer --tformat fmindex does not support stdin targets yet".to_string());
+    }
+    FmDatabase::open(path)
+        .map(TargetDatabase::Fm)
+        .map_err(|e| crate::subcmd::error_detail(&e))
 }
 
 fn path_looks_like_makehmmerdb_target(path: &Path) -> bool {
@@ -1767,11 +1726,14 @@ fn search_options(args: &Args, cmdline: &str, background: Option<Bg>) -> Nucleot
     opts.window_length = args.w_length;
     opts.window_beta = args.w_beta;
     opts.block_length = args.block_length;
+    // C reads targets differently with and without worker threads.
+    opts.window_layout = if args.cpu == 0 {
+        WindowLayout::PerSequence
+    } else {
+        WindowLayout::Blocked
+    };
     opts.background = background;
     opts.fm_seeds = fm_seed_options(args);
-    // The CLI has read the whole target database already; search it as one
-    // batch so every sequence is scheduled at once, as before.
-    opts.batch_residues = usize::MAX;
     opts
 }
 

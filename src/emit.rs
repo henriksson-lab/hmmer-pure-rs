@@ -418,13 +418,6 @@ fn sample_endpoints(rng: &mut MersenneTwister, gm: &Profile) -> (usize, usize) {
     (kstart, kend)
 }
 
-pub(crate) fn sequence_text(abc: &Alphabet, seq: &Sequence) -> Vec<u8> {
-    seq.dsq[1..=seq.n]
-        .iter()
-        .map(|&x| abc.sym[x as usize])
-        .collect()
-}
-
 fn map_core_alignment(m: usize, traces: &[&Trace]) -> (Vec<usize>, Vec<usize>, usize) {
     let mut inscount = vec![0usize; m + 1];
     let mut insnum = vec![0usize; m + 1];
@@ -671,7 +664,7 @@ mod tests {
             let emitter = Emitter::new(&hmm, source).unwrap();
             let mut rng = MersenneTwister::new(7);
             let seq = emitter.emit(&mut rng).unwrap();
-            assert_eq!(sequence_text(&abc, &seq), expected);
+            assert_eq!(seq.residue_text(&abc), expected);
             let gm = emitter.profile.as_ref().unwrap();
             let mut rng = MersenneTwister::new(7);
             let (_, trace) = profile_emit(&hmm, gm, &bg, &mut rng).unwrap();

@@ -49,22 +49,119 @@ include = [
 ]
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
-anyhow = "1"
+clap = { version = "4", features = ["derive"], optional = true }
 thiserror = "2"
 rayon = "1"
 divsufsort = "2"
 flate2 = "1"
 memmap2 = "0.9"
-socket2 = "0.5"
+socket2 = { version = "0.5", optional = true }
 tracehash = { package = "tracehash-rs", version = "0.1", optional = true }
 
 [features]
+default = ["cli"]
+# The `hmmer` command-line program and its subcommands. Turn off with
+# `default-features = false` to use only the library.
+cli = ["dep:clap", "dep:socket2"]
 tracehash = ["dep:tracehash"]
 
 [[bin]]
 name = "hmmer"
 path = "src/main.rs"
+required-features = ["cli"]
+
+# Tests that run the `hmmer` program need the `cli` feature.
+[[test]]
+name = "alimask_api"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_option_rejections"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_output_parity"
+required-features = ["cli"]
+
+[[test]]
+name = "gecco_pyhmmer_regression_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmalign_api"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmalign_integration_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmbuild_api"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmemit_api"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmpress_api"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmscan_api"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmsearch_api"
+required-features = ["cli"]
+
+[[test]]
+name = "hmmsim_api"
+required-features = ["cli"]
+
+[[test]]
+name = "jackhmmer_api"
+required-features = ["cli"]
+
+[[test]]
+name = "jackhmmer_integration_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "makehmmerdb_api"
+required-features = ["cli"]
+
+[[test]]
+name = "nhmmer_api"
+required-features = ["cli"]
+
+[[test]]
+name = "nhmmscan_api"
+required-features = ["cli"]
+
+[[test]]
+name = "pfam_equivalence_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "phmmer_api"
+required-features = ["cli"]
+
+[[test]]
+name = "phmmer_integration_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "real_world_regression_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "rust_hmmsearch_tests"
+required-features = ["cli"]
+
+[[test]]
+name = "utilities_api"
+required-features = ["cli"]
 
 [dev-dependencies]
 tempfile = "3"

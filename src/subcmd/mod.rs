@@ -76,3 +76,34 @@ pub(crate) fn table_tail(
         date: crate::output::format_hmmer_date(std::time::SystemTime::now()),
     }
 }
+
+/// C: esl_msafile_DecodeFormat (hmmer/easel/esl_msafile.c)
+pub(crate) fn decode_msa_format(format: hmmer_pure_rs::msa::MsaFormat) -> &'static str {
+    use hmmer_pure_rs::msa::MsaFormat;
+    match format {
+        MsaFormat::Stockholm => "Stockholm",
+        MsaFormat::Pfam => "Pfam",
+        MsaFormat::A2m => "UCSC A2M",
+        MsaFormat::Psiblast => "PSI-BLAST",
+        MsaFormat::Selex => "SELEX",
+        MsaFormat::Afa => "aligned FASTA",
+        MsaFormat::Clustal => "Clustal",
+        MsaFormat::ClustalLike => "Clustal-like",
+        MsaFormat::Phylip => "PHYLIP (interleaved)",
+        MsaFormat::Phylips => "PHYLIP (sequential)",
+    }
+}
+
+/// C: esl_msafile_OpenFailure for eslENOALPHABET (hmmer/easel/esl_msafile.c):
+/// the alignment file's alphabet could not be guessed. Exits with Easel's
+/// status code 26.
+pub(crate) fn exit_alphabet_guess_failure(
+    file: &std::path::Path,
+    format: hmmer_pure_rs::msa::MsaFormat,
+) -> ! {
+    eprintln!("Alignment input open failed.");
+    eprintln!("   couldn't guess alphabet (maybe try --dna/--rna/--amino if available)");
+    eprintln!("   while reading file {}", file.display());
+    eprintln!("   while parsing for {} format", decode_msa_format(format));
+    std::process::exit(26)
+}

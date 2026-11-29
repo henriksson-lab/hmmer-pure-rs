@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use clap::Parser;
 use hmmer_pure_rs::alphabet::AlphabetType;
 use hmmer_pure_rs::errors::HmmerError;
-use hmmer_pure_rs::fm_build::{self, FmBuildOptions};
+use hmmer_pure_rs::fm_build::{FmBuildOptions, PreparedFmDatabase};
 
-use crate::fm_build::{read_seqfile_bytes, validate_bin_length, validate_sa_freq};
+use crate::fm_build::{validate_bin_length, validate_sa_freq};
 
 #[derive(Parser)]
 #[command(name = "makehmmerdb", about = "Create an FM-index database for nhmmer")]
@@ -185,7 +185,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
     };
 
-    let prepared = match fm_build::prepare(&raw_input, &options) {
+    let prepared = match PreparedFmDatabase::new(&raw_input, &options) {
         Ok(p) => p,
         Err(HmmerError::Alphabet(_)) => {
             eprintln!("Unable to guess alphabet. Try '--dna' or '--amino'");
@@ -211,7 +211,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     };
     progress(format!(
         "Read {} sequences ({} residues total)",
-        prepared.input_seq_count, prepared.input_residue_count
+        prepared.sequence_count(),
+        prepared.residue_count()
     ));
     progress("Building FM-index blocks...".to_string());
 
@@ -248,4 +249,17 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     ));
     progress(format!("Database written to: {}", outpath.display()));
     std::process::ExitCode::SUCCESS
+}
+
+/// Read a (possibly gzip-compressed) sequence file fully into memory, mirroring
+/// the transparent `.gz` handling in `sequence::open_seq_file`.
+fn read_seqfile_bytes(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    if path.extension().is_some_and(|e| e == "gz") {
+        flate2::read::MultiGzDecoder::new(file).read_to_end(&mut buf)?;
+    } else {
+        std::io::BufReader::new(file).read_to_end(&mut buf)?;
+    }
+    Ok(buf)
 }

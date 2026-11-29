@@ -32,6 +32,7 @@ use super::*;
 /// model's consensus (match) columns, so C emits '-'/uppercase there. phmmer
 /// and hmmsearch build the same MSA without the query (`inc_n == 0`) and keep
 /// the raw insert representation ('.'/lowercase), so they pass `false`.
+#[cfg(feature = "cli")]
 pub(crate) fn write_stockholm_msa(out: &mut dyn Write, msa: &Msa) -> std::io::Result<()> {
     write_stockholm_msa_inner(out, msa, true, msa.alen.max(1))
 }
@@ -64,6 +65,7 @@ pub(crate) fn write_stockholm_msa_for_textw(
 /// which build the MSA without the query (`inc_n == 0`) and so match C's
 /// `esl_msafile_Write` byte-for-byte without any insert folding. `textw`
 /// selects Stockholm (200-column blocks) or Pfam (unwrapped) as in C.
+#[cfg(feature = "cli")]
 pub(crate) fn write_tophits_alignment_msa_stockholm(
     out: &mut dyn Write,
     msa: &Msa,

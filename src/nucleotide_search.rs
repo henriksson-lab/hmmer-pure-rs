@@ -29,9 +29,8 @@ use crate::fm_search::{
 };
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
 use crate::longtarget::{
-    c_style_blocked_msv_residue_count, complement_hits_to_forward, nhmmer_max_length,
-    search_sequence, LongTargetConfig, LongTargetCounters, LongTargetModel,
-    NHMMER_DEFAULT_BLOCK_LENGTH,
+    complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig,
+    LongTargetCounters, LongTargetModel, NHMMER_DEFAULT_BLOCK_LENGTH,
 };
 use crate::msa::Msa;
 use crate::pipeline::{Pipeline, PipelineOptions};
@@ -145,9 +144,13 @@ pub struct NucleotideSearchOptions {
     /// Tail mass at which the window length is derived (`--w_beta`), used
     /// when `window_length` is `None`.
     pub window_beta: Option<f64>,
-    /// Block length used for the residue counts in the statistics
-    /// (`--block_length`; default 262144). Does not change hits.
+    /// Length of the blocks long targets are read in (`--block_length`;
+    /// default 262144): each window holds this many new residues plus the
+    /// model's maximum hit length of overlap with the previous one.
     pub block_length: Option<usize>,
+    /// How targets are cut into windows (default [`WindowLayout::Blocked`],
+    /// as nhmmer with worker threads).
+    pub window_layout: WindowLayout,
     /// Background residue frequencies (`--bgfile`); `None` uses the default.
     pub background: Option<Bg>,
     /// FM-index seeding (`--seed_*`).
@@ -169,6 +172,7 @@ impl Default for NucleotideSearchOptions {
             window_length: None,
             window_beta: None,
             block_length: None,
+            window_layout: WindowLayout::Blocked,
             background: None,
             fm_seeds: FmSeedOptions::default(),
             threads: 0,
@@ -208,6 +212,22 @@ impl NucleotideSearchOptions {
         }
         Ok(())
     }
+}
+
+/// How long targets are cut into overlapping windows, each searched on its
+/// own. The windows only matter near their edges, so hits rarely differ;
+/// the filter statistics do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum WindowLayout {
+    /// As nhmmer with worker threads (`--cpu` above 0, its default):
+    /// sequences are packed into blocks of `block_length` new residues, so
+    /// where a sequence's windows fall depends on the sequences before it.
+    #[default]
+    Blocked,
+    /// As nhmmer `--cpu 0`: each sequence is read on its own, in windows of
+    /// `block_length` new residues.
+    PerSequence,
 }
 
 /// An FM-index target database built by `makehmmerdb`.
@@ -250,10 +270,6 @@ impl FmDatabase {
 
     pub(crate) fn inner(&self) -> &NhmmerTargetDb {
         &self.db
-    }
-
-    pub(crate) fn from_inner(db: NhmmerTargetDb) -> Self {
-        Self { db }
     }
 }
 
@@ -441,6 +457,15 @@ impl NucleotideSearcher {
             long_target: self.long_target_config(self.options.pipeline.f1),
             pending: Vec::new(),
             pending_residues: 0,
+            windows: WindowReader {
+                layout: self.options.window_layout,
+                block_length: self
+                    .options
+                    .block_length
+                    .unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH),
+                context: self.hmm.max_length.max(0) as usize,
+                block_used: 0,
+            },
             hits: Vec::new(),
             stats: NucleotideSearchStats::default(),
         }
@@ -570,6 +595,7 @@ impl NucleotideSearcher {
         &self,
         seqidx: i64,
         sq: &Sequence,
+        windows: &[(usize, usize)],
         cfg: &LongTargetConfig,
     ) -> HmmerResult<TargetOutcome> {
         // FTZ/DAZ is per thread; this is a cheap register write.
@@ -578,60 +604,76 @@ impl NucleotideSearcher {
         if sq.n == 0 {
             return Ok(out);
         }
+        // Windows are independent; search them in parallel and keep C's
+        // order (each window's top strand, then its bottom strand).
+        let per_window: Vec<HmmerResult<(Vec<Hit>, LongTargetCounters)>> = windows
+            .par_iter()
+            .map(|&(start, len)| self.search_window(sq, start, len, cfg))
+            .collect();
         let counters = LongTargetCounters::default();
-        let model = self.model();
-        let block_length = self
-            .options
-            .block_length
-            .unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH);
-        let run = |strand_sq: &Sequence, is_complement: bool| -> HmmerResult<Vec<Hit>> {
-            let strand_counters = LongTargetCounters::default();
-            let hits = search_sequence(
-                strand_sq,
-                &model,
-                cfg,
-                is_complement,
-                &strand_counters,
-                None,
-                None,
-            )
-            .map_err(HmmerError::General)?;
-            // nhmmer reads long targets in blocks and counts the residues
-            // passing MSV per block, which the statistics report.
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            if !cfg.do_max && strand_sq.n > block_length {
-                let count = c_style_blocked_msv_residue_count(
-                    strand_sq,
-                    &self.hmm,
-                    &self.optimized,
-                    &self.background,
-                    cfg.max_length,
-                    cfg.f1,
-                    block_length,
-                );
-                strand_counters.msv.store(count, Ordering::Relaxed);
-            }
-            counters.merge(&strand_counters);
-            Ok(hits)
-        };
-
-        if self.options.strands.forward() {
-            out.hits.extend(run(sq, false)?);
-        }
-        if self.options.strands.reverse() {
-            let mut rc = sq.clone();
-            self.alphabet.revcomp(&mut rc.dsq, rc.n);
-            let mut rc_hits = run(&rc, true)?;
-            // Back to forward-strand coordinates; minus-strand hits keep
-            // start > end, as in nhmmer output.
-            complement_hits_to_forward(&mut rc_hits, sq.n, 0);
-            out.hits.extend(rc_hits);
+        for result in per_window {
+            let (hits, window_counters) = result?;
+            counters.merge(&window_counters);
+            out.hits.extend(hits);
         }
         for hit in &mut out.hits {
             hit.seqidx = seqidx;
         }
         out.take_counts(&counters);
         Ok(out)
+    }
+
+    /// C: one pass of serial_loop's window loop (hmmer/src/nhmmer.c):
+    /// p7_Pipeline_LongTarget on the window, then on its reverse complement
+    ///
+    /// Search residues `start..start+len` of `sq` (1-based), returning hits
+    /// in whole-sequence coordinates (bottom-strand hits with start > end).
+    fn search_window(
+        &self,
+        sq: &Sequence,
+        start: usize,
+        len: usize,
+        cfg: &LongTargetConfig,
+    ) -> HmmerResult<(Vec<Hit>, LongTargetCounters)> {
+        crate::util::simd_env::init();
+        let counters = LongTargetCounters::default();
+        let model = self.model();
+        let mut dsq = Vec::with_capacity(len + 2);
+        dsq.push(DSQ_SENTINEL);
+        dsq.extend_from_slice(
+            sq.dsq
+                .get(start..start + len)
+                .ok_or_else(|| HmmerError::General("window outside the target sequence".into()))?,
+        );
+        dsq.push(DSQ_SENTINEL);
+        let mut window = Sequence {
+            name: sq.name.clone(),
+            acc: sq.acc.clone(),
+            desc: sq.desc.clone(),
+            dsq,
+            n: len,
+            l: len,
+            taxid: sq.taxid,
+        };
+        let offset = (start - 1) as i64;
+        let mut hits = Vec::new();
+        if self.options.strands.forward() {
+            let mut fwd = search_sequence(&window, &model, cfg, false, &counters, None, None)
+                .map_err(HmmerError::General)?;
+            shift_hits(&mut fwd, offset, sq.n);
+            hits.extend(fwd);
+        }
+        if self.options.strands.reverse() {
+            self.alphabet.revcomp(&mut window.dsq, window.n);
+            let mut rev = search_sequence(&window, &model, cfg, true, &counters, None, None)
+                .map_err(HmmerError::General)?;
+            // Back to the window's forward coordinates, then the sequence's;
+            // bottom-strand hits keep start > end, as in nhmmer output.
+            complement_hits_to_forward(&mut rev, len, 0);
+            shift_hits(&mut rev, offset, sq.n);
+            hits.extend(rev);
+        }
+        Ok((hits, counters))
     }
 
     /// E-values, duplicate removal, thresholds and sorting.
@@ -709,8 +751,9 @@ impl TargetOutcome {
 pub struct NucleotideSearchSession<'s> {
     searcher: &'s NucleotideSearcher,
     long_target: LongTargetConfig,
-    pending: Vec<(i64, Sequence)>,
+    pending: Vec<(i64, Sequence, Vec<(usize, usize)>)>,
     pending_residues: usize,
+    windows: WindowReader,
     hits: Vec<Hit>,
     stats: NucleotideSearchStats,
 }
@@ -730,8 +773,9 @@ impl NucleotideSearchSession<'_> {
         crate::search::validate_target(target, self.alphabet())?;
         self.stats.targets += 1;
         self.stats.residues += target.n as u64;
+        let windows = self.windows.next_sequence(target.n);
         self.pending
-            .push((self.stats.targets as i64, target.clone()));
+            .push((self.stats.targets as i64, target.clone(), windows));
         self.pending_residues += target.n;
         if self.pending_residues >= self.searcher.options.batch_residues {
             self.flush()?;
@@ -751,7 +795,7 @@ impl NucleotideSearchSession<'_> {
         let outcomes: Vec<HmmerResult<TargetOutcome>> = s.install(|| {
             batch
                 .par_iter()
-                .map(|(idx, sq)| s.search_target(*idx, sq, cfg))
+                .map(|(idx, sq, windows)| s.search_target(*idx, sq, windows, cfg))
                 .collect()
         });
         for outcome in outcomes {
@@ -1061,5 +1105,166 @@ impl<'a> NucleotideHit<'a> {
     /// The underlying hit record.
     pub fn raw(&self) -> &'a Hit {
         self.hit
+    }
+}
+
+/// The windows nhmmer reads long targets in, one sequence after another.
+struct WindowReader {
+    layout: WindowLayout,
+    block_length: usize,
+    /// Overlap with the previous window: the model's maximum hit length.
+    context: usize,
+    /// New residues already in the current block ([`WindowLayout::Blocked`]).
+    block_used: usize,
+}
+
+impl WindowReader {
+    /// The windows of the next sequence, of `n` residues, as `(start, len)`
+    /// pairs (1-based).
+    fn next_sequence(&mut self, n: usize) -> Vec<(usize, usize)> {
+        match self.layout {
+            WindowLayout::PerSequence => read_windows(n, self.block_length, self.context),
+            WindowLayout::Blocked => self.read_block_windows(n),
+        }
+    }
+
+    /// C: sqascii_ReadBlock with long_target (hmmer/easel/esl_sqio_ascii.c)
+    /// as nhmmer's pipeline_thread reader calls it (hmmer/src/nhmmer.c)
+    ///
+    /// A block takes windows of successive sequences until it holds
+    /// `block_length` new residues; each sequence's first window in a block
+    /// asks for what is left, but at least 5% of a block. A sequence that
+    /// continues into the next block starts there with `context` residues of
+    /// overlap; if its last window was shorter than that, the window is not
+    /// searched in the old block and becomes the new window's overlap.
+    fn read_block_windows(&mut self, n: usize) -> Vec<(usize, usize)> {
+        let block = self.block_length.max(1);
+        // C: ESL_MAX(max_residues - size, max_residues * .05), truncated to int.
+        let min_request = (block as f64 * 0.05) as usize;
+        let mut windows = Vec::new();
+        let mut consumed = 0usize;
+        // The previous window when the sequence continues into a new block:
+        // (start, len, overlap to keep).
+        let mut carry: Option<(usize, usize, usize)> = None;
+        while consumed < n {
+            let continuation = carry.is_some();
+            let (start, len, new) = match carry.take() {
+                None => {
+                    let request = block.saturating_sub(self.block_used).max(min_request);
+                    let w = request.min(n - consumed);
+                    (consumed + 1, w, w)
+                }
+                Some((prev_start, prev_len, keep)) => {
+                    let w = block.min(n - consumed);
+                    (prev_start + prev_len - keep, keep + w, w)
+                }
+            };
+            consumed += new;
+            self.block_used = if continuation {
+                new
+            } else {
+                self.block_used + new
+            };
+            let block_full = if continuation {
+                new == block
+            } else {
+                self.block_used >= block
+            };
+            if block_full {
+                self.block_used = 0;
+            }
+            if block_full && consumed < n {
+                if len < self.context {
+                    carry = Some((start, len, len));
+                    continue;
+                }
+                carry = Some((start, len, self.context));
+            }
+            windows.push((start, len));
+        }
+        windows
+    }
+}
+
+/// C: the windows esl_sqio_ReadWindow returns for one sequence in nhmmer's
+/// serial_loop (hmmer/easel/esl_sqio_ascii.c): `block_length` new residues
+/// each, after the first preceded by up to `context` residues of the previous
+/// window. Returns `(start, len)` pairs, 1-based.
+fn read_windows(n: usize, block_length: usize, context: usize) -> Vec<(usize, usize)> {
+    let mut windows = Vec::new();
+    let mut next_new = 1usize;
+    let mut prev_len = 0usize;
+    while next_new <= n {
+        let c = context.min(prev_len);
+        let w = block_length.max(1).min(n + 1 - next_new);
+        windows.push((next_new - c, c + w));
+        prev_len = c + w;
+        next_new += w;
+    }
+    windows
+}
+
+/// Move hits found in a window starting after `offset` residues into
+/// whole-sequence coordinates, with the full target length `n`.
+fn shift_hits(hits: &mut [Hit], offset: i64, n: usize) {
+    for hit in hits {
+        hit.n = n;
+        for dom in &mut hit.dcl {
+            dom.iali += offset;
+            dom.jali += offset;
+            dom.ienv += offset;
+            dom.jenv += offset;
+            if let Some(ad) = dom.ad.as_mut() {
+                ad.sqfrom += offset as usize;
+                ad.sqto += offset as usize;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reader(layout: WindowLayout) -> WindowReader {
+        WindowReader {
+            layout,
+            block_length: 100,
+            context: 10,
+            block_used: 0,
+        }
+    }
+
+    #[test]
+    fn per_sequence_windows_overlap_by_the_context() {
+        let mut r = reader(WindowLayout::PerSequence);
+        assert_eq!(r.next_sequence(250), vec![(1, 100), (91, 110), (191, 60)]);
+        assert_eq!(r.next_sequence(30), vec![(1, 30)]);
+        assert!(r.next_sequence(0).is_empty());
+    }
+
+    #[test]
+    fn blocked_windows_continue_the_block_across_sequences() {
+        let mut r = reader(WindowLayout::Blocked);
+        // 30 residues leave 70 in the block; the next sequence's first window
+        // takes those 70, then continues in fresh blocks with 10 of overlap.
+        assert_eq!(r.next_sequence(30), vec![(1, 30)]);
+        assert_eq!(r.next_sequence(200), vec![(1, 70), (61, 110), (161, 40)]);
+        // 30 used: a sequence of 70 fills the block and ends with it.
+        assert_eq!(r.next_sequence(70), vec![(1, 70)]);
+        // So the next one starts a new block.
+        assert_eq!(r.next_sequence(100), vec![(1, 100)]);
+        // The block is full again; a new sequence asks for a whole block.
+        assert_eq!(r.next_sequence(150), vec![(1, 100), (91, 60)]);
+    }
+
+    #[test]
+    fn blocked_short_tail_window_becomes_overlap_of_the_next() {
+        let mut r = reader(WindowLayout::Blocked);
+        assert_eq!(r.next_sequence(97), vec![(1, 97)]);
+        // 3 left in the block, but each request is at least 5 residues; the
+        // 5-residue window is shorter than the context, so it is not
+        // searched there and opens the next window.
+        assert_eq!(r.next_sequence(50), vec![(1, 50)]);
     }
 }

@@ -7805,11 +7805,7 @@ fn hmmbuild_builds_from_psiblast_informat() {
     let dir = tempfile::tempdir().unwrap();
     let psi = dir.path().join("toy.psi");
     let hmm_out = dir.path().join("toy.hmm");
-    std::fs::write(
-        &psi,
-        "# tiny PSIBLAST alignment\nseq1  GAA-TTC\nseq2  GAAT-TC\n",
-    )
-    .unwrap();
+    std::fs::write(&psi, "seq1  GAA-TTC\nseq2  GAAT-TC\n").unwrap();
 
     let output = Command::new(hmmer())
         .args([
@@ -13916,4 +13912,224 @@ fn hmmbuild_name_option_renames_alignment_like_c() {
     let [c, r] = hmmbuild_c_and_rust_full(&["-n", "custom"], &msa);
     assert!(c.2.contains("NAME  custom\n"));
     assert_eq!(c, r);
+}
+
+/// hmmbuild on the tutorial protein and DNA alignments converted to every
+/// alignment format: the alphabet guess (C: esl_msafile_GuessAlphabet with
+/// each format's scanner) and the whole model and report match C.
+#[test]
+fn hmmbuild_every_informat_matches_c() {
+    let root = project_root();
+    let reformat = format!("{root}/hmmer/easel/miniapps/esl-reformat");
+    if !std::path::Path::new(&c_hmmbuild()).exists() || !std::path::Path::new(&reformat).exists() {
+        eprintln!("skipping: C hmmbuild or esl-reformat not built");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // SELEX is covered by its own test.
+    let formats = [
+        "stockholm",
+        "pfam",
+        "a2m",
+        "afa",
+        "psiblast",
+        "clustal",
+        "clustallike",
+        "phylip",
+        "phylips",
+    ];
+    for name in ["globins4", "MADE1"] {
+        let src = format!("{root}/hmmer/tutorial/{name}.sto");
+        for format in formats {
+            let converted = dir.path().join(format!("{name}.{format}"));
+            let out = Command::new(&reformat)
+                .args([format, &src])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "esl-reformat {format}");
+            std::fs::write(&converted, &out.stdout).unwrap();
+            let run = |program: &str, sub: Option<&str>| {
+                let hmm = dir.path().join("out.hmm");
+                let mut cmd = Command::new(program);
+                if let Some(sub) = sub {
+                    cmd.arg(sub);
+                }
+                let out = cmd
+                    .args(["--informat", format])
+                    .arg(&hmm)
+                    .arg(&converted)
+                    .output()
+                    .unwrap();
+                let model = std::fs::read_to_string(&hmm).unwrap_or_default();
+                let _ = std::fs::remove_file(&hmm);
+                let keep = |l: &&str| !l.starts_with("DATE");
+                let report = |l: &&str| !l.contains("CPU time") && !l.starts_with("# output HMM");
+                (
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .filter(report)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    model.lines().filter(keep).collect::<Vec<_>>().join("\n"),
+                )
+            };
+            let c = run(&c_hmmbuild(), None);
+            let r = run(hmmer(), Some("hmmbuild"));
+            assert_eq!(r, c, "{name} as {format}");
+        }
+    }
+}
+
+/// An alignment whose alphabet cannot be guessed fails as C's
+/// esl_msafile_OpenFailure does, for alimask as for hmmbuild.
+#[test]
+fn alimask_unguessable_alphabet_matches_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let sto = dir.path().join("acg.sto");
+    let out = dir.path().join("out.sto");
+    std::fs::write(&sto, "# STOCKHOLM 1.0\ns1 ACGACGACGA\ns2 ACGACGAGGA\n//\n").unwrap();
+    let output = Command::new(hmmer())
+        .args(["alimask", "--alirange", "1-3"])
+        .arg(&sto)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(26));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr,
+        format!(
+            "Alignment input open failed.\n   couldn't guess alphabet (maybe try --dna/--rna/--amino if available)\n   while reading file {}\n   while parsing for Stockholm format\n",
+            sto.display()
+        )
+    );
+}
+
+/// nhmmer reads long targets in windows the way C does with and without
+/// worker threads (C: sqascii_ReadBlock vs serial_loop's ReadWindow), so the
+/// whole report, filter statistics included, matches C in both modes.
+#[test]
+fn nhmmer_yeast_genome_windows_match_c_threaded_and_serial() {
+    let root = project_root();
+    let genome =
+        format!("{root}/external/realistic/dna/Saccharomyces_cerevisiae.R64-1-1.dna.toplevel.fa");
+    let seed = format!("{root}/external/realistic/rfam/RF00005_tRNA.dna.seed.sto");
+    let c_nhmmer = format!("{root}/hmmer/src/nhmmer");
+    if !std::path::Path::new(&genome).exists() || !std::path::Path::new(&c_nhmmer).exists() {
+        eprintln!("skipping: yeast genome or C nhmmer not available");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let hmm = dir.path().join("trna.hmm");
+    let built = Command::new(c_hmmbuild())
+        .args(["--dna", hmm.to_str().unwrap(), &seed])
+        .output()
+        .unwrap();
+    assert!(built.status.success());
+    let keep = |l: &&str| {
+        !l.contains("CPU time")
+            && !l.contains("Mc/sec")
+            && !l.starts_with("# number of worker threads")
+    };
+    for opts in [
+        &["--cpu", "0"][..],
+        &["--cpu", "2"],
+        &["--cpu", "3", "--block_length", "50000"],
+    ] {
+        let run = |program: &str, sub: Option<&str>| {
+            let mut cmd = Command::new(program);
+            if let Some(sub) = sub {
+                cmd.arg(sub);
+            }
+            let out = cmd.args(opts).arg(&hmm).arg(&genome).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(keep)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(
+            run(hmmer(), Some("nhmmer")),
+            run(&c_nhmmer, None),
+            "{opts:?}"
+        );
+    }
+}
+
+/// nhmmer builds its query model as C does (nhmmer.c:877-933): calibrated
+/// with seed 42 whatever `--seed` says, in the asserted alphabet, and for a
+/// one-sequence alignment under `--singlemx` from that sequence (named after
+/// it). The option header follows C's order and `esl_opt_IsUsed` rule.
+#[test]
+fn nhmmer_query_models_and_header_match_c() {
+    let root = project_root();
+    let c_nhmmer = format!("{root}/hmmer/src/nhmmer");
+    if !std::path::Path::new(&c_nhmmer).exists() {
+        eprintln!("skipping: C nhmmer not built");
+        return;
+    }
+    let tutorial = format!("{root}/hmmer/tutorial");
+    let made1 = format!("{tutorial}/MADE1.sto");
+    let target = format!("{tutorial}/dna_target.fa");
+    let dir = tempfile::tempdir().unwrap();
+    let text = std::fs::read_to_string(&made1).unwrap();
+    let row = text
+        .lines()
+        .find(|l| !l.starts_with('#') && l.split_whitespace().count() == 2)
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap();
+    let one = dir.path().join("one.sto");
+    std::fs::write(
+        &one,
+        format!("# STOCKHOLM 1.0\n#=GF ID onemsa\n#=GF AC PF0001\n#=GF DE alignment desc\nseqA {row}\n//\n"),
+    )
+    .unwrap();
+    let query = dir.path().join("q.fa");
+    std::fs::write(&query, format!(">q1\n{}\n", row.replace(['.', '-'], ""))).unwrap();
+    let one = one.to_str().unwrap().to_string();
+    let query = query.to_str().unwrap().to_string();
+    let cases: [&[&str]; 6] = [
+        &["--seed", "7", &made1],
+        &["--rna", &made1],
+        &["--singlemx", "--popen", "0.05", "--pextend", "0.5", &one],
+        &["--mx", "DNA1", "--popen", "0.1", "-E", "10", &query],
+        &["--seed", "3", "--nonull2", "--watson", "-Z", "3", &query],
+        &["--w_beta", "1e-5", "--B1", "110", "--F2", "1e-2", &made1],
+    ];
+    for case in cases {
+        let run = |program: &str, sub: Option<&str>| {
+            let hmm = dir.path().join("out.hmm");
+            let mut cmd = Command::new(program);
+            if let Some(sub) = sub {
+                cmd.arg(sub);
+            }
+            let out = cmd
+                .arg("--hmmout")
+                .arg(&hmm)
+                .args(case)
+                .arg(&target)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{case:?}");
+            let report: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|l| !l.contains("CPU time") && !l.contains("Mc/sec"))
+                .map(str::to_string)
+                .collect();
+            let model: Vec<String> = std::fs::read_to_string(&hmm)
+                .unwrap()
+                .lines()
+                .filter(|l| !l.starts_with("DATE"))
+                .map(str::to_string)
+                .collect();
+            (report, model)
+        };
+        assert_eq!(
+            run(hmmer(), Some("nhmmer")),
+            run(&c_nhmmer, None),
+            "{case:?}"
+        );
+    }
 }

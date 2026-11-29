@@ -1876,6 +1876,7 @@ fn alimask_rejects_invalid_ranges_and_mask_lengths() {
     let output = Command::new(hmmer())
         .args([
             "alimask",
+            "--amino",
             "--hand",
             "--modelrange",
             "1..2",
@@ -2349,6 +2350,7 @@ fn hmmbuild_rejects_name_for_alignment_database() {
     let output = Command::new(hmmer())
         .args([
             "build",
+            "--amino",
             "-n",
             "forced",
             hmm_out.to_str().unwrap(),
@@ -2373,8 +2375,10 @@ fn hmmbuild_rejects_ambiguous_short_alphabet_without_assertion() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+    // C: esl_msafile_OpenFailure, status eslENOALPHABET (26).
+    assert_eq!(output.status.code(), Some(26));
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("please specify --amino, --dna, or --rna"));
+    assert!(stderr.contains("couldn't guess alphabet (maybe try --dna/--rna/--amino if available)"));
 }
 
 #[test]

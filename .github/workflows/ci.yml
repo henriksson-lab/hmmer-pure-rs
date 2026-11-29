@@ -26,5 +26,42 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build library
-        run: cargo build --lib
+      # The library alone, without the `cli` feature (no clap, no socket2).
+      - name: Build library only
+        run: cargo build --lib --no-default-features
+
+      - name: Build examples without the CLI
+        run: cargo build --examples --no-default-features
+
+      # The default build: library plus the `hmmer` program.
+      - name: Build with the CLI
+        run: cargo build --all-targets
+
+  lint:
+    name: Lint (${{ matrix.features || 'default features' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - "--no-default-features"
+          - ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy (library)
+        run: cargo clippy --lib ${{ matrix.features }}
+
+      # Tests are run locally: they read the HMMER sources and tutorial files
+      # in hmmer/ and compare against the C programs built there
+      # (./configure && make), none of which are in this repository.

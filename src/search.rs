@@ -134,7 +134,7 @@ impl QueryInfo {
 ///
 /// Construction converts the model into scoring profiles, which is the
 /// expensive part of setup; reuse a searcher for several target sets. It
-/// borrows `hmm`, so the model cannot change while the searcher exists.
+/// keeps its own copy of the model.
 /// Construction and scoring set HMMER's floating-point mode (flush subnormal
 /// numbers to zero) on the calling and worker threads, as the CLI does.
 pub struct Searcher {
@@ -326,6 +326,138 @@ impl Searcher {
             residues: 0,
         }
     }
+
+    /// C: none (Rust-only); what each hmmpgmd worker computes for its share
+    /// of a database (hmmer/src/hmmdaemon worker search)
+    ///
+    /// Score one shard of a database: `targets` pairs each sequence with its
+    /// 1-based position in the whole database. Returns the scored hits
+    /// without final E-values, thresholds or sorting, which depend on the
+    /// whole database; merge the shards' hits, then apply them (as
+    /// hmmpgmd's master does). Targets are validated as in
+    /// [`SearchSession::add`] and are not copied.
+    pub fn search_shard<'t>(
+        &mut self,
+        targets: impl IntoIterator<Item = (u64, &'t Sequence)>,
+    ) -> HmmerResult<ShardHits<SearchStats>> {
+        let mut batch: Vec<(u64, &Sequence)> = Vec::new();
+        let mut residues = 0u64;
+        for (index, target) in targets {
+            validate_target(target, &self.alphabet)?;
+            if index == 0 || index > i64::MAX as u64 {
+                return Err(HmmerError::Range(
+                    "target positions are 1-based and must fit i64".into(),
+                ));
+            }
+            residues = residues.checked_add(target.n as u64).ok_or_else(|| {
+                HmmerError::Range("total target residue count overflows u64".into())
+            })?;
+            batch.push((index, target));
+        }
+        let template = self.pipeline.worker();
+        let scored = self.score_batch(&template, &batch);
+        let mut hits = TopHits::new();
+        let mut past = [0u64; 4];
+        for (h, counts) in scored {
+            for (total, n) in past.iter_mut().zip(counts) {
+                *total += n;
+            }
+            hits.hits.extend(h);
+        }
+        Ok(ShardHits {
+            hits,
+            stats: SearchStats {
+                targets: batch.len() as u64,
+                residues,
+                past_msv: past[0],
+                past_bias: past[1],
+                past_viterbi: past[2],
+                past_forward: past[3],
+            },
+        })
+    }
+
+    /// Score `batch` (1-based database position, target) in parallel with
+    /// copies of the profiles and of `template`; results in input order.
+    ///
+    /// C: part of the worker loop in hmmsearch.c (`pipeline_thread`); each
+    /// worker owns copies of the profiles and a pipeline, as there.
+    fn score_batch(
+        &self,
+        template: &Pipeline,
+        batch: &[(u64, &Sequence)],
+    ) -> Vec<(Vec<Hit>, [u64; 4])> {
+        let init = || {
+            crate::util::simd_env::init();
+            (
+                self.background.clone(),
+                self.profile.clone(),
+                self.optimized.clone(),
+                template.worker(),
+            )
+        };
+        let run = |(bg, gm, om, pli): &mut (Bg, Profile, OProfile, Pipeline),
+                   &(index, sq): &(u64, &Sequence)| {
+            pli.n_targets = index - 1;
+            pli.reset_counts();
+            bg.set_length(sq.n);
+            let mut th = TopHits::new();
+            pli.run(gm, om, bg, &self.hmm, sq, &mut th);
+            for hit in &mut th.hits {
+                hit.seqidx = index as i64;
+            }
+            (
+                th.hits,
+                [
+                    pli.n_past_msv,
+                    pli.n_past_bias,
+                    pli.n_past_vit,
+                    pli.n_past_fwd,
+                ],
+            )
+        };
+        if self.options.threads == 1 {
+            let mut state = init();
+            return batch.iter().map(|item| run(&mut state, item)).collect();
+        }
+        let score =
+            || -> Vec<(Vec<Hit>, [u64; 4])> { batch.par_iter().map_init(init, run).collect() };
+        match &self.pool {
+            Some(pool) => pool.install(score),
+            None => score(),
+        }
+    }
+}
+
+/// Scored hits of one shard of a database, before the E-values and
+/// thresholds that depend on the whole database; see
+/// [`Searcher::search_shard`] and [`crate::Scanner::scan_shard`].
+#[derive(Debug)]
+pub struct ShardHits<S> {
+    hits: TopHits,
+    stats: S,
+}
+
+impl<S> ShardHits<S> {
+    /// The hits, in database order; `seqidx` is the target's (search) or
+    /// model's (scan) position.
+    pub fn hits(&self) -> &TopHits {
+        &self.hits
+    }
+
+    /// Take the hits.
+    pub fn into_hits(self) -> TopHits {
+        self.hits
+    }
+
+    /// The shard's counts.
+    pub fn stats(&self) -> &S {
+        &self.stats
+    }
+
+    pub(crate) fn new(hits: TopHits, stats: S) -> Self {
+        Self { hits, stats }
+    }
 }
 
 /// An unfinished streaming search; obtain final results with [`Self::finish`].
@@ -402,55 +534,12 @@ impl SearchSession<'_> {
     }
 
     /// Score the buffered batch in parallel, appending hits in target order.
-    ///
-    /// C: part of the worker loop in hmmsearch.c (`pipeline_thread`); each
-    /// worker owns copies of the profiles and a pipeline, as there.
     fn flush(&mut self) {
         if self.batch.is_empty() {
             return;
         }
-        let s = &*self.searcher;
-        let template = &self.pipeline;
-        let batch = &self.batch;
-        let score = || -> Vec<(Vec<Hit>, [u64; 4])> {
-            batch
-                .par_iter()
-                .map_init(
-                    || {
-                        crate::util::simd_env::init();
-                        (
-                            s.background.clone(),
-                            s.profile.clone(),
-                            s.optimized.clone(),
-                            template.worker(),
-                        )
-                    },
-                    |(bg, gm, om, pli), (index, sq)| {
-                        pli.n_targets = index - 1;
-                        pli.reset_counts();
-                        bg.set_length(sq.n);
-                        let mut th = TopHits::new();
-                        pli.run(gm, om, bg, &s.hmm, sq, &mut th);
-                        for hit in &mut th.hits {
-                            hit.seqidx = *index as i64;
-                        }
-                        (
-                            th.hits,
-                            [
-                                pli.n_past_msv,
-                                pli.n_past_bias,
-                                pli.n_past_vit,
-                                pli.n_past_fwd,
-                            ],
-                        )
-                    },
-                )
-                .collect()
-        };
-        let results = match &s.pool {
-            Some(pool) => pool.install(score),
-            None => score(),
-        };
+        let batch: Vec<(u64, &Sequence)> = self.batch.iter().map(|(i, sq)| (*i, sq)).collect();
+        let results = self.searcher.score_batch(&self.pipeline, &batch);
         for (hits, [msv, bias, vit, fwd]) in results {
             self.pipeline.n_past_msv += msv;
             self.pipeline.n_past_bias += bias;

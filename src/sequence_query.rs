@@ -40,6 +40,9 @@ pub struct SequenceScoring {
     pub pextend: f64,
     /// Simulation sizes for E-value calibration (`--EmL` ... `--Eft`).
     pub calibration: CalibrationConfig,
+    /// Background residue frequencies the score system and the model are
+    /// built against (nhmmer `--bgfile`); `None` uses the default.
+    pub background: Option<Bg>,
 }
 
 impl Default for SequenceScoring {
@@ -57,6 +60,7 @@ impl SequenceScoring {
             popen,
             pextend,
             calibration: CalibrationConfig::default(),
+            background: None,
         }
     }
 
@@ -69,6 +73,7 @@ impl SequenceScoring {
             popen,
             pextend,
             calibration: CalibrationConfig::default(),
+            background: None,
         }
     }
 
@@ -112,7 +117,15 @@ impl SequenceModelBuilder {
             return Err(HmmerError::Alphabet("query alphabet is unknown".into()));
         }
         let abc = Alphabet::new(alphabet);
-        let bg = Bg::new(&abc);
+        let bg = match &scoring.background {
+            Some(bg) if bg.f.len() != abc.k => {
+                return Err(HmmerError::Alphabet(
+                    "background does not match the query alphabet".into(),
+                ))
+            }
+            Some(bg) => bg.clone(),
+            None => Bg::new(&abc),
+        };
         let mut builder = Builder::new(alphabet)
             .with_seed(seed)
             .with_calibration(scoring.calibration);

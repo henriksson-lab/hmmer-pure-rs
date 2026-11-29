@@ -271,12 +271,43 @@ Expert:       --nonull2, -Z, --domZ, --seed, --tformat fasta, --cpu
 
 ## Library Usage
 
-The convenience API handles alphabet/background setup, scoring profiles, target
-lengths, and final E-value thresholds. `Searcher` borrows a calibrated HMM and
-reuses scoring buffers across independent searches. It uses local multihit
-alignment: each domain may match part of the model, and a target may contain
-multiple domains. It searches complete sequences; use the existing low-level
-APIs for strand-aware genome scanning or other alignment modes.
+Every `hmmer` command is also a library call that works on data in memory.
+Options structs default to the command's defaults, and results write the
+command's reports and tables byte for byte. There is a runnable example per
+command in `examples/` (`cargo run --release --example hmmsearch`).
+
+| Command | Library API |
+|---|---|
+| `hmmsearch` | `Searcher`, `SearchOptions`, `SearchResults` |
+| `phmmer` | `Searcher::for_sequence` with a `SequenceModelBuilder` |
+| `jackhmmer` | `IterativeSearch`, one `Round` at a time |
+| `nhmmer` | `NucleotideSearcher` (`search` for sequences, `search_fm` for an `FmDatabase`) |
+| `hmmscan` | `Scanner` over an `HmmDatabase` |
+| `nhmmscan` | `NucleotideScanner` over an `HmmDatabase` |
+| `hmmpress` | `HmmDatabase::press`, `write_pressed`, `read_pressed_from` |
+| `makehmmerdb` | `fm_build::build_fm_database`, `fm_build::PreparedFmDatabase` |
+| `hmmbuild` | `ModelBuilder`, `BuildOptions` |
+| `hmmalign` | `align::align_sequences`, `align::align_sequences_with_mapali` |
+| `hmmemit` | `emit::Emitter`, `emit::consensus` |
+| `hmmsim` | `simulate::simulate` |
+| `alimask` | `mask::model_columns`, `mask::range_mask` |
+| `hmmfetch` | `hmmdb::find_hmm`, `hmmdb::HmmIndex` |
+| `hmmconvert` | `hmmfile::write_hmms` |
+| `hmmstat` | `hmm_stats::hmm_stats` |
+| `hmmlogo` | `hmm_stats::logo_data` |
+| `hmmpgmd` | the searches above (the daemon itself is CLI-only) |
+
+The `hmmer` program is behind the `cli` feature, on by default. To use only
+the library, without the command-line dependencies:
+
+```toml
+hmmer-pure-rs = { version = "0.10", default-features = false }
+```
+
+Library functions return `HmmerError` rather than panicking or exiting.
+Searchers and scanners take a `threads` option: 0 (default) uses rayon's
+global pool, 1 runs on the calling thread, more gives the object its own pool.
+Results do not depend on the thread count.
 
 ### Search sequences in memory
 
@@ -355,6 +386,62 @@ independent domain E-values, search statistics and the underlying `TopHits`,
 and writes every `hmmsearch` output: `write_report`, `write_tblout`,
 `write_domtblout`, `write_pfamtblout` and `included_alignment` (`-A`). See
 `examples/hmmsearch.rs`.
+
+### Search DNA, from FASTA or an FM index built in memory
+
+```rust,no_run
+use hmmer_pure_rs::fm_build::{build_fm_database, FmBuildOptions};
+use hmmer_pure_rs::report::ReportOptions;
+use hmmer_pure_rs::{hmmfile, FmDatabase, NucleotideSearcher, Sequence};
+use std::path::Path;
+
+fn main() -> hmmer_pure_rs::errors::HmmerResult<()> {
+    let hmm = hmmfile::read_first_hmm_file_auto(Path::new("MADE1.hmm"))?;
+    let searcher = NucleotideSearcher::new(&hmm)?;
+
+    // Sequences: stream them with begin_search()/add()/finish(), or:
+    let target = Sequence::from_text("chr1", b"ACGTACGTTTGACCA", searcher.alphabet())?;
+    let results = searcher.search([&target])?;
+
+    // The same target as an FM index (what makehmmerdb writes), never on disk.
+    let fm = build_fm_database(b">chr1\nACGTACGTTTGACCA\n", &FmBuildOptions::default())?;
+    let fm_results = searcher.search_fm(&FmDatabase::from_bytes(&fm)?)?;
+
+    for hit in results.reported_hits().chain(fm_results.reported_hits()) {
+        println!("{} {}..{} E={:.2e}", hit.target_name(), hit.ali_from(), hit.ali_to(), hit.evalue());
+    }
+    results.write_report(&mut std::io::stdout(), &ReportOptions::default())?;
+    Ok(())
+}
+```
+
+### Build a model from an alignment, press models and scan
+
+```rust,no_run
+use hmmer_pure_rs::msa::Msa;
+use hmmer_pure_rs::report::ReportOptions;
+use hmmer_pure_rs::{BuildOptions, HmmDatabase, ModelBuilder, Scanner, Sequence};
+
+fn main() -> hmmer_pure_rs::errors::HmmerResult<()> {
+    let alignment = Msa::from_rows(
+        "toy",
+        [
+            ("seq1", "ACDEFGHIKLMNPQRSTVWY-ACDEFGHIK"),
+            ("seq2", "ACDEFGHIKLMNPQRSTVWYYACDEFGHIK"),
+            ("seq3", "ACDEFGHIKL-NPQRSTVWY-ACDEFGHIK"),
+        ],
+    )?;
+    let alphabet = alignment.guess_alphabet().expect("protein");
+    let hmm = ModelBuilder::new(alphabet, BuildOptions::default())?.build(&alignment)?;
+
+    // hmmpress + hmmscan, in memory.
+    let mut scanner = Scanner::new(HmmDatabase::press(vec![hmm])?)?;
+    let query = Sequence::from_text("q", b"ACDEFGHIKLMNPQRSTVWYACDEFGHIK", scanner.alphabet())?;
+    let results = scanner.scan(&query)?;
+    results.write_report(&mut std::io::stdout(), &ReportOptions::default())?;
+    Ok(())
+}
+```
 
 For custom low-level scoring, `Profile::from_hmm(&hmm, &bg, target_length, mode)`
 allocates and configures a checked profile. `target_length` counts residues;

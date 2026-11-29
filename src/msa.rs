@@ -192,36 +192,6 @@ impl Msa {
         crate::alphabet::guess_alphabet_from_counts(&ct)
     }
 
-    /// C: esl_msafile_stockholm_GuessAlphabet (hmmer/easel/esl_msafile_stockholm.c),
-    /// over this alignment's rows rather than the file's lines
-    ///
-    /// Count the letters of the rows in order, guessing after 500, 5,000 and
-    /// 50,000 residues and stopping at the first confident guess; otherwise
-    /// guess from all of them. This is how `hmmbuild` and `alimask` guess
-    /// the alphabet of the alignment file they read. (The other formats'
-    /// Easel guessers scan their files slightly differently; see TODO.md.)
-    pub(crate) fn guess_alphabet_as_file(&self) -> Option<AlphabetType> {
-        let thresholds = [500usize, 5_000, 50_000];
-        let mut step = 0;
-        let mut ct = [0i64; 26];
-        let mut nres = 0usize;
-        for row in &self.aseq {
-            for &c in row {
-                if c.is_ascii_alphabetic() {
-                    ct[(c.to_ascii_uppercase() - b'A') as usize] += 1;
-                    nres += 1;
-                }
-            }
-            if step < thresholds.len() && nres > thresholds[step] {
-                if let Some(t) = crate::alphabet::guess_alphabet_from_counts(&ct) {
-                    return Some(t);
-                }
-                step += 1;
-            }
-        }
-        crate::alphabet::guess_alphabet_from_counts(&ct)
-    }
-
     /// Validate that every stored alignment character can be digitized by
     /// `abc`. Gap characters are accepted explicitly because aligned MSA text
     /// maps them to the alphabet gap code before normal symbol digitization.
@@ -457,7 +427,19 @@ pub fn read_clustal_from_reader<R: Read>(
     alignment_name: String,
 ) -> HmmerResult<Vec<Msa>> {
     let text = read_text_msa_to_string(reader)?;
-    Ok(vec![parse_clustal_alignment(&text, alignment_name)?])
+    Ok(vec![parse_clustal_alignment(&text, alignment_name, false)?])
+}
+
+/// Read one CLUSTAL-like alignment (MUSCLE, MAFFT and other programs' CLUSTAL
+/// output, whose header need not start with `CLUSTAL`) from an open reader.
+///
+/// As [`read_clustal_from_reader`] otherwise.
+pub fn read_clustal_like_from_reader<R: Read>(
+    reader: &mut R,
+    alignment_name: String,
+) -> HmmerResult<Vec<Msa>> {
+    let text = read_text_msa_to_string(reader)?;
+    Ok(vec![parse_clustal_alignment(&text, alignment_name, true)?])
 }
 
 /// Read one SELEX alignment from `path`.
@@ -776,52 +758,153 @@ fn parse_a2m_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
     })
 }
 
+/// C: esl_msafile_psiblast_Read (hmmer/easel/esl_msafile_psiblast.c), text
+/// mode
+///
+/// Blocks separated by blank lines; each block holds every sequence, in the
+/// first block's order, with the residues starting and ending in the same
+/// columns. Uppercase residues mark consensus columns and lowercase ones
+/// inserts, which sets the `#=RF` line (`x`/`.`; `-` where only gaps).
 fn parse_psiblast_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
-    let mut sqname = Vec::new();
-    let mut sqdesc = Vec::new();
-    let mut aseq = Vec::new();
-
-    for (line_idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let mut fields = trimmed.split_whitespace();
-        let Some(name) = fields.next() else {
-            continue;
-        };
-        let Some(seq) = fields.next() else {
-            return Err(HmmerError::Format(format!(
-                "PSIBLAST alignment row at line {} is missing sequence data",
-                line_idx + 1
-            )));
-        };
-        if fields.next().is_some() {
-            return Err(HmmerError::Format(format!(
-                "PSIBLAST alignment row at line {} has unexpected trailing fields",
-                line_idx + 1
-            )));
-        }
-        sqname.push(name.to_string());
-        sqdesc.push(String::new());
-        aseq.push(seq.as_bytes().to_vec());
+    let fail = |line: usize, msg: String| HmmerError::Format(format!("line {line}: {msg}"));
+    let is_blank = |l: &[u8]| l.iter().all(|&c| c == b' ' || c == b'\t');
+    let lines: Vec<&[u8]> = text.lines().map(str::as_bytes).collect();
+    let mut i = 0;
+    while i < lines.len() && is_blank(lines[i]) {
+        i += 1;
     }
-
-    msa_from_rows("PSIBLAST", alignment_name, sqname, sqdesc, aseq)
+    if i == lines.len() {
+        return Err(HmmerError::Format(
+            "PSIBLAST alignment contains no records".to_string(),
+        ));
+    }
+    let mut sqname: Vec<String> = Vec::new();
+    let mut aseq: Vec<Vec<u8>> = Vec::new();
+    let mut rf: Vec<u8> = Vec::new();
+    let mut nblocks = 0usize;
+    let mut nseq = 0usize;
+    while i < lines.len() {
+        let mut idx = 0usize;
+        let (mut block_start, mut block_len) = (0usize, 0usize);
+        let alen = rf.len();
+        while i < lines.len() && !is_blank(lines[i]) {
+            let line = lines[i];
+            let lineno = i + 1;
+            let n = line.len();
+            let mut pos = line
+                .iter()
+                .position(|c| !c.is_ascii_whitespace())
+                .unwrap_or(n);
+            let name_start = pos;
+            pos += 1;
+            while pos < n && !line[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            let name = &line[name_start..pos.min(n)];
+            pos += 1;
+            while pos < n && line[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= n {
+                return Err(fail(lineno, "invalid alignment line".into()));
+            }
+            let seq_start = pos;
+            let mut end = n - 1;
+            while end > 0 && line[end].is_ascii_whitespace() {
+                end -= 1;
+            }
+            let seq = &line[seq_start..=end];
+            if idx == 0 {
+                block_start = seq_start;
+                block_len = seq.len();
+                rf.resize(alen + seq.len(), b'-');
+            } else if seq_start != block_start {
+                return Err(fail(lineno, "sequence start is misaligned".into()));
+            } else if seq.len() != block_len {
+                return Err(fail(lineno, "sequence end is misaligned".into()));
+            }
+            for (k, &c) in seq.iter().enumerate() {
+                if c.is_ascii_uppercase() {
+                    if rf[alen + k] == b'.' {
+                        return Err(fail(
+                            lineno,
+                            format!("unexpected upper case residue (#{} on line)", k + 1),
+                        ));
+                    }
+                    rf[alen + k] = b'x';
+                } else if c.is_ascii_lowercase() {
+                    if rf[alen + k] == b'x' {
+                        return Err(fail(
+                            lineno,
+                            format!("unexpected lower case residue (#{} on line)", k + 1),
+                        ));
+                    }
+                    rf[alen + k] = b'.';
+                }
+            }
+            let name = String::from_utf8_lossy(name).into_owned();
+            if nblocks == 0 {
+                sqname.push(name);
+                aseq.push(Vec::new());
+            } else if sqname.get(idx) != Some(&name) {
+                let expected = sqname.get(idx).map_or("", String::as_str);
+                return Err(fail(
+                    lineno,
+                    format!("expected sequence {expected} on this line, but saw {name}"),
+                ));
+            }
+            // The text-mode input map: letters and '-' only, never O/o.
+            if seq
+                .iter()
+                .any(|&c| !(c.is_ascii_alphabetic() || c == b'-') || c == b'O' || c == b'o')
+            {
+                return Err(fail(
+                    lineno,
+                    "one or more invalid sequence characters".into(),
+                ));
+            }
+            aseq[idx].extend_from_slice(seq);
+            idx += 1;
+            i += 1;
+        }
+        if nblocks == 0 {
+            nseq = idx;
+        } else if idx != nseq {
+            return Err(fail(
+                i,
+                "last block didn't contain same # of seqs as earlier blocks".into(),
+            ));
+        }
+        nblocks += 1;
+        while i < lines.len() && is_blank(lines[i]) {
+            i += 1;
+        }
+    }
+    let sqdesc = vec![String::new(); sqname.len()];
+    let mut msa = msa_from_rows("PSIBLAST", alignment_name, sqname, sqdesc, aseq)?;
+    msa.rf = Some(rf);
+    Ok(msa)
 }
 
-fn parse_clustal_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
+/// C: esl_msafile_clustal_Read (hmmer/easel/esl_msafile_clustal.c), the
+/// header check: the first nonblank line's first word must start with
+/// `CLUSTAL` (not for CLUSTAL-like files), and the rest of the line must
+/// contain `alignment`.
+fn parse_clustal_alignment(
+    text: &str,
+    alignment_name: String,
+    clustal_like: bool,
+) -> HmmerResult<Msa> {
     let mut lines = text.lines();
     let Some(header) = lines.find(|line| !line.trim().is_empty()) else {
         return Err(HmmerError::Format(
             "CLUSTAL alignment contains no records".to_string(),
         ));
     };
-    let header = header.trim_start();
-    if !header.starts_with("CLUSTAL") && !header.starts_with("MUSCLE") {
-        return Err(HmmerError::Format(
-            "CLUSTAL alignment does not start with a CLUSTAL/MUSCLE header".to_string(),
-        ));
+    let header = header.trim_start_matches([' ', '\t']);
+    let (first_word, rest) = header.split_once([' ', '\t']).unwrap_or((header, ""));
+    if (!clustal_like && !first_word.starts_with("CLUSTAL")) || !rest.contains("alignment") {
+        return Err(HmmerError::Format("missing CLUSTAL header".to_string()));
     }
 
     let mut order = Vec::<String>::new();
@@ -1181,7 +1264,7 @@ fn flush_afa_record(
     Ok(())
 }
 
-fn alignment_name_from_path(path: &Path) -> String {
+pub(crate) fn alignment_name_from_path(path: &Path) -> String {
     path.file_stem()
         .or_else(|| path.file_name())
         .and_then(|name| name.to_str())
@@ -2813,6 +2896,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_alphabet_guess_skips_each_formats_names_and_headers() {
+        // 600 DNA residues; names full of protein letters.
+        let dna = "ACGT".repeat(150);
+        let phylip = format!(" 1 600\nEEEEEEEEEE{dna}\n");
+        assert_eq!(
+            guess_alignment_file_alphabet(phylip.as_bytes(), MsaFormat::Phylip),
+            Some(AlphabetType::Dna)
+        );
+        let clustal = format!("CLUSTAL W EEEEEEEEEEEEEEEE alignment\n\nEEEEEEEE {dna}\n");
+        assert_eq!(
+            guess_alignment_file_alphabet(clustal.as_bytes(), MsaFormat::Clustal),
+            Some(AlphabetType::Dna)
+        );
+        let afa = format!(">EEEEEEEEEEEEEEEEEEEE\n{dna}\n");
+        assert_eq!(
+            guess_alignment_file_alphabet(afa.as_bytes(), MsaFormat::Afa),
+            Some(AlphabetType::Dna)
+        );
+        let sto = format!("# STOCKHOLM 1.0\n#=GF DE EEEEEEEEEEEEEEEE\nEEEEEEEE {dna}\n//\n");
+        assert_eq!(
+            guess_alignment_file_alphabet(sto.as_bytes(), MsaFormat::Stockholm),
+            Some(AlphabetType::Dna)
+        );
+        // Only A, C and G: Easel cannot tell DNA from protein.
+        assert_eq!(
+            guess_alignment_file_alphabet(
+                b"# STOCKHOLM 1.0\ns1 ACGACG\n//\n",
+                MsaFormat::Stockholm
+            ),
+            None
+        );
+        // A banner with no data after it.
+        assert_eq!(
+            guess_alignment_file_alphabet(b"\n\n", MsaFormat::Clustal),
+            None
+        );
+    }
+
+    #[test]
+    fn psiblast_reader_joins_blocks_and_sets_rf() {
+        let text = "q  AC-Dg\ns  ACE-g\n\nq  EF\ns  EF\n";
+        let msa = parse_psiblast_alignment(text, "x".into()).unwrap();
+        assert_eq!(msa.aseq, vec![b"AC-DgEF".to_vec(), b"ACE-gEF".to_vec()]);
+        assert_eq!(msa.rf.as_deref(), Some(&b"xxxx.xx"[..]));
+        assert!(parse_psiblast_alignment("q AC\ns ACD\n", "x".into()).is_err());
+        assert!(parse_psiblast_alignment("q AC\n\nr AC\n", "x".into()).is_err());
+    }
+
+    #[test]
+    fn clustal_like_header_need_not_start_with_clustal() {
+        let body = "\n\ns1 ACGT\ns2 ACGT\n";
+        let muscle = format!("MUSCLE (3.8) multiple sequence alignment{body}");
+        assert!(parse_clustal_alignment(&muscle, "x".into(), false).is_err());
+        assert!(parse_clustal_alignment(&muscle, "x".into(), true).is_ok());
+        let no_word = format!("CLUSTAL W{body}");
+        assert!(parse_clustal_alignment(&no_word, "x".into(), false).is_err());
+    }
+
+    #[test]
     fn test_read_20aa_stockholm() {
         let msas = read_stockholm(Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3175,6 +3317,89 @@ impl MsaFormat {
             _ => return None,
         })
     }
+}
+
+/// C: esl_msafile_GuessAlphabet (hmmer/easel/esl_msafile.c), dispatching to
+/// the per-format scanners esl_msafile_{stockholm,a2m,afa,psiblast,selex,
+/// clustal,phylip}_GuessAlphabet
+///
+/// Guess the alphabet of an alignment file from its text, as `hmmbuild` and
+/// `alimask` do when no `--amino`/`--dna`/`--rna` is given. Each format's
+/// scanner counts the letters on its sequence lines (skipping names,
+/// headers and annotation the way that format's reader would) across the
+/// whole file, guessing after 500, 5,000 and 50,000 residues and stopping at
+/// the first confident guess; otherwise it guesses from all of them.
+/// `None` means the alphabet cannot be guessed.
+pub fn guess_alignment_file_alphabet(text: &[u8], format: MsaFormat) -> Option<AlphabetType> {
+    let mut lines = text
+        .split(|&c| c == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let is_blank = |l: &[u8]| l.iter().all(|&c| c == b' ' || c == b'\t');
+    // esl_memtok(" \t"): the text after the first token, or None for a blank line.
+    let after_first_token = |l: &'_ [u8]| -> Option<(u8, usize)> {
+        let start = l.iter().position(|&c| c != b' ' && c != b'\t')?;
+        let end = l[start..]
+            .iter()
+            .position(|&c| c == b' ' || c == b'\t')
+            .map_or(l.len(), |e| start + e);
+        Some((l[start], end))
+    };
+    if matches!(
+        format,
+        MsaFormat::Clustal | MsaFormat::ClustalLike | MsaFormat::Phylip | MsaFormat::Phylips
+    ) {
+        // The first nonblank line is the CLUSTAL banner or the PHYLIP
+        // " <nseq> <alen>" header; with none, there is no alignment data.
+        lines.by_ref().find(|l| !is_blank(l))?;
+    }
+    // C: fmtd.namewidth, 0 (strict PHYLIP, 10) unless format detection set it.
+    const PHYLIP_NAMEWIDTH: usize = 10;
+    let thresholds = [500usize, 5_000, 50_000];
+    let mut step = 0;
+    let mut ct = [0i64; 26];
+    let mut nres = 0usize;
+    for line in lines {
+        let seq: &[u8] = match format {
+            MsaFormat::Stockholm | MsaFormat::Pfam | MsaFormat::Selex => {
+                match after_first_token(line) {
+                    Some((first, end)) if first != b'#' => &line[end..],
+                    _ => continue,
+                }
+            }
+            MsaFormat::Psiblast | MsaFormat::Clustal | MsaFormat::ClustalLike => {
+                match after_first_token(line) {
+                    Some((_, end)) => &line[end..],
+                    None => continue,
+                }
+            }
+            MsaFormat::A2m | MsaFormat::Afa => {
+                let trimmed = line.trim_ascii_start();
+                if trimmed.is_empty() || trimmed[0] == b'>' {
+                    continue;
+                }
+                trimmed
+            }
+            MsaFormat::Phylip | MsaFormat::Phylips => {
+                if is_blank(line) || line.len() < PHYLIP_NAMEWIDTH {
+                    continue;
+                }
+                &line[PHYLIP_NAMEWIDTH..]
+            }
+        };
+        for &c in seq {
+            if c.is_ascii_alphabetic() {
+                ct[(c.to_ascii_uppercase() - b'A') as usize] += 1;
+                nres += 1;
+            }
+        }
+        if step < thresholds.len() && nres > thresholds[step] {
+            if let Some(t) = crate::alphabet::guess_alphabet_from_counts(&ct) {
+                return Some(t);
+            }
+            step += 1;
+        }
+    }
+    crate::alphabet::guess_alphabet_from_counts(&ct)
 }
 
 /// Easel version string written in CLUSTAL headers (`EASEL_VERSION` in

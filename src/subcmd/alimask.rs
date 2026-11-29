@@ -210,28 +210,40 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }
 
-    let (msas, full_msas) = read_stockholm_maybe_stdin(&args.msafile).unwrap_or_else(|e| {
+    let input_text = read_input_text(&args.msafile).unwrap_or_else(|e| {
+        eprintln!("Error: {}", e);
+        std::process::exit(1);
+    });
+    // C opens the file with esl_msafile_Open, which guesses the alphabet
+    // unless one is asserted, before reading any alignment.
+    let format = if args.informat.as_deref().is_some_and(is_pfam_format) {
+        msa::MsaFormat::Pfam
+    } else {
+        msa::MsaFormat::Stockholm
+    };
+    let file_abc = if args.dna {
+        Alphabet::dna()
+    } else if args.rna {
+        Alphabet::rna()
+    } else if args.amino {
+        Alphabet::amino()
+    } else {
+        match msa::guess_alignment_file_alphabet(&input_text, format) {
+            Some(t) => Alphabet::new(t),
+            None => crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format),
+        }
+    };
+    let (msas, full_msas) = parse_stockholm(&input_text).unwrap_or_else(|e| {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     });
     let needs_model_map = args.modelrange.is_some() || mapping_mode;
     let inferred_abc = if needs_model_map && !args.hand {
-        Some(if args.dna {
-            Alphabet::dna()
-        } else if args.rna {
-            Alphabet::rna()
-        } else if args.amino {
-            Alphabet::amino()
-        } else {
-            let Some(first_msa) = msas.first() else {
-                eprintln!("Error: no alignments found in {}", args.msafile.display());
-                std::process::exit(1);
-            };
-            Alphabet::new(guess_msa_alphabet(&first_msa.msa).unwrap_or_else(|e| {
-                eprintln!("{e}; please specify --amino, --dna, or --rna");
-                std::process::exit(1);
-            }))
-        })
+        if msas.is_empty() {
+            eprintln!("Error: no alignments found in {}", args.msafile.display());
+            std::process::exit(1);
+        }
+        Some(file_abc.clone())
     } else {
         None
     };
@@ -386,23 +398,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         // which rewrites leading/trailing non-residues in short fragments to
         // missing data '~'. We apply the same mutation to the full-fidelity
         // text model before writing.
-        let write_abc = inferred_abc.clone().unwrap_or_else(|| {
-            if args.dna {
-                Alphabet::dna()
-            } else if args.rna {
-                Alphabet::rna()
-            } else if args.amino {
-                Alphabet::amino()
-            } else {
-                Alphabet::new(guess_msa_alphabet(alignment).unwrap_or_else(|e| {
-                    eprintln!("{e}; please specify --amino, --dna, or --rna");
-                    std::process::exit(1);
-                }))
-            }
-        });
+        let write_abc = &file_abc;
         let mut full = full.clone();
         if needs_model_map {
-            mark_fragments_old_full(&mut full, &write_abc, args.fragthresh);
+            mark_fragments_old_full(&mut full, write_abc, args.fragthresh);
         }
         if let Some(mask) = range_mask.as_deref() {
             full.mm = Some(mask.to_vec());
@@ -412,7 +411,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         // the output MSA carries #=GS ... WT lines; --wnone/--wgiven do not.
         if args.modelrange.is_some() {
             if let Some(weights) =
-                compute_output_weights(alignment, &write_abc, args.hand, weighting_strategy)
+                compute_output_weights(alignment, write_abc, args.hand, weighting_strategy)
             {
                 full.has_wgts = true;
                 full.wgt = weights;
@@ -423,7 +422,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         } else {
             200
         };
-        msa::write_stockholm_full(&mut out, &full, cpl, Some(&write_abc)).unwrap();
+        msa::write_stockholm_full(&mut out, &full, cpl, Some(write_abc)).unwrap();
     }
 
     std::process::ExitCode::SUCCESS
@@ -600,13 +599,6 @@ fn write_summary_report_to<W: Write + ?Sized>(
     Ok(())
 }
 
-/// The alignment's alphabet as Easel guesses it for an alignment file
-/// (C: esl_msafile_GuessAlphabet).
-fn guess_msa_alphabet(msa: &msa::Msa) -> Result<AlphabetType, String> {
-    msa.guess_alphabet_as_file()
-        .ok_or_else(|| "could not determine alignment alphabet".to_string())
-}
-
 fn mark_fragments_old_full(msa: &mut msa::FullStockholm, abc: &Alphabet, fragthresh: f64) {
     for row in &mut msa.aseq {
         let rlen = row
@@ -756,26 +748,28 @@ fn compute_output_weights(
     }
 }
 
-/// Read the input alignment(s) twice: once into the simplified `StockholmMsa`
-/// model (used for the coordinate/weighting/masking math) and once into the
-/// full-fidelity `FullStockholm` model (used to re-serialize the masked MSA
-/// byte-for-byte like C's `esl_msafile_Write`). When the input is stdin, the
-/// bytes are buffered so both parses see identical content.
-fn read_stockholm_maybe_stdin(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<(Vec<msa::StockholmMsa>, Vec<msa::FullStockholm>)> {
+/// The whole input, from the file or stdin (`-`). C reads it through a
+/// rewindable buffer, guessing the alphabet before parsing.
+fn read_input_text(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     if path == std::path::Path::new("-") {
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes)
-            .map_err(hmmer_pure_rs::errors::HmmerError::Io)?;
-        let preserved = msa::read_stockholm_preserved_from_reader(BufReader::new(&bytes[..]))?;
-        let full = msa::read_stockholm_full_from_reader(BufReader::new(&bytes[..]))?;
-        Ok((preserved, full))
+        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes)?;
+        Ok(bytes)
     } else {
-        let preserved = msa::read_stockholm_preserved(path)?;
-        let full = msa::read_stockholm_full(path)?;
-        Ok((preserved, full))
+        std::fs::read(path)
     }
+}
+
+/// Parse the input twice: into the simplified `StockholmMsa` model (used for
+/// the coordinate/weighting/masking math) and into the full-fidelity
+/// `FullStockholm` model (used to re-serialize the masked MSA byte-for-byte
+/// like C's `esl_msafile_Write`).
+fn parse_stockholm(
+    text: &[u8],
+) -> hmmer_pure_rs::errors::HmmerResult<(Vec<msa::StockholmMsa>, Vec<msa::FullStockholm>)> {
+    let preserved = msa::read_stockholm_preserved_from_reader(BufReader::new(text))?;
+    let full = msa::read_stockholm_full_from_reader(BufReader::new(text))?;
+    Ok((preserved, full))
 }
 
 fn is_stockholm_format(format: &str) -> bool {

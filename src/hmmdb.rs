@@ -97,8 +97,12 @@ impl HmmDatabase {
         Ok(Self { hmms, profiles })
     }
 
-    /// A database from models and their pressed profiles, checked to agree.
-    pub(crate) fn from_pressed_parts(hmms: Vec<Hmm>, profiles: Vec<OProfile>) -> HmmerResult<Self> {
+    /// C: none (Rust-only)
+    ///
+    /// A database from models and their pressed profiles (as read from
+    /// `.h3m` and `.h3f`/`.h3p` files), checked to agree: same count, names
+    /// and lengths.
+    pub fn from_pressed_parts(hmms: Vec<Hmm>, profiles: Vec<OProfile>) -> HmmerResult<Self> {
         pressed::validate_pressed_oprofiles_match_hmms(&hmms, &profiles)?;
         Ok(Self { hmms, profiles })
     }

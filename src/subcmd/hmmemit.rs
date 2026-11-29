@@ -8,7 +8,6 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, FromArgMatches, Parser};
 
-use crate::emit::sequence_text;
 use hmmer_pure_rs::alphabet::AlphabetType;
 use hmmer_pure_rs::emit::{consensus, fancy_consensus, EmitSource, Emitter};
 use hmmer_pure_rs::hmm::Hmm;
@@ -221,7 +220,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     write_fasta(
                         out,
                         &format!("{}-sample{}", h.name, i + 1),
-                        &sequence_text(emitter.alphabet(), &seq),
+                        &seq.residue_text(emitter.alphabet()),
                     );
                 }
             }

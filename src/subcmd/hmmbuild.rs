@@ -434,19 +434,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
     }
 
-    let mut alignments = read_build_alignments_maybe_stdin(&args.msafile, args.informat.as_deref())
-        .unwrap_or_else(|e| {
-            eprintln!("Error reading MSA file: {}", e);
-            std::process::exit(1);
-        });
-    if args.name.is_some() && alignments.len() > 1 {
-        eprintln!("Error: You can't use -n with an alignment database");
+    // C opens the file (guessing its alphabet unless one is asserted) before
+    // reading any alignment.
+    let input_text = read_input_text(&args.msafile).unwrap_or_else(|e| {
+        eprintln!("Error reading MSA file: {}", e);
         std::process::exit(1);
-    }
-    let Some(first_alignment) = alignments.first() else {
-        eprintln!("Error: no alignments found in {}", args.msafile.display());
-        std::process::exit(1);
-    };
+    });
+    let format = msa_format(args.informat.as_deref());
     let abc = if args.dna {
         Alphabet::dna()
     } else if args.rna {
@@ -454,11 +448,24 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     } else if args.amino {
         Alphabet::amino()
     } else {
-        Alphabet::new(guess_msa_alphabet(first_alignment).unwrap_or_else(|e| {
-            eprintln!("{e}; please specify --amino, --dna, or --rna");
-            std::process::exit(1);
-        }))
+        match msa::guess_alignment_file_alphabet(&input_text, format) {
+            Some(t) => Alphabet::new(t),
+            None => crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format),
+        }
     };
+    let mut alignments =
+        parse_build_alignments(&input_text, &args.msafile, format).unwrap_or_else(|e| {
+            eprintln!("Error reading MSA file: {}", e);
+            std::process::exit(1);
+        });
+    if args.name.is_some() && alignments.len() > 1 {
+        eprintln!("Error: You can't use -n with an alignment database");
+        std::process::exit(1);
+    }
+    if alignments.is_empty() {
+        eprintln!("Error: no alignments found in {}", args.msafile.display());
+        std::process::exit(1);
+    }
     for alignment in &alignments {
         if let Err(e) = alignment.validate_digitizable(&abc) {
             eprintln!("Error: {e}");
@@ -953,52 +960,62 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-fn read_build_alignments_maybe_stdin(
-    path: &std::path::Path,
-    format: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
-    let stdin = path == std::path::Path::new("-");
-    macro_rules! read_with {
-        ($from_reader:path, $from_path:path) => {
-            if stdin {
-                let mut reader = std::io::stdin().lock();
-                $from_reader(&mut reader, "alignment".to_string())
-            } else {
-                $from_path(path)
-            }
-        };
+/// The whole alignment input, from the file or stdin (`-`). C reads it
+/// through a rewindable buffer, guessing the alphabet before parsing.
+fn read_input_text(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    if path == std::path::Path::new("-") {
+        let mut bytes = Vec::new();
+        std::io::stdin().lock().read_to_end(&mut bytes)?;
+        Ok(bytes)
+    } else {
+        std::fs::read(path)
     }
+}
+
+/// The alignments in `text`, read from `path` in `format`.
+fn parse_build_alignments(
+    text: &[u8],
+    path: &std::path::Path,
+    format: msa::MsaFormat,
+) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
+    let name = if path == std::path::Path::new("-") {
+        "alignment".to_string()
+    } else {
+        msa::alignment_name_from_path(path)
+    };
     // Easel's A2M reader sets an implied RF line (x for consensus columns,
     // . for inserts; esl_msafile_a2m.c:522-528), but C hmmbuild only consults
     // RF under --hand; the RF line is carried into the model either way.
-    if format.is_some_and(is_a2m_msa_format) {
-        read_with!(msa::read_a2m_from_reader, msa::read_a2m)
-    } else if format.is_some_and(is_afa_msa_format) {
-        read_with!(msa::read_afa_from_reader, msa::read_afa)
-    } else if format.is_some_and(is_psiblast_msa_format) {
-        read_with!(msa::read_psiblast_from_reader, msa::read_psiblast)
-    } else if format.is_some_and(is_clustal_msa_format) {
-        read_with!(msa::read_clustal_from_reader, msa::read_clustal)
-    } else if format.is_some_and(is_selex_msa_format) {
-        read_with!(msa::read_selex_from_reader, msa::read_selex)
-    } else if format.is_some_and(is_phylip_msa_format) {
-        read_with!(msa::read_phylip_from_reader, msa::read_phylip)
-    } else if format.is_some_and(is_phylips_msa_format) {
-        read_with!(msa::read_phylips_from_reader, msa::read_phylips)
-    } else if stdin {
-        let mut bytes = Vec::new();
-        std::io::stdin().lock().read_to_end(&mut bytes)?;
-        Ok(
-            msa::read_stockholm_preserved_from_reader(BufReader::new(&bytes[..]))?
-                .into_iter()
-                .map(|record| record.msa)
-                .collect(),
-        )
-    } else {
-        Ok(msa::read_stockholm_preserved(path)?
+    let mut reader = text;
+    Ok(match format {
+        msa::MsaFormat::A2m => msa::read_a2m_from_reader(&mut reader, name)?,
+        msa::MsaFormat::Afa => msa::read_afa_from_reader(&mut reader, name)?,
+        msa::MsaFormat::Psiblast => msa::read_psiblast_from_reader(&mut reader, name)?,
+        msa::MsaFormat::Clustal => msa::read_clustal_from_reader(&mut reader, name)?,
+        msa::MsaFormat::ClustalLike => msa::read_clustal_like_from_reader(&mut reader, name)?,
+        msa::MsaFormat::Selex => msa::read_selex_from_reader(&mut reader, name)?,
+        msa::MsaFormat::Phylip => msa::read_phylip_from_reader(&mut reader, name)?,
+        msa::MsaFormat::Phylips => msa::read_phylips_from_reader(&mut reader, name)?,
+        _ => msa::read_stockholm_preserved_from_reader(BufReader::new(reader))?
             .into_iter()
             .map(|record| record.msa)
-            .collect())
+            .collect(),
+    })
+}
+
+/// The alignment format named by `--informat` (Stockholm without one).
+fn msa_format(format: Option<&str>) -> msa::MsaFormat {
+    match format {
+        Some(f) if is_a2m_msa_format(f) => msa::MsaFormat::A2m,
+        Some(f) if is_afa_msa_format(f) => msa::MsaFormat::Afa,
+        Some(f) if is_psiblast_msa_format(f) => msa::MsaFormat::Psiblast,
+        Some(f) if f.eq_ignore_ascii_case("clustallike") => msa::MsaFormat::ClustalLike,
+        Some(f) if is_clustal_msa_format(f) => msa::MsaFormat::Clustal,
+        Some(f) if is_selex_msa_format(f) => msa::MsaFormat::Selex,
+        Some(f) if is_phylip_msa_format(f) => msa::MsaFormat::Phylip,
+        Some(f) if is_phylips_msa_format(f) => msa::MsaFormat::Phylips,
+        Some(f) if f.eq_ignore_ascii_case("pfam") => msa::MsaFormat::Pfam,
+        _ => msa::MsaFormat::Stockholm,
     }
 }
 
@@ -1097,13 +1114,6 @@ fn is_phylip_msa_format(format: &str) -> bool {
 
 fn is_phylips_msa_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("phylips")
-}
-
-/// The alignment's alphabet as Easel guesses it for an alignment file
-/// (C: esl_msafile_GuessAlphabet).
-fn guess_msa_alphabet(msa: &msa::Msa) -> Result<AlphabetType, String> {
-    msa.guess_alphabet_as_file()
-        .ok_or_else(|| "could not determine alignment alphabet".to_string())
 }
 
 #[cfg(test)]

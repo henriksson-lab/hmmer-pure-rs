@@ -47,6 +47,56 @@
 //! results. Buffers can be reused immediately after `add`. The searcher handles
 //! background/profile lengths and final database-size-dependent thresholds.
 //! Existing low-level APIs remain available for custom scoring workflows.
+//!
+//! # Every command as a library call
+//!
+//! Each `hmmer` subcommand has a library equivalent that works on data in
+//! memory and returns the same results; its options struct defaults to the
+//! command's defaults. Results write the command's reports and tables
+//! byte for byte (`write_report`, `write_tblout`, ...). Runnable examples
+//! are in `examples/<command>.rs`.
+//!
+//! | Command | Library API |
+//! |---|---|
+//! | `hmmsearch` | [`Searcher`] with [`SearchOptions`]; [`SearchResults`] |
+//! | `phmmer` | [`Searcher::for_sequence`] with a [`SequenceModelBuilder`] |
+//! | `jackhmmer` | [`IterativeSearch`], one [`Round`] at a time |
+//! | `nhmmer` | [`NucleotideSearcher`]: [`NucleotideSearcher::search`] for sequences, [`NucleotideSearcher::search_fm`] for an [`FmDatabase`] |
+//! | `hmmscan` | [`Scanner`] over an [`HmmDatabase`] |
+//! | `nhmmscan` | [`NucleotideScanner`] over an [`HmmDatabase`] |
+//! | `hmmpress` | [`HmmDatabase::press`], [`HmmDatabase::write_pressed`], [`HmmDatabase::read_pressed_from`] |
+//! | `makehmmerdb` | [`fm_build::build_fm_database`], [`fm_build::PreparedFmDatabase`] |
+//! | `hmmbuild` | [`ModelBuilder`] with [`BuildOptions`] |
+//! | `hmmalign` | [`align::align_sequences`], [`align::align_sequences_with_mapali`] |
+//! | `hmmemit` | [`emit::Emitter`], [`emit::consensus`] |
+//! | `hmmsim` | [`simulate::simulate`] |
+//! | `alimask` | [`mask::model_columns`], [`mask::range_mask`] |
+//! | `hmmfetch` | [`hmmdb::find_hmm`], [`hmmdb::HmmIndex`] |
+//! | `hmmconvert` | [`hmmfile::write_hmms`] with [`hmmfile::HmmOutputFormat`] |
+//! | `hmmstat` | [`hmm_stats::hmm_stats`] |
+//! | `hmmlogo` | [`hmm_stats::logo_data`] |
+//! | `hmmpgmd` | the searches above; the daemon itself is CLI-only |
+//!
+//! Models are read with [`hmmfile`] (from files, readers or bytes),
+//! sequences with [`sequence::SeqFile`] and alignments with [`msa`].
+//!
+//! # Threads
+//!
+//! Searchers and scanners take a `threads` option: 0 (default) uses rayon's
+//! global pool, 1 runs on the calling thread, and more gives the object its
+//! own pool of that size. Results never depend on the thread count. The
+//! search kernels set the FTZ/DAZ floating-point flags on the threads they
+//! run on, as HMMER does, for identical scores; the flags are not restored.
+//!
+//! # Features
+//!
+//! `cli` (on by default) builds the `hmmer` program. Library users can turn
+//! it off (`default-features = false`) to drop the command-line dependencies.
+//!
+//! # Errors
+//!
+//! Library functions return [`errors::HmmerError`] and do not panic or exit
+//! on bad input.
 
 // FFI bindings use non-Rust naming conventions
 #![allow(non_upper_case_globals)]
@@ -113,6 +163,8 @@ pub mod simulate;
 pub mod spensemble;
 pub mod ssi;
 pub mod stats;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
 pub mod subcmd;
 pub mod tophits;
 pub mod trace;
@@ -127,7 +179,7 @@ pub use iterative::{IterationState, IterativeSearch, IterativeSearchOptions, Rou
 pub use model_build::{Architecture, BuildOptions, ModelBuilder};
 pub use nucleotide_search::{
     FmDatabase, FmSeedOptions, NucleotideHit, NucleotideSearchOptions, NucleotideSearchResults,
-    NucleotideSearchSession, NucleotideSearcher, Strand, Strands,
+    NucleotideSearchSession, NucleotideSearcher, Strand, Strands, WindowLayout,
 };
 pub use pipeline::Pipeline;
 pub use profile::{Profile, SearchMode};
@@ -135,7 +187,7 @@ pub use scan::{
     NucleotideScanOptions, NucleotideScanResults, NucleotideScanner, ScanOptions, ScanResults,
     ScanStats, Scanner,
 };
-pub use search::{SearchOptions, SearchResults, SearchSession, SearchStats, Searcher};
+pub use search::{SearchOptions, SearchResults, SearchSession, SearchStats, Searcher, ShardHits};
 pub use sequence::Sequence;
 pub use sequence_query::{ScoreMatrixSource, SequenceModelBuilder, SequenceScoring};
 pub use simd::oprofile::OProfile;
