@@ -24,6 +24,7 @@ pub enum State {
 
 /// A traceback path through the HMM.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Trace {
     /// State type at each position
     pub st: Vec<State>,
@@ -781,6 +782,7 @@ pub fn alignment_coords(tr: &Trace) -> Option<(usize, usize, usize, usize)> {
 }
 
 /// Alignment display data for one domain.
+#[non_exhaustive]
 pub struct AlignmentDisplay {
     pub model: String,
     pub mline: String,

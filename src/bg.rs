@@ -36,6 +36,7 @@ pub const AMINO_FREQUENCIES: [f32; 20] = [
 
 /// Background/null model for HMMER.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Bg {
     /// Background residue frequencies [0..K-1]
     pub f: Vec<f32>,

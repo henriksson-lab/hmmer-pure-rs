@@ -14,6 +14,7 @@ use crate::util::cmath::{c_log_f64, ESL_CONST_LOG2, ESL_CONST_LOG2R};
 
 /// One row of `hmmstat`.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct HmmStats {
     /// Number of sequences the model was built from.
     pub nseq: i32,
@@ -71,6 +72,7 @@ pub enum LogoHeight {
 
 /// One logo position.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct LogoPosition {
     /// Relative entropy of the position, bits.
     pub relative_entropy: f32,
@@ -86,6 +88,7 @@ pub struct LogoPosition {
 
 /// What `hmmlogo` prints for a model.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct LogoData {
     /// The largest possible stack height for the background (relative-
     /// entropy modes).

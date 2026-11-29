@@ -190,6 +190,7 @@ pub fn print_alidisplay_blocks_acc(
 
 /// Alignment display data for one domain.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct AliDisplay {
     pub model: String,  // consensus model line
     pub mline: String,  // match/identity line
@@ -204,6 +205,7 @@ pub struct AliDisplay {
 
 /// A single domain within a hit.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Domain {
     pub iali: i64, // alignment start in seq (1-based)
     pub jali: i64, // alignment end in seq
@@ -222,6 +224,7 @@ pub struct Domain {
 
 /// A sequence-level hit.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Hit {
     pub name: String,
     pub acc: String,
@@ -257,6 +260,7 @@ pub const P7_IS_DUPLICATE: u32 = 1 << 4;
 
 /// Collection of ranked search results.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct TopHits {
     pub hits: Vec<Hit>,
     pub nreported: usize,

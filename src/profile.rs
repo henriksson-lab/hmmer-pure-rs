@@ -115,6 +115,7 @@ impl From<SearchMode> for i32 {
 /// Allocate with [`Profile::new`], then initialize with [`profile_config`].
 /// Target sequence length and HMM model length are separate parameters.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Profile {
     /// Transition scores: `tsc[k * P7P_NTRANS + s]` for node k, transition s
     pub tsc: Vec<f32>,

@@ -16,6 +16,7 @@ use crate::util::random::MersenneTwister;
 /// Lengths count residues; sample counts must permit statistical fitting.
 /// Defaults use 200 samples per stage, lengths 200/200/100, and a 4% Forward tail.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct CalibrationConfig {
     /// Length in residues of each MSV calibration sequence.
     pub em_l: usize,

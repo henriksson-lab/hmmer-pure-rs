@@ -125,6 +125,7 @@ impl AlignedF32x4 {
 
 /// Optimized profile for SSE2 SIMD operations.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct OProfile {
     // === MSV byte-precision fields ===
     /// MSV byte-precision match scores: `rbv[residue_code][q_vector][16 bytes]`

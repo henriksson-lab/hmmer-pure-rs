@@ -629,6 +629,7 @@ pub(crate) fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerRe
 
 /// Counts for one completed search; filter counts exclude empty targets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SearchStats {
     /// Number of added targets, including empty sequences.
     pub targets: u64,

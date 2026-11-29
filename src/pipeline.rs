@@ -403,6 +403,7 @@ impl PipelineOptions {
 }
 
 /// Pipeline configuration and state.
+#[non_exhaustive]
 pub struct Pipeline {
     // Thresholds
     pub f1: f64, // MSV filter threshold (default 0.02)

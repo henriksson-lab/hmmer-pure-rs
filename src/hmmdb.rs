@@ -37,6 +37,7 @@ impl std::fmt::Debug for HmmDatabase {
 
 /// How many keys the SSI index of a pressed database holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PressedIndexCounts {
     /// Model names indexed (one per model).
     pub names: usize,

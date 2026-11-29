@@ -744,6 +744,7 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
 /// Library callers can pass any strings; the CLI fills them from its
 /// invocation (see `subcmd::table_tail`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct TableTail {
     /// Program name, e.g. `hmmsearch`.
     pub program: String,

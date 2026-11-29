@@ -36,6 +36,7 @@ fn read_text_msa_to_string_with_limit<R: Read>(
 
 /// Stockholm model-specific bit score cutoffs from `#=GF GA/TC/NC`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[non_exhaustive]
 pub struct StockholmCutoffs {
     pub ga: Option<[f32; 2]>,
     pub tc: Option<[f32; 2]>,
@@ -44,6 +45,7 @@ pub struct StockholmCutoffs {
 
 /// A multiple sequence alignment.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Msa {
     /// Alignment name (from #=GF ID)
     pub name: String,
@@ -87,6 +89,7 @@ pub struct Msa {
 /// A parsed Stockholm alignment plus the original body lines needed for
 /// metadata-preserving round trips.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct StockholmMsa {
     pub msa: Msa,
     pub body_lines: Vec<String>,
@@ -1851,6 +1854,7 @@ fn validate_pp_annotation(line: &[u8], label: &str) -> HmmerResult<()> {
 /// normalization), matching `alimask`, which opens the alignment with a NULL
 /// alphabet.
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct FullStockholm {
     /// Free-text comment lines (`#<comment>`), with the leading `#` and
     /// following whitespace stripped (as in `stockholm_parse_comment`).

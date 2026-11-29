@@ -77,6 +77,7 @@ fn esl_vec_fsum(values: &[f32]) -> f32 {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+#[non_exhaustive]
 pub struct DomainDefinitionStats {
     pub nregions: usize,
     pub nclustered: usize,

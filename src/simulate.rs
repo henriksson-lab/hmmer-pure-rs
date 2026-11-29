@@ -91,6 +91,7 @@ impl Default for SimulateOptions {
 /// Location (`mu`, or `tau` for Forward) and scale (`lambda`) of the score
 /// distribution as the model's calibration predicts it.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct ExpectedParams {
     pub mu: f64,
     pub lambda: f64,
@@ -98,6 +99,7 @@ pub struct ExpectedParams {
 
 /// The scores of one simulation.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Simulation {
     /// Bit score of each random sequence.
     pub scores: Vec<f64>,

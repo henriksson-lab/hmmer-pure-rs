@@ -823,6 +823,7 @@ impl NucleotideSearchSession<'_> {
 /// Counts for one search. Filter counts are residues passing each stage,
 /// summed over strands, as in nhmmer's statistics block.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct NucleotideSearchStats {
     /// Number of targets, including empty ones.
     pub targets: u64,

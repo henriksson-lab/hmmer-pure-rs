@@ -13,6 +13,7 @@ const MAX_SEQUENCE_LINE_LEN: usize = 1 << 20;
 
 /// A biological sequence (digital or text mode).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Sequence {
     pub name: String,
     pub acc: String,
@@ -42,6 +43,31 @@ impl Sequence {
         alphabet: &Alphabet,
     ) -> HmmerResult<Self> {
         let dsq = alphabet.digitize_checked(residues)?;
+        let n = dsq.len() - 2;
+        Ok(Self {
+            name: name.into(),
+            acc: String::new(),
+            desc: String::new(),
+            dsq,
+            n,
+            l: n,
+            taxid: -1,
+        })
+    }
+
+    /// C: esl_sq_CreateDigitalFrom (hmmer/easel/esl_sq.c)
+    ///
+    /// Create a complete sequence from digital residues `dsq`, which must
+    /// start and end with the [`DSQ_SENTINEL`] boundary (as
+    /// [`Alphabet::digitize`] returns them). Accession and description are
+    /// empty. A missing sentinel returns [`HmmerError::InvalidArg`].
+    pub fn from_digital(name: impl Into<String>, dsq: Vec<Dsq>) -> HmmerResult<Self> {
+        if dsq.len() < 2 || dsq.first() != Some(&DSQ_SENTINEL) || dsq.last() != Some(&DSQ_SENTINEL)
+        {
+            return Err(HmmerError::InvalidArg(
+                "digital sequence must start and end with a sentinel".into(),
+            ));
+        }
         let n = dsq.len() - 2;
         Ok(Self {
             name: name.into(),

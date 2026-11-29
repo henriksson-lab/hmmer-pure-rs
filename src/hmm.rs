@@ -61,6 +61,7 @@ pub const COMPO_UNSET: f32 = -1.0;
 
 /// Core profile HMM model.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Hmm {
     /// Model length (number of nodes)
     pub m: usize,

@@ -31,6 +31,7 @@ const AMINO_SYMS: &str = "ACDEFGHIKLMNPQRSTVWY-BJZOUX*~";
 
 /// A biological sequence alphabet.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Alphabet {
     pub abc_type: AlphabetType,
     /// Number of canonical residues (4 for DNA/RNA, 20 for amino)

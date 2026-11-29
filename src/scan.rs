@@ -363,6 +363,7 @@ fn score_model(
 
 /// Counts for one scan; filter counts are models passing each stage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ScanStats {
     /// Models in the database.
     pub models: u64,

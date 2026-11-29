@@ -68,6 +68,7 @@ impl std::fmt::Display for ScoreMatrixError {
 
 /// Port of `ESL_SCOREMATRIX` (esl_scorematrix.h:23-38).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ScoreMatrix {
     /// `s[i][j]`, the score of aligning residues i,j; both range `0..Kp-1`.
     pub s: Vec<Vec<i32>>,

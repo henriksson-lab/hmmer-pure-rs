@@ -55,15 +55,7 @@ fn run_p7_timed(
     let mut th = tophits::TopHits::new();
 
     let dsq = abc.digitize(seq);
-    let sq = sequence::Sequence {
-        name: "target".to_string(),
-        acc: String::new(),
-        desc: String::new(),
-        dsq,
-        n: seq.len(),
-        l: seq.len(),
-        taxid: -1,
-    };
+    let sq = sequence::Sequence::from_digital("target", dsq).unwrap();
 
     let start = Instant::now();
     pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th);

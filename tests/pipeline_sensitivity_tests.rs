@@ -50,15 +50,7 @@ fn run_pipeline(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<(usize, usize,
     pli.new_model(&gm);
     let mut th = tophits::TopHits::new();
     let dsq = abc.digitize(seq);
-    let sq = sequence::Sequence {
-        name: "target".to_string(),
-        acc: String::new(),
-        desc: String::new(),
-        dsq,
-        n: seq.len(),
-        l: seq.len(),
-        taxid: -1,
-    };
+    let sq = sequence::Sequence::from_digital("target", dsq).unwrap();
     pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th);
     th.hits
         .iter()
