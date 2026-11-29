@@ -14258,3 +14258,47 @@ fn sequence_searches_with_stop_codon_or_all_x_queries_match_c() {
         }
     }
 }
+
+/// An alignment with no consensus columns fails as in C: same stdout, same
+/// stderr (the fast model maker's "trace counting" line, then the builder's
+/// message) and exit status 1. Under --hand C prints only the message.
+#[test]
+fn hmmbuild_without_consensus_columns_fails_like_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("gaps", "# STOCKHOLM 1.0\na ----\nb ----\n//\n", false),
+        ("norf", "# STOCKHOLM 1.0\na ACDE\nb ACDE\n#=GC RF ....\n//\n", true),
+    ];
+    for (name, text, hand) in cases {
+        let msa = dir.path().join(format!("{name}.sto"));
+        std::fs::write(&msa, text).unwrap();
+        let hmm_out = dir.path().join("out.hmm");
+        let mut args = vec!["--amino"];
+        if hand {
+            args.push("--hand");
+        }
+        let c = Command::new(format!("{}/hmmer/src/hmmbuild", project_root()))
+            .args(&args)
+            .args([hmm_out.to_str().unwrap(), msa.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let r = Command::new(hmmer())
+            .arg("build")
+            .args(&args)
+            .args([hmm_out.to_str().unwrap(), msa.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert_eq!(c.status.code(), Some(1), "{name}");
+        assert_eq!(r.status.code(), c.status.code(), "{name}");
+        assert_eq!(
+            String::from_utf8_lossy(&r.stderr),
+            String::from_utf8_lossy(&c.stderr),
+            "{name}: stderr"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&c.stdout),
+            "{name}: stdout"
+        );
+    }
+}

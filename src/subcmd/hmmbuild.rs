@@ -931,8 +931,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 });
         }
         let hmm = model_builder.build(alignment).unwrap_or_else(|e| {
+            let detail = crate::subcmd::error_detail(&e);
+            // build.c:191: p7_Fastmodelmaker reports a failed matassign2hmm
+            // (here: no consensus columns) on stderr before the builder's
+            // own message; p7_Handmodelmaker does not.
+            if !args.hand && detail.contains("has no consensus columns w/") {
+                eprintln!("hmm construction error during trace counting");
+            }
             // hmmbuild.c:1045: p7_Fail("build failed: %s", bld->errbuf).
-            eprintln!("\nError: build failed: {}", crate::subcmd::error_detail(&e));
+            eprintln!("\nError: build failed: {detail}");
             std::process::exit(1);
         });
 
