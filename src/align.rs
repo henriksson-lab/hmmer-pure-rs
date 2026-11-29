@@ -14,6 +14,13 @@
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
     allow(dead_code, unused_imports)
 )]
+// Moved verbatim from the CLI (the per-architecture `return`s, C-shaped
+// conditionals and trace tuples are kept as they were).
+#![allow(
+    clippy::needless_return,
+    clippy::collapsible_if,
+    clippy::type_complexity
+)]
 
 use crate::alphabet::Alphabet;
 use crate::bg::Bg;

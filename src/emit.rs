@@ -11,7 +11,8 @@
 //! C: p7_CoreEmit and p7_ProfileEmit (hmmer/src/emit.c), p7_emit_SimpleConsensus
 //! and p7_emit_FancyConsensus, and hmmemit.c's alignment output. Moved from
 //! `subcmd/hmmemit.rs`.
-#![allow(clippy::needless_range_loop)]
+// Moved verbatim from the CLI, which allowed these too.
+#![allow(clippy::needless_range_loop, clippy::if_same_then_else)]
 
 use crate::alphabet::{Alphabet, AlphabetType, Dsq, DSQ_SENTINEL};
 use crate::bg::Bg;

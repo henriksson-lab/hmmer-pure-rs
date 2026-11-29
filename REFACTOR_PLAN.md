@@ -299,7 +299,20 @@ Order: search and scan first (most used), then build/align/emit, then the
 utilities, with hmmpgmd last. Each item includes making that command's `run()`
 thin, adding its example, and adding an API test.
 
-Progress:
+Progress (Phase 2 done 2026-11-29 except the deferred parts of row 18;
+every command has a library API, an `examples/<cmd>.rs` and an API test that
+compares with the CLI; the full suite passes after each row).
+
+Outstanding from Phase 2:
+- Provenance lines: most new public methods lack `/// C: none (Rust-only)`
+  (scripts/check_provenance.py --list src/<module>.rs).
+- nhmmer: query building from MSAs/sequences in the CLI should use
+  `ModelBuilder`/`SequenceModelBuilder`; FASTA targets are read whole rather
+  than streamed; no within-sequence parallelism for long targets.
+- hmmpgmd workers onto `Searcher`/`Scanner` (needs a raw-hits mode).
+- One `Mt19937` (fm_build.rs has its own).
+- Remaining Easel per-format alphabet scanners (TODO.md).
+
 - [x] Row 1 hmmsearch (2026-11-28). `SearchOptions { pipeline, threads, batch_size }`
   (`#[non_exhaustive]`); `SearchSession` batches targets in parallel unless
   `threads == 1`; `finish()` returns `HmmerResult`; `SearchResults::{write_report,

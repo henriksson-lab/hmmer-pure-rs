@@ -62,11 +62,12 @@ pub struct IterativeSearchOptions {
 
 impl Default for IterativeSearchOptions {
     fn default() -> Self {
-        let mut search = SearchOptions::default();
-        search.pipeline = PipelineOptions::jackhmmer();
-        search.batch_size = 256;
         Self {
-            search,
+            search: SearchOptions {
+                pipeline: PipelineOptions::jackhmmer(),
+                batch_size: 256,
+                ..SearchOptions::default()
+            },
             scoring: SequenceScoring::protein(),
             weighting: RelativeWeighting::PositionBased,
             effective_seqs: EffectiveSeqNumber::Entropy {
