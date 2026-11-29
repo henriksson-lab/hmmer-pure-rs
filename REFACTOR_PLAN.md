@@ -476,6 +476,15 @@ Progress:
   `model_build`'s; an unknown alphabet is an error, not a panic). Output
   identical to the baseline for every case tested. `tests/utilities_api.rs`;
   `examples/{hmmfetch,hmmconvert,hmmstat,hmmlogo}.rs`.
+- [~] Row 18 hmmpgmd (2026-11-29), in-memory search only as decided:
+  `examples/hmmpgmd.rs` serves the daemon's three request kinds from
+  databases loaded once (sequence vs sequences: `Searcher::for_sequence`;
+  model vs sequences: `Searcher`; sequence vs models: `Scanner`), including a
+  database slice with whole-database E-values. Deferred: the daemon's workers
+  still use their own per-target pipeline code, because they return
+  unthresholded hits that the master merges and encodes in C's wire format;
+  moving them onto `Searcher`/`Scanner` needs a "raw hits" mode on those
+  types. The wire codec stays private.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|
