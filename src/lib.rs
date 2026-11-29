@@ -79,6 +79,7 @@ pub mod calibrate;
 pub mod domaindef;
 pub mod dp;
 pub mod dsqdata;
+pub mod emit;
 pub mod errors;
 pub mod eweight;
 pub mod fm_index;

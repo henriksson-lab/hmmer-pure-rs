@@ -426,6 +426,14 @@ Progress:
   silently re-digitized. Output identical to the baseline in all ten formats
   and with --trim/--mapali; instructions -0.6%. `tests/hmmalign_api.rs`,
   `examples/hmmalign.rs`.
+- [x] Row 10 hmmemit (2026-11-29). `emit.rs`: `EmitSource::{Model, Profile{mode,
+  target_length}}`, `Emitter::{new, emit, emit_alignment}` (the caller's
+  `MersenneTwister`, so one seeded stream can span models as in the CLI),
+  `consensus`, `fancy_consensus`. The emitters and alignment helpers moved
+  from the CLI (panics became errors); `-a` now builds an `Msa` and uses the
+  shared Stockholm writer (hmmemit's private one removed); the algorithm unit
+  tests moved with the code. Output identical to the baseline for every
+  mode tested. `tests/hmmemit_api.rs`, `examples/hmmemit.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|
