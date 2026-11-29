@@ -3,6 +3,7 @@
 use crate::alphabet::AlphabetType;
 use crate::alphabet::{Alphabet, Dsq, DSQ_IGNORED, DSQ_ILLEGAL};
 use crate::errors::{HmmerError, HmmerResult};
+use crate::output::pad_right;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
@@ -2889,14 +2890,13 @@ pub fn write_stockholm_full(
                 // "%0*d|%-*s" with uniqwidth-1 and field
                 write!(
                     out,
-                    "{:0width$}|{:<field$}",
+                    "{:0width$}|{}",
                     i,
-                    msa.sqname[i],
+                    pad_right(&msa.sqname[i], field),
                     width = uniqwidth - 1,
-                    field = field
                 )
             } else {
-                write!(out, "{:<field$}", msa.sqname[i], field = field)
+                write!(out, "{}", pad_right(&msa.sqname[i], field))
             }
         };
 
@@ -2918,22 +2918,22 @@ pub fn write_stockholm_full(
 
     // GF section
     if let Some(name) = &msa.name {
-        writeln!(out, "#=GF {:<maxgf$} {}", "ID", name)?;
+        writeln!(out, "#=GF {} {}", pad_right("ID", maxgf), name)?;
     }
     if let Some(acc) = &msa.acc {
-        writeln!(out, "#=GF {:<maxgf$} {}", "AC", acc)?;
+        writeln!(out, "#=GF {} {}", pad_right("AC", maxgf), acc)?;
     }
     if let Some(desc) = &msa.desc {
-        writeln!(out, "#=GF {:<maxgf$} {}", "DE", desc)?;
+        writeln!(out, "#=GF {} {}", pad_right("DE", maxgf), desc)?;
     }
     if let Some(au) = &msa.au {
-        writeln!(out, "#=GF {:<maxgf$} {}", "AU", au)?;
+        writeln!(out, "#=GF {} {}", pad_right("AU", maxgf), au)?;
     }
     write_cutoff(out, "GA", msa.ga, maxgf)?;
     write_cutoff(out, "NC", msa.nc, maxgf)?;
     write_cutoff(out, "TC", msa.tc, maxgf)?;
     for (tag, value) in &msa.gf {
-        writeln!(out, "#=GF {:<maxgf$} {}", tag, value)?;
+        writeln!(out, "#=GF {} {}", pad_right(tag, maxgf), value)?;
     }
     writeln!(out)?;
 
@@ -2973,7 +2973,7 @@ pub fn write_stockholm_full(
                 for tok in v.split('\n') {
                     write!(out, "#=GS ")?;
                     write_name(out, i, maxname)?;
-                    writeln!(out, " {:<gslen$} {}", tag, tok)?;
+                    writeln!(out, " {} {}", pad_right(tag, gslen), tok)?;
                 }
             }
         }
@@ -3077,8 +3077,8 @@ fn write_cutoff(
 ) -> std::io::Result<()> {
     if let Some((a, b)) = cut {
         match b {
-            Some(b) => writeln!(out, "#=GF {:<maxgf$} {:.1} {:.1}", tag, a, b),
-            None => writeln!(out, "#=GF {:<maxgf$} {:.1}", tag, a),
+            Some(b) => writeln!(out, "#=GF {} {:.1} {:.1}", pad_right(tag, maxgf), a, b),
+            None => writeln!(out, "#=GF {} {:.1}", pad_right(tag, maxgf), a),
         }
     } else {
         Ok(())
@@ -3105,16 +3105,15 @@ fn write_gr(
     if make_unique {
         write!(
             out,
-            "{:0width$}|{:<field$}",
+            "{:0width$}|{}",
             i,
-            msa.sqname[i],
+            pad_right(&msa.sqname[i], maxname),
             width = uniqwidth - 1,
-            field = maxname
         )?;
     } else {
-        write!(out, "{:<maxname$}", msa.sqname[i])?;
+        write!(out, "{}", pad_right(&msa.sqname[i], maxname))?;
     }
-    write!(out, " {:<tagfield$} ", tag)?;
+    write!(out, " {} ", pad_right(tag, tagfield))?;
     out.write_all(&data[currpos..end])?;
     writeln!(out)
 }
@@ -3142,7 +3141,7 @@ fn write_gc_bytes(
     end: usize,
 ) -> std::io::Result<()> {
     let field = margin - 6;
-    write!(out, "#=GC {:<field$} ", tag)?;
+    write!(out, "#=GC {} ", pad_right(tag, field))?;
     out.write_all(&data[currpos..end])?;
     writeln!(out)
 }
@@ -3248,7 +3247,7 @@ pub fn write_clustal(
         writeln!(out)?;
         for row in rows {
             let seg = &row.aseq.as_bytes()[apos..end];
-            write!(out, "{:<width$} ", row.name, width = maxnamelen)?;
+            write!(out, "{} ", pad_right(row.name, maxnamelen))?;
             out.write_all(seg)?;
             writeln!(out)?;
         }
@@ -3349,7 +3348,7 @@ pub fn write_psiblast(
                 };
                 buf.push(ch);
             }
-            write!(out, "{:<width$}  ", row.name, width = maxnamelen)?;
+            write!(out, "{}  ", pad_right(row.name, maxnamelen))?;
             out.write_all(&buf)?;
             writeln!(out)?;
         }
@@ -3393,12 +3392,12 @@ pub fn write_selex(
             writeln!(out)?;
         }
         if let Some(rf) = rf {
-            write!(out, "{:<width$} ", "#=RF", width = maxnamelen)?;
+            write!(out, "{} ", pad_right("#=RF", maxnamelen))?;
             out.write_all(rf.as_bytes().get(apos..end.min(rf.len())).unwrap_or(&[]))?;
             writeln!(out)?;
         }
         for row in rows {
-            write!(out, "{:<width$} ", row.name, width = maxnamelen)?;
+            write!(out, "{} ", pad_right(row.name, maxnamelen))?;
             out.write_all(&row.aseq.as_bytes()[apos..end])?;
             writeln!(out)?;
         }
@@ -3443,14 +3442,6 @@ pub fn write_phylip(
             })
             .collect()
     };
-    let padded_name = |name: &str| -> Vec<u8> {
-        let mut bytes = name.as_bytes().to_vec();
-        bytes.truncate(namewidth);
-        while bytes.len() < namewidth {
-            bytes.push(b' ');
-        }
-        bytes
-    };
 
     if sequential {
         writeln!(out, " {} {}", rows.len(), alen)?;
@@ -3461,7 +3452,7 @@ pub fn write_phylip(
                 let end = (apos + rpl).min(alen);
                 let seg = rectify(&seq[apos..end]);
                 if apos == 0 {
-                    out.write_all(&padded_name(row.name))?;
+                    crate::output::write_pad_truncated(out, row.name, namewidth, namewidth)?;
                     write!(out, " ")?;
                 }
                 out.write_all(&seg)?;
@@ -3478,7 +3469,7 @@ pub fn write_phylip(
             for row in rows {
                 let seg = rectify(&row.aseq.as_bytes()[apos..end]);
                 if apos == 0 {
-                    out.write_all(&padded_name(row.name))?;
+                    crate::output::write_pad_truncated(out, row.name, namewidth, namewidth)?;
                     write!(out, " ")?;
                 }
                 out.write_all(&seg)?;

@@ -665,8 +665,8 @@ fn write_forward_tail_summary(
         //            name, tailp, mu, lambda, E10, mufix(=mu), E10fix, pmu, plambda, E10p)
         writeln!(
             out,
-            "{:<20}  {} {} {} {} {} {} {} {} {}",
-            hmm_name,
+            "{}  {} {} {} {} {} {} {} {} {}",
+            hmmer_pure_rs::output::pad_right(hmm_name, 20),
             fmt_w8_4(fit.tailp),
             fmt_w8_4(fit.mu),
             fmt_w8_4(fit.lambda),
@@ -713,8 +713,8 @@ fn write_gumbel_summary(
     // the newline (or the optional -a columns) is appended afterward.
     write!(
         out,
-        "{:<20}  {} {} {} {} {} {} {} {} {} {} {}",
-        hmm_name,
+        "{}  {} {} {} {} {} {} {} {} {} {} {}",
+        hmmer_pure_rs::output::pad_right(hmm_name, 20),
         fmt_w8_4(tailp),
         fmt_w8_4(mu),
         fmt_w8_4(lambda),

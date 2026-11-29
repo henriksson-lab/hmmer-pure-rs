@@ -1,5 +1,99 @@
 //! Output formatting utilities to match C printf behavior.
 
+use std::fmt;
+use std::io;
+
+/// A string padded to a byte width, as C's `%-*s` (left-justified) or
+/// `%*s` (right-justified) print it. Build one with [`pad_right`] or
+/// [`pad_left`] and use it as a `{}` argument.
+///
+/// Rust's own `{:<w$}` and `{:>w$}` count characters, so a multibyte UTF-8
+/// name would get fewer pad spaces than C gives it. This type counts bytes.
+/// Width and fill flags on the `{}` itself are ignored.
+#[derive(Debug, Clone, Copy)]
+pub struct BytePad<'a> {
+    s: &'a str,
+    width: usize,
+    left_justify: bool,
+}
+
+/// C `%-*s`: `s` followed by spaces up to `width` bytes. A string already
+/// `width` bytes or longer is printed whole.
+#[inline]
+pub fn pad_right(s: &str, width: usize) -> BytePad<'_> {
+    BytePad {
+        s,
+        width,
+        left_justify: true,
+    }
+}
+
+/// C `%*s`: spaces up to `width` bytes, then `s`. A string already `width`
+/// bytes or longer is printed whole.
+#[inline]
+pub fn pad_left(s: &str, width: usize) -> BytePad<'_> {
+    BytePad {
+        s,
+        width,
+        left_justify: false,
+    }
+}
+
+/// C: none (Rust-only). Writes `n` spaces in chunks.
+fn write_spaces(f: &mut fmt::Formatter<'_>, mut n: usize) -> fmt::Result {
+    const SPACES: &str = "                                                                ";
+    while n > 0 {
+        let k = n.min(SPACES.len());
+        f.write_str(&SPACES[..k])?;
+        n -= k;
+    }
+    Ok(())
+}
+
+impl fmt::Display for BytePad<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let pad = self.width.saturating_sub(self.s.len());
+        if self.left_justify {
+            f.write_str(self.s)?;
+            write_spaces(f, pad)
+        } else {
+            write_spaces(f, pad)?;
+            f.write_str(self.s)
+        }
+    }
+}
+
+/// C `%.*s`: the first `max` bytes of `s`, or all of `s` if it is shorter.
+///
+/// The cut can fall inside a multibyte UTF-8 character; C prints the partial
+/// bytes, and so does writing this slice with [`io::Write::write_all`].
+#[inline]
+pub fn truncate_bytes(s: &str, max: usize) -> &[u8] {
+    let b = s.as_bytes();
+    &b[..b.len().min(max)]
+}
+
+/// C `%-*.*s`: the first `prec` bytes of `s`, then spaces up to `width`
+/// bytes. Writes bytes, so a cut inside a multibyte character comes out as
+/// the same partial bytes C prints.
+pub fn write_pad_truncated<W: io::Write + ?Sized>(
+    out: &mut W,
+    s: &str,
+    width: usize,
+    prec: usize,
+) -> io::Result<()> {
+    let b = truncate_bytes(s, prec);
+    out.write_all(b)?;
+    let mut pad = width.saturating_sub(b.len());
+    const SPACES: &[u8; 64] = &[b' '; 64];
+    while pad > 0 {
+        let k = pad.min(SPACES.len());
+        out.write_all(&SPACES[..k])?;
+        pad -= k;
+    }
+    Ok(())
+}
+
 fn fmt_fixed_width(val: f64, width: usize, precision: usize, zero_pad: bool) -> String {
     c_buf_string(if !val.is_finite() {
         pad_width(fmt_nonfinite(val), width)
@@ -292,6 +386,27 @@ fn is_leap(y: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_padding_counts_bytes_like_c() {
+        // "séq" is 4 bytes, 3 chars: C's %-6s adds 2 spaces, not 3.
+        assert_eq!(format!("[{}]", pad_right("séq", 6)), "[séq  ]");
+        assert_eq!(format!("[{}]", pad_left("séq", 6)), "[  séq]");
+        assert_eq!(format!("[{}]", pad_right("séquence", 3)), "[séquence]");
+        assert_eq!(
+            format!("[{}]", pad_left("", 70)),
+            format!("[{}]", " ".repeat(70))
+        );
+    }
+
+    #[test]
+    fn byte_truncation_can_split_a_character() {
+        assert_eq!(truncate_bytes("aβc", 2), b"a\xce");
+        assert_eq!(truncate_bytes("aβc", 9), "aβc".as_bytes());
+        let mut out = Vec::new();
+        write_pad_truncated(&mut out, "aβc", 4, 2).unwrap();
+        assert_eq!(out, b"a\xce  ");
+    }
 
     #[test]
     fn test_fmt_evalue() {

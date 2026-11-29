@@ -6,7 +6,7 @@
 
 use std::io::Write;
 
-use crate::output::{fmt_bias, fmt_score, fmt_width5_1};
+use crate::output::{fmt_bias, fmt_score, fmt_width5_1, pad_right};
 use crate::tophits::TopHits;
 use crate::util::cmath::c_exp_f64;
 
@@ -70,9 +70,9 @@ pub(crate) fn write_hmmscan_score_table<W: Write + ?Sized>(
         let dom_evalue = best_dom.map(|d| z * c_exp_f64(d.lnp)).unwrap_or(evalue);
         let dom_score = best_dom.map(|d| d.bitscore).unwrap_or(hit.score);
         let dom_bias = best_dom.map(|d| d.dombias).unwrap_or(hit.bias);
-        writeln!(
+        write!(
             out,
-            "  {} {} {}  {} {} {}  {} {:2}  {:<model_namew$}  {}",
+            "  {} {} {}  {} {} {}  {} {:2}  {}  ",
             crate::output::fmt_evalue(evalue),
             crate::output::fmt_score(hit.score),
             crate::output::fmt_bias(hit.bias),
@@ -81,9 +81,10 @@ pub(crate) fn write_hmmscan_score_table<W: Write + ?Sized>(
             crate::output::fmt_bias(dom_bias),
             fmt_width5_1(hit.nexpected as f64),
             hit.nreported,
-            shown_hit_name(hit, prefer_acc),
-            truncate_for_textw(&hit.desc, descw),
+            pad_right(shown_hit_name(hit, prefer_acc), model_namew),
         )?;
+        out.write_all(truncate_for_textw(&hit.desc, descw))?;
+        out.write_all(b"\n")?;
     }
 
     if !any_reported {
@@ -131,7 +132,7 @@ pub(crate) fn write_hmmscan_domain_annotation(
             continue;
         }
 
-        writeln!(out, ">> {}  {}", shown_hit_name(hit, prefer_acc), hit.desc)?;
+        write_domain_hit_title(out, shown_hit_name(hit, prefer_acc), &hit.desc, textw)?;
         if hit.nreported == 0 {
             writeln!(
                 out,
@@ -239,6 +240,25 @@ pub(crate) fn write_hmmscan_domain_annotation(
     Ok(())
 }
 
+/// C: the `>> name  desc` line of p7_tophits_Domains (hmmer/src/p7_tophits.c).
+/// With a line width, the description is cut to `max(32, textw - len(name) - 5)`
+/// bytes (`%-.*s`).
+pub(crate) fn write_domain_hit_title<W: Write + ?Sized>(
+    out: &mut W,
+    showname: &str,
+    desc: &str,
+    textw: usize,
+) -> std::io::Result<()> {
+    let descw = if textw > 0 {
+        textw.saturating_sub(showname.len() + 5).max(32)
+    } else {
+        0
+    };
+    write!(out, ">> {showname}  ")?;
+    out.write_all(truncate_for_textw(desc, descw))?;
+    out.write_all(b"\n")
+}
+
 pub(crate) fn write_nhmmscan_stdout_hits(
     out: &mut dyn Write,
     th: &TopHits,
@@ -250,14 +270,45 @@ pub(crate) fn write_nhmmscan_stdout_hits(
 ) -> std::io::Result<()> {
     use crate::tophits::{P7_IS_INCLUDED, P7_IS_REPORTED};
 
+    // C p7_tophits_Targets, long_targets branch: name and position columns
+    // sized over all hits (GetMaxNameLength / GetMaxShownLength,
+    // GetMaxPositionLength), descriptions cut to descw bytes.
+    let namew = th
+        .hits
+        .iter()
+        .map(|hit| shown_hit_name(hit, prefer_acc).len())
+        .max()
+        .unwrap_or(0)
+        .max(8);
+    let posw = th
+        .hits
+        .iter()
+        .filter_map(|hit| hit.dcl.first())
+        .filter(|d| d.iali > 0)
+        .map(|d| d.iali.to_string().len().max(d.jali.to_string().len()))
+        .max()
+        .unwrap_or(0)
+        .max(6);
+    let descw = if textw > 0 {
+        textw.saturating_sub(namew + 2 * posw + 32).max(32)
+    } else {
+        0
+    };
+
     writeln!(out, "Scores for complete hit:")?;
     writeln!(
         out,
-        "    E-value  score  bias  Model     start    end  Description"
+        "    E-value  score  bias  {} {:>posw$} {:>posw$}  Description",
+        pad_right("Model", namew),
+        "start",
+        "end"
     )?;
     writeln!(
         out,
-        "    ------- ------ -----  --------  -----  -----  -----------"
+        "    ------- ------ -----  {} {:>posw$} {:>posw$}  -----------",
+        pad_right("--------", namew),
+        "-----",
+        "-----"
     )?;
 
     let mut have_printed_incthresh = false;
@@ -276,17 +327,18 @@ pub(crate) fn write_nhmmscan_stdout_hits(
             .iter()
             .max_by(|a, b| a.bitscore.total_cmp(&b.bitscore));
         let (start, end) = best_dom.map(|d| (d.iali, d.jali)).unwrap_or((0, 0));
-        writeln!(
+        write!(
             out,
-            "  {:>9} {} {}  {:<8} {:>6} {:>6} {}",
+            "  {:>9} {} {}  {} {:>posw$} {:>posw$} ",
             crate::output::fmt_evalue(z * c_exp_f64(hit.lnp)),
             fmt_score(hit.score),
             fmt_bias(hit.bias),
-            shown_hit_name(hit, prefer_acc),
+            pad_right(shown_hit_name(hit, prefer_acc), namew),
             start,
             end,
-            if hit.desc.is_empty() { "" } else { &hit.desc },
         )?;
+        out.write_all(truncate_for_textw(&hit.desc, descw))?;
+        out.write_all(b"\n")?;
     }
 
     if !any_reported {
@@ -315,12 +367,7 @@ pub(crate) fn write_nhmmscan_stdout_hits(
         if hit.flags & P7_IS_REPORTED == 0 {
             continue;
         }
-        writeln!(
-            out,
-            ">> {}  {}",
-            shown_hit_name(hit, prefer_acc),
-            if hit.desc.is_empty() { "" } else { &hit.desc }
-        )?;
+        write_domain_hit_title(out, shown_hit_name(hit, prefer_acc), &hit.desc, textw)?;
         if hit.nreported == 0 {
             writeln!(
                 out,

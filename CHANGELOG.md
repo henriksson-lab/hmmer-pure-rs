@@ -92,6 +92,21 @@ Also new:
 
 ### Behaviour changes (C-parity fixes)
 
+**All text output**
+
+- **Byte-width columns.** Names, accessions and descriptions are padded and
+  cut by bytes, as C's `printf` does, not by characters. Non-ASCII (UTF-8)
+  names now line up exactly as in C in reports, `--tblout`, `--domtblout`,
+  `--pfamtblout`, `--dfamtblout`, alignment blocks, `-A` and `hmmalign`
+  alignments, `hmmstat`, the `hmmbuild` summary and `hmmsim`. Where C cuts a
+  description inside a multibyte character, the same partial bytes are
+  written. New helpers `output::pad_left`, `output::pad_right`,
+  `output::truncate_bytes` and `output::write_pad_truncated` do this.
+- **Long descriptions are cut like C** on the `>>` lines of hmmscan and
+  nhmmscan and in the nhmmer and nhmmscan hit lists (they were printed
+  whole). nhmmscan's hit list now sizes its name and position columns as C
+  does instead of using fixed widths.
+
 **nhmmer**
 
 - **Long-target windows.** nhmmer now reads long targets in C's windows:

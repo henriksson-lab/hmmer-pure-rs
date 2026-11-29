@@ -6,6 +6,7 @@
 use std::io::Write;
 
 use crate::msa::Msa;
+use crate::output::pad_right;
 
 #[allow(unused_imports)]
 use super::*;
@@ -141,7 +142,7 @@ pub(crate) fn write_stockholm_msa_inner(
     if !msa.sqacc.iter().all(|acc| acc.is_empty()) {
         for (name, acc) in msa.sqname.iter().zip(msa.sqacc.iter()) {
             if !acc.is_empty() {
-                writeln!(out, "#=GS {:<maxname$} AC {}", name, acc)?;
+                writeln!(out, "#=GS {} AC {}", pad_right(name, maxname), acc)?;
             }
         }
         writeln!(out)?;
@@ -149,7 +150,7 @@ pub(crate) fn write_stockholm_msa_inner(
     if !msa.sqdesc.iter().all(|desc| desc.is_empty()) {
         for (name, desc) in msa.sqname.iter().zip(msa.sqdesc.iter()) {
             if !desc.is_empty() {
-                writeln!(out, "#=GS {:<maxname$} DE {}", name, desc)?;
+                writeln!(out, "#=GS {} DE {}", pad_right(name, maxname), desc)?;
             }
         }
         writeln!(out)?;
@@ -182,11 +183,16 @@ pub(crate) fn write_stockholm_msa_inner(
                 std::borrow::Cow::Borrowed(columns(row, pos, end))
             };
             // Alignment text is written as bytes: Easel writes it unchanged.
-            write!(out, "{:<width$} ", name, width = margin - 1)?;
+            write!(out, "{} ", pad_right(name, margin - 1))?;
             out.write_all(&rendered)?;
             out.write_all(b"\n")?;
             if let Some(pp) = pp {
-                write!(out, "#=GR {:<maxname$} {:<gr_tag_width$} ", name, "PP")?;
+                write!(
+                    out,
+                    "#=GR {} {:<gr_tag_width$} ",
+                    pad_right(name, maxname),
+                    "PP"
+                )?;
                 out.write_all(columns(pp, pos, end))?;
                 out.write_all(b"\n")?;
             }

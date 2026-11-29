@@ -8,7 +8,9 @@
 
 use std::io::Write;
 
-use crate::output::{fmt_bias, fmt_fixed1, fmt_fixed2, fmt_score, fmt_width5_1};
+use crate::output::{
+    fmt_bias, fmt_fixed1, fmt_fixed2, fmt_score, fmt_width5_1, pad_right, truncate_bytes,
+};
 use crate::pipeline::Pipeline;
 use crate::tophits::{Domain, Hit, TopHits};
 use crate::util::cmath::c_exp_f64;
@@ -130,11 +132,11 @@ pub fn write_tblout<W: Write>(
 
         writeln!(
             f,
-            "{:<tnamew$} {:<taccw$} {:<qnamew$} {:<qaccw$} {} {} {} {} {} {} {:>5} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} {}",
-            hit.name,
-            if hit.acc.is_empty() { "-" } else { &hit.acc },
-            qname,
-            qacc_s,
+            "{} {} {} {} {} {} {} {} {} {} {:>5} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} {:>3} {}",
+            pad_right(&hit.name, tnamew),
+            pad_right(if hit.acc.is_empty() { "-" } else { &hit.acc }, taccw),
+            pad_right(qname, qnamew),
+            pad_right(qacc_s, qaccw),
             crate::output::fmt_evalue(evalue),
             crate::output::fmt_score(hit.score),
             crate::output::fmt_bias(hit.bias),
@@ -244,7 +246,6 @@ pub fn write_standard_stdout_tables<W: Write>(
             .unwrap_or(evalue);
         let dom_score = best_dom.map(|d| d.bitscore).unwrap_or(hit.score);
         let dom_bias = best_dom.map(|d| d.dombias).unwrap_or(hit.bias);
-        let desc = truncate_for_textw(&hit.desc, target_descw);
         let status = if show_hit_status
             && hit.flags & crate::tophits::P7_IS_INCLUDED != 0
             && hit.flags & crate::tophits::P7_IS_NEW != 0
@@ -256,9 +257,9 @@ pub fn write_standard_stdout_tables<W: Write>(
             ' '
         };
 
-        writeln!(
+        write!(
             out,
-            "{} {} {} {}  {} {} {}  {} {:2}  {:<target_namew$}  {}",
+            "{} {} {} {}  {} {} {}  {} {:2}  {}  ",
             status,
             crate::output::fmt_evalue(evalue),
             fmt_score(hit.score),
@@ -268,9 +269,10 @@ pub fn write_standard_stdout_tables<W: Write>(
             fmt_bias(dom_bias),
             fmt_width5_1(hit.nexpected as f64),
             hit.nreported,
-            shown_hit_name(hit, show_acc),
-            desc,
+            pad_right(shown_hit_name(hit, show_acc), target_namew),
         )?;
+        out.write_all(truncate_for_textw(&hit.desc, target_descw))?;
+        out.write_all(b"\n")?;
     }
 
     if !any_reported {
@@ -300,15 +302,7 @@ pub fn write_standard_stdout_tables<W: Write>(
             continue;
         }
 
-        let domain_descw = if textw > 0 {
-            textw
-                .saturating_sub(shown_hit_name(hit, show_acc).len() + 5)
-                .max(32)
-        } else {
-            0
-        };
-        let desc = truncate_for_textw(&hit.desc, domain_descw);
-        writeln!(out, ">> {}  {}", shown_hit_name(hit, show_acc), desc)?;
+        write_domain_hit_title(out, shown_hit_name(hit, show_acc), &hit.desc, textw)?;
 
         if hit.nreported == 0 {
             writeln!(
@@ -561,12 +555,12 @@ pub fn write_domtblout<W: Write>(
 
             writeln!(
             f,
-                "{:<tnamew$} {:<taccw$} {:>5} {:<qnamew$} {:<qaccw$} {:>5} {} {} {} {:>3} {:>3} {} {} {} {} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {} {}",
-                hit.name,
-                if hit.acc.is_empty() { "-" } else { &hit.acc },
+                "{} {} {:>5} {} {} {:>5} {} {} {} {:>3} {:>3} {} {} {} {} {:>5} {:>5} {:>5} {:>5} {:>5} {:>5} {} {}",
+                pad_right(&hit.name, tnamew),
+                pad_right(if hit.acc.is_empty() { "-" } else { &hit.acc }, taccw),
                 hit.n,
-                qname,
-                qacc_s,
+                pad_right(qname, qnamew),
+                pad_right(qacc_s, qaccw),
                 qlen,
                 crate::output::fmt_evalue(evalue),
                 crate::output::fmt_score(hit.score),
@@ -642,8 +636,8 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         let evalue = evalue_from_lnp(z, hit.lnp);
         writeln!(
             f,
-            "{:<tnamew$}  {} {:>9} {:>3} {:>5} {}    {}",
-            hit.name,
+            "{}  {} {:>9} {:>3} {:>5} {}    {}",
+            pad_right(&hit.name, tnamew),
             crate::output::fmt_score(hit.score),
             crate::output::fmt_evalue(evalue),
             hit.ndom,
@@ -721,8 +715,8 @@ pub(crate) fn write_pfamtblout_with_pipeline<W: Write>(
         };
         writeln!(
             f,
-            "{:<tnamew$}  {} {:>9} {:>5} {} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6}     {}",
-            hit.name,
+            "{}  {} {:>9} {:>5} {} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6}     {}",
+            pad_right(&hit.name, tnamew),
             crate::output::fmt_score(dom.bitscore),
             crate::output::fmt_evalue(i_evalue),
             ndom_reported,
@@ -792,11 +786,14 @@ pub(crate) fn shown_hit_name(hit: &Hit, show_acc: bool) -> &str {
     }
 }
 
-pub(crate) fn truncate_for_textw(s: &str, width: usize) -> String {
+/// C `%-.*s` with the report's description width, where 0 means unlimited
+/// (the `textw == 0` branch prints `%s`). Cuts by bytes, as C does, so the
+/// result can end inside a multibyte character; write it as bytes.
+pub(crate) fn truncate_for_textw(s: &str, width: usize) -> &[u8] {
     if width == 0 {
-        return s.to_string();
+        return s.as_bytes();
     }
-    s.chars().take(width).collect()
+    truncate_bytes(s, width)
 }
 
 pub(crate) fn compare_pfamtblout_domain_pseudo_hits(

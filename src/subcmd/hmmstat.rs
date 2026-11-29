@@ -120,10 +120,10 @@ fn write_stat_row<W: Write>(
 ) {
     writeln!(
         out,
-        "{:<6} {:<20} {:<12} {:>8} {} {:>6} {} {} {} {}",
+        "{:<6} {} {} {:>8} {} {:>6} {} {} {} {}",
         idx,
-        name,
-        acc,
+        hmmer_pure_rs::output::pad_right(name, 20),
+        hmmer_pure_rs::output::pad_right(acc, 12),
         nseq,
         hmmer_pure_rs::output::fmt_width8_2(eff_nseq as f64),
         m,

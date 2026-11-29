@@ -133,12 +133,11 @@ pub fn print_alidisplay_blocks_acc(
             let chunk = columns(&model_chars, pos, end);
             writeln!(
                 out,
-                "  {:>nw$} {:>cw$} {} {:<cw$}",
-                hmm_name,
+                "  {} {:>cw$} {} {:<cw$}",
+                crate::output::pad_left(hmm_name, namewidth),
                 k1,
                 chunk,
                 k2,
-                nw = namewidth,
                 cw = coordwidth
             )?;
         }
@@ -150,24 +149,22 @@ pub fn print_alidisplay_blocks_acc(
             let chunk = columns(&aseq_chars, pos, end);
             writeln!(
                 out,
-                "  {:>nw$} {:>cw$} {} {:<cw$}",
-                seq_name,
+                "  {} {:>cw$} {} {:<cw$}",
+                crate::output::pad_left(seq_name, namewidth),
                 i1,
                 chunk,
                 i2,
-                nw = namewidth,
                 cw = coordwidth
             )?;
         } else {
             let chunk = columns(&aseq_chars, pos, end);
             writeln!(
                 out,
-                "  {:>nw$} {:>cw$} {} {:>cw$}",
-                seq_name,
+                "  {} {:>cw$} {} {:>cw$}",
+                crate::output::pad_left(seq_name, namewidth),
                 "-",
                 chunk,
                 "-",
-                nw = namewidth,
                 cw = coordwidth
             )?;
         }

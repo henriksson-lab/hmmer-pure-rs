@@ -164,11 +164,11 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
         //   "%-*s %-*s %-*s %-*s %7d %7d %*PRId64 x5 %6s %9.2g %6.1f %5.1f  %s"
         writeln!(
             f,
-            "{tname:<namew$} {tacc:<taccw$} {qn:<qw$} {qacc:<qaccw$} {hf:>7} {ht:>7} {af:>posw$} {at:>posw$} {ef:>posw$} {et:>posw$} {sl:>posw$} {strand} {ev:>9} {sc} {bi}  {desc}",
-            tname = hit.name,
-            tacc = acc_display,
-            qn = qname,
-            qacc = qacc_display,
+            "{tname} {tacc} {qn} {qacc} {hf:>7} {ht:>7} {af:>posw$} {at:>posw$} {ef:>posw$} {et:>posw$} {sl:>posw$} {strand} {ev:>9} {sc} {bi}  {desc}",
+            tname = crate::output::pad_right(&hit.name, namew),
+            tacc = crate::output::pad_right(acc_display, taccw),
+            qn = crate::output::pad_right(qname, qw),
+            qacc = crate::output::pad_right(qacc_display, qaccw),
             hf = hmmfrom,
             ht = hmm_to,
             af = alifrom,
@@ -181,10 +181,6 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
             sc = crate::output::fmt_score(hit.score),
             bi = crate::output::fmt_bias(best.dombias),
             desc = desc_display,
-            namew = namew,
-            qw = qw,
-            taccw = taccw,
-            qaccw = qaccw,
             posw = posw,
         )
         ?;
@@ -310,10 +306,10 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
         };
         writeln!(
             f,
-            "{:<tnamew$}  {:<taccw$} {:<qnamew$} {} {:>9} {} {:>7} {:>7} {} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   {}",
-            hit.name,
-            acc,
-            qname,
+            "{}  {} {} {} {:>9} {} {:>7} {:>7} {} {:>posw$} {:>posw$} {:>posw$} {:>posw$} {:>posw$}   {}",
+            crate::output::pad_right(&hit.name, tnamew),
+            crate::output::pad_right(acc, taccw),
+            crate::output::pad_right(qname, qnamew),
             crate::output::fmt_score(hit.score),
             fmt_evalue(evalue_scale * c_exp_f64(hit.lnp)),
             crate::output::fmt_bias(dom.dombias),
@@ -488,6 +484,12 @@ pub(crate) fn write_nhmmer_hits_report<W: std::io::Write + ?Sized>(
         .max()
         .unwrap_or(6)
         .max(6);
+    // C: descw = ESL_MAX(32, textw - namew - 2*posw - 32), 0 = unlimited.
+    let descw = if linewidth > 0 {
+        linewidth.saturating_sub(namew + 2 * posw + 32).max(32)
+    } else {
+        0
+    };
 
     writeln!(out, "Scores for complete hits:")?;
     writeln!(
@@ -532,23 +534,26 @@ pub(crate) fn write_nhmmer_hits_report<W: std::io::Write + ?Sized>(
         let dom_bias_bits = best_dom.map(|d| d.dombias).unwrap_or(hit.bias);
         // Match C's "%c %9.2g %6.1f %5.1f  %-*s %*ld %*ld" — newness,
         // then E-value in %g format.
-        writeln!(
+        write!(
             out,
-            "  {} {} {}  {:<namew$} {:>posw$} {:>posw$} {}",
+            "  {} {} {}  {} {:>posw$} {:>posw$} ",
             fmt_evalue(c_exp_f64(hit.lnp)),
             crate::output::fmt_score(hit.score),
             crate::output::fmt_bias(dom_bias_bits),
-            if show_acc && !hit.acc.is_empty() {
-                &hit.acc
-            } else {
-                &hit.name
-            },
+            crate::output::pad_right(
+                if show_acc && !hit.acc.is_empty() {
+                    &hit.acc
+                } else {
+                    &hit.name
+                },
+                namew
+            ),
             iali,
             jali,
-            if hit.desc.is_empty() { "" } else { &hit.desc },
-            namew = namew,
             posw = posw,
         )?;
+        out.write_all(super::truncate_for_textw(&hit.desc, descw))?;
+        out.write_all(b"\n")?;
     }
 
     if th.nreported == 0 {
@@ -587,15 +592,15 @@ pub(crate) fn write_nhmmer_hits_report<W: std::io::Write + ?Sized>(
         if hit.flags & crate::tophits::P7_IS_REPORTED == 0 {
             continue;
         }
-        writeln!(
+        super::write_domain_hit_title(
             out,
-            ">> {}  {}",
             if show_acc && !hit.acc.is_empty() {
                 &hit.acc
             } else {
                 &hit.name
             },
-            if hit.desc.is_empty() { "" } else { &hit.desc }
+            &hit.desc,
+            linewidth,
         )?;
         if hit.nreported == 0 {
             writeln!(

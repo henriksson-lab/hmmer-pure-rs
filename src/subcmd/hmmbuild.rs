@@ -953,9 +953,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         if abc.abc_type == AlphabetType::Amino {
             writeln!(
                 summary,
-                "{:<5} {:<20} {:>5} {:>5} {:>5} {} {} {}",
+                "{:<5} {} {:>5} {:>5} {:>5} {} {} {}",
                 idx + 1,
-                table_name,
+                hmmer_pure_rs::output::pad_right(table_name, 20),
                 alignment.nseq,
                 alignment.alen,
                 hmm.m,
@@ -967,9 +967,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         } else {
             writeln!(
                 summary,
-                "{:<5} {:<20} {:>5} {:>5} {:>5} {:>5} {} {} {}",
+                "{:<5} {} {:>5} {:>5} {:>5} {:>5} {} {} {}",
                 idx + 1,
-                table_name,
+                hmmer_pure_rs::output::pad_right(table_name, 20),
                 alignment.nseq,
                 alignment.alen,
                 hmm.m,
