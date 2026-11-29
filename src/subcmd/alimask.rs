@@ -193,7 +193,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }
     if args.msafile == std::path::Path::new("-") && args.informat.is_none() {
-        println!("Must specify --informat to read <alifile> from stdin ('-')");
+        crate::subcmd::outln!("Must specify --informat to read <alifile> from stdin ('-')");
         std::process::exit(1);
     }
     if let Some(ref informat) = args.informat {
@@ -424,7 +424,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         } else {
             200
         };
-        msa::write_stockholm_full(&mut out, &full, cpl, Some(write_abc)).unwrap();
+        msa::write_stockholm_full(&mut out, &full, cpl, Some(write_abc))
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     std::process::ExitCode::SUCCESS
@@ -676,7 +677,7 @@ fn write_model_to_alignment_map(
     ranges: &[(usize, usize)],
     model_to_ali: &[usize],
 ) -> Result<(), String> {
-    println!("model coordinates     alignment coordinates");
+    crate::subcmd::outln!("model coordinates     alignment coordinates");
     for &(start, end) in ranges {
         if start == 0 {
             return Err(
@@ -690,7 +691,7 @@ fn write_model_to_alignment_map(
                 model_to_ali.len()
             ));
         }
-        println!(
+        crate::subcmd::outln!(
             "{:8}..{:<8} -> {:8}..{:<8}",
             start,
             end,
@@ -706,7 +707,7 @@ fn write_alignment_to_model_map(
     model_to_ali: &[usize],
     alen: usize,
 ) -> Result<(), String> {
-    println!("alignment coordinates     model coordinates");
+    crate::subcmd::outln!("alignment coordinates     model coordinates");
     for &(start, end) in ranges {
         if start == 0 {
             return Err(
@@ -722,12 +723,15 @@ fn write_alignment_to_model_map(
         let Some(((ali_first, ali_last), (model_first, model_last))) =
             mask::alignment_range_to_model((start, end), model_to_ali)
         else {
-            println!("   {:8}..{:<8} ->       -..-  (no map)", start, end);
+            crate::subcmd::outln!("   {:8}..{:<8} ->       -..-  (no map)", start, end);
             continue;
         };
-        println!(
+        crate::subcmd::outln!(
             "   {:8}..{:<8} -> {:8}..{:<8}",
-            ali_first, ali_last, model_first, model_last
+            ali_first,
+            ali_last,
+            model_first,
+            model_last
         );
     }
     Ok(())

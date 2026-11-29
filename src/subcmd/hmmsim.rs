@@ -332,7 +332,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     };
     if args.verbose {
         for bits in &scores {
-            writeln!(out, "{:.3}", bits).unwrap();
+            writeln!(out, "{:.3}", bits).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
 
@@ -340,7 +340,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     match score_mode {
         ScoreMode::Forward => {
             write_forward_tail_summary(&args, &mut out, &hmm.name, model_params, &histogram)
-                .unwrap();
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         ScoreMode::Viterbi | ScoreMode::Hybrid | ScoreMode::Msv => {
             let alilens_opt = if args.alignment_stats {
@@ -349,7 +349,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
                 None
             };
             write_gumbel_summary(&mut out, &hmm.name, model_params, &histogram, alilens_opt)
-                .unwrap();
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
 

@@ -38,6 +38,30 @@ pub mod nhmmer;
 pub mod nhmmscan;
 pub mod phmmer;
 
+/// `println!` that reports a failed write to stdout (a full disk, a closed
+/// pipe) with [`exit_on_write_error`] instead of panicking.
+macro_rules! outln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout(), $($arg)*) {
+            $crate::subcmd::exit_on_write_error(e);
+        }
+    }};
+}
+pub(crate) use outln;
+
+/// `print!` that reports a failed write to stdout with
+/// [`exit_on_write_error`] instead of panicking.
+macro_rules! outp {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = write!(std::io::stdout(), $($arg)*) {
+            $crate::subcmd::exit_on_write_error(e);
+        }
+    }};
+}
+pub(crate) use outp;
+
 /// Report a failed write to an output file or stream and exit, as C's
 /// `ESL_EXCEPTION_SYS(eslEWRITE, "write failed")` does.
 pub(crate) fn exit_on_write_error(e: std::io::Error) -> ! {

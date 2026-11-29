@@ -424,7 +424,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
     }
     if args.msafile == std::path::Path::new("-") && args.informat.is_none() {
-        println!("Must specify --informat to read <alifile> from stdin ('-')");
+        crate::subcmd::outln!("Must specify --informat to read <alifile> from stdin ('-')");
         std::process::exit(1);
     }
     if let Some(ref informat) = args.informat {
@@ -530,37 +530,39 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         summary,
         "# hmmbuild :: profile HMM construction from multiple sequence alignments"
     )
-    .unwrap();
-    writeln!(summary, "# HMMER 3.4 (Aug 2023); http://hmmer.org/").unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(summary, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         summary,
         "# Copyright (C) 2023 Howard Hughes Medical Institute."
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         summary,
         "# Freely distributed under the BSD open source license."
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         summary,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         summary,
         "# input alignment file:             {}",
         args.msafile.display()
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         summary,
         "# output HMM file:                  {}",
         args.hmmfile.display()
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if let Some(ref name) = args.name {
-        writeln!(summary, "# name (the single) HMM:            {name}").unwrap();
+        writeln!(summary, "# name (the single) HMM:            {name}")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.summary_out {
         writeln!(
@@ -568,7 +570,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# output directed to file:          {}",
             path.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.msa_out {
         writeln!(
@@ -576,23 +578,26 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# processed alignment resaved to:   {}",
             path.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.amino {
-        writeln!(summary, "# input alignment is asserted as:   protein").unwrap();
+        writeln!(summary, "# input alignment is asserted as:   protein")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.dna {
-        writeln!(summary, "# input alignment is asserted as:   DNA").unwrap();
+        writeln!(summary, "# input alignment is asserted as:   DNA")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.rna {
-        writeln!(summary, "# input alignment is asserted as:   RNA").unwrap();
+        writeln!(summary, "# input alignment is asserted as:   RNA")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.hand {
         writeln!(
             summary,
             "# model architecture construction:  hand-specified by RF annotation"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.symfrac != 0.5 {
         writeln!(
@@ -600,7 +605,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# sym fraction for model structure: {}",
             fmt_fixed3(args.symfrac as f64)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.fragthresh != 0.5 {
         writeln!(
@@ -608,21 +613,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# seq called frag if L <= x*alen:  {}",
             fmt_fixed3(args.fragthresh as f64)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.singlemx {
         writeln!(
             summary,
             "# single sequence builder:          substitution matrix"
         )
-        .unwrap();
-        writeln!(summary, "# use score matrix for 1-seq MSAs:  on").unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        writeln!(summary, "# use score matrix for 1-seq MSAs:  on")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         writeln!(
             summary,
             "# substitution score matrix:        {}",
             singlemx_matrix_label
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if popen_was_requested {
         writeln!(
@@ -630,7 +636,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# gap open probability:             {:.6}",
             args.popen
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if pextend_was_requested {
         writeln!(
@@ -638,19 +644,23 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# gap extend probability:           {:.6}",
             args.pextend
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wnone {
-        writeln!(summary, "# relative weighting scheme:        none").unwrap();
+        writeln!(summary, "# relative weighting scheme:        none")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wgsc {
-        writeln!(summary, "# relative weighting scheme:        G/S/C").unwrap();
+        writeln!(summary, "# relative weighting scheme:        G/S/C")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wblosum {
-        writeln!(summary, "# relative weighting scheme:        BLOSUM filter").unwrap();
+        writeln!(summary, "# relative weighting scheme:        BLOSUM filter")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wgiven {
-        writeln!(summary, "# relative weighting scheme:        given").unwrap();
+        writeln!(summary, "# relative weighting scheme:        given")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wblosum {
         writeln!(
@@ -658,24 +668,25 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# frac id cutoff for BLOSUM wgts:   {:.6}",
             args.wid
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.enone {
-        writeln!(summary, "# effective seq number scheme:      none").unwrap();
+        writeln!(summary, "# effective seq number scheme:      none")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.eentexp {
         writeln!(
             summary,
             "# effective seq number scheme:      entropy weighting using exponent-based scaling"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.eclust {
         writeln!(
             summary,
             "# effective seq number scheme:      single linkage clusters"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(eset) = args.eset {
         writeln!(
@@ -683,7 +694,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# effective seq number:             set to {:.6}",
             eset
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.eclust {
         writeln!(
@@ -691,13 +702,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# frac id cutoff for --eclust:      {:.6}",
             args.eid
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.pnone {
-        writeln!(summary, "# prior scheme:                     none").unwrap();
+        writeln!(summary, "# prior scheme:                     none")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.plaplace {
-        writeln!(summary, "# prior scheme:                     Laplace").unwrap();
+        writeln!(summary, "# prior scheme:                     Laplace")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ere) = args.ere {
         writeln!(
@@ -705,7 +718,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# minimum rel entropy target:       {:.6} bits",
             ere
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.esigma != 45.0 {
         writeln!(
@@ -713,7 +726,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# entropy target sigma parameter:   {:.6} bits",
             args.esigma
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if seed_was_requested {
         if args.seed == 0 {
@@ -721,31 +734,39 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 summary,
                 "# random number seed:               one-time arbitrary"
             )
-            .unwrap();
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         } else {
-            writeln!(summary, "# random number seed set to:        {}", args.seed).unwrap();
+            writeln!(summary, "# random number seed set to:        {}", args.seed)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
     if cpu_was_requested {
-        writeln!(summary, "# number of worker threads:         {}", args.cpu).unwrap();
+        writeln!(summary, "# number of worker threads:         {}", args.cpu)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if em_l_was_requested {
-        writeln!(summary, "# seq length for MSV Gumbel mu fit: {}", args.em_l).unwrap();
+        writeln!(summary, "# seq length for MSV Gumbel mu fit: {}", args.em_l)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if em_n_was_requested {
-        writeln!(summary, "# seq number for MSV Gumbel mu fit: {}", args.em_n).unwrap();
+        writeln!(summary, "# seq number for MSV Gumbel mu fit: {}", args.em_n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ev_l_was_requested {
-        writeln!(summary, "# seq length for Vit Gumbel mu fit: {}", args.ev_l).unwrap();
+        writeln!(summary, "# seq length for Vit Gumbel mu fit: {}", args.ev_l)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ev_n_was_requested {
-        writeln!(summary, "# seq number for Vit Gumbel mu fit: {}", args.ev_n).unwrap();
+        writeln!(summary, "# seq number for Vit Gumbel mu fit: {}", args.ev_n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ef_l_was_requested {
-        writeln!(summary, "# seq length for Fwd exp tau fit:   {}", args.ef_l).unwrap();
+        writeln!(summary, "# seq length for Fwd exp tau fit:   {}", args.ef_l)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ef_n_was_requested {
-        writeln!(summary, "# seq number for Fwd exp tau fit:   {}", args.ef_n).unwrap();
+        writeln!(summary, "# seq number for Fwd exp tau fit:   {}", args.ef_n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if eft_was_requested {
         writeln!(
@@ -753,7 +774,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# tail mass for Fwd exp tau fit:    {:.6}",
             args.eft
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(max_insert_len) = args.max_insert_len {
         writeln!(
@@ -761,7 +782,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# max insert length:                {}",
             max_insert_len
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(w_beta) = args.w_beta {
         writeln!(
@@ -769,39 +790,40 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# window length tail mass:          {} bits",
             w_beta
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(w_length) = args.w_length {
-        writeln!(summary, "# window length :                   {}", w_length).unwrap();
+        writeln!(summary, "# window length :                   {}", w_length)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(
         summary,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
-    writeln!(summary).unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(summary).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if abc.abc_type == AlphabetType::Amino {
         writeln!(
             summary,
             "# idx name                  nseq  alen  mlen eff_nseq re/pos description"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         writeln!(
             summary,
             "#---- -------------------- ----- ----- ----- -------- ------ -----------"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     } else {
         writeln!(
             summary,
             "# idx name                  nseq  alen  mlen     W eff_nseq re/pos description"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         writeln!(
             summary,
             "#---- -------------------- ----- ----- ----- ----- -------- ------ -----------"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     let mut msa_out = args.msa_out.as_ref().map(|p| {
@@ -934,7 +956,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 fmt_width6_3(rel_entropy as f64),
                 description,
             )
-            .unwrap();
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         } else {
             writeln!(
                 summary,
@@ -949,7 +971,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 fmt_width6_3(rel_entropy as f64),
                 description,
             )
-            .unwrap();
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
 
         hmmfile::write_hmm(&mut out_file, &hmm).unwrap_or_else(|e| {
@@ -957,7 +979,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             std::process::exit(1);
         });
     }
-    writeln!(summary).unwrap();
+    writeln!(summary).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     std::process::ExitCode::SUCCESS
 }

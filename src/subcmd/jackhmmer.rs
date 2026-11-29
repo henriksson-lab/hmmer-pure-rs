@@ -475,31 +475,45 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let pipeline_opts = pipeline_options(&args);
     // Filter thresholds as the pipeline applies them, for the statistics block.
     if args.cut_ga {
-        println!("Failed to parse command line: jackhmmer does not accept a --cut-ga option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --cut-ga option"
+        );
         std::process::exit(1);
     }
     if args.cut_nc {
-        println!("Failed to parse command line: jackhmmer does not accept a --cut-nc option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --cut-nc option"
+        );
         std::process::exit(1);
     }
     if args.cut_tc {
-        println!("Failed to parse command line: jackhmmer does not accept a --cut-tc option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --cut-tc option"
+        );
         std::process::exit(1);
     }
     if args.fast {
-        println!("Failed to parse command line: jackhmmer does not accept a --fast option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --fast option"
+        );
         std::process::exit(1);
     }
     if args.hand {
-        println!("Failed to parse command line: jackhmmer does not accept a --hand option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --hand option"
+        );
         std::process::exit(1);
     }
     if args.symfrac.is_some() {
-        println!("Failed to parse command line: jackhmmer does not accept a --symfrac option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --symfrac option"
+        );
         std::process::exit(1);
     }
     if args.wgiven {
-        println!("Failed to parse command line: jackhmmer does not accept a --wgiven option");
+        crate::subcmd::outln!(
+            "Failed to parse command line: jackhmmer does not accept a --wgiven option"
+        );
         std::process::exit(1);
     }
     if wid_was_requested && !args.wblosum {
@@ -640,50 +654,54 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         out,
         "# jackhmmer :: iteratively search a protein sequence against a protein database"
     )
-    .unwrap();
-    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/").unwrap();
-    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.").unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# Freely distributed under the BSD open source license."
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# query sequence file:             {}",
         args.seqfile.display()
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if let Some(format) = args.qformat.as_deref() {
-        writeln!(out, "# query <seqfile> format asserted: {format}").unwrap();
+        writeln!(out, "# query <seqfile> format asserted: {format}")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(
         out,
         "# target sequence database:        {}",
         args.seqdb.display()
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if let Some(format) = args.tformat.as_deref() {
-        writeln!(out, "# target <seqdb> format asserted:  {format}").unwrap();
+        writeln!(out, "# target <seqdb> format asserted:  {format}")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(
         out,
         "# maximum iterations set to:       {}",
         args.max_iterations
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if let Some(output) = &args.output {
         writeln!(
             out,
             "# output directed to file:         {}",
             output.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(tblout) = &args.tblout {
         writeln!(
@@ -691,7 +709,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# per-seq hits tabular output:     {}",
             tblout.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(domtblout) = &args.domtblout {
         writeln!(
@@ -699,7 +717,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# per-dom hits tabular output:     {}",
             domtblout.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ali_outfile) = &args.ali_outfile {
         writeln!(
@@ -707,16 +725,19 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# MSA of hits saved to file:       {}",
             ali_outfile.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.show_acc {
-        writeln!(out, "# prefer accessions over names:    yes").unwrap();
+        writeln!(out, "# prefer accessions over names:    yes")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.noali {
-        writeln!(out, "# show alignments in output:       no").unwrap();
+        writeln!(out, "# show alignments in output:       no")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if matrix_was_requested {
-        writeln!(out, "# subst score matrix (built-in):   {}", args.matrix).unwrap();
+        writeln!(out, "# subst score matrix (built-in):   {}", args.matrix)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if mxfile_was_requested {
         writeln!(
@@ -724,10 +745,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# subst score matrix (file):       {}",
             args.mxfile.as_ref().unwrap().display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if popen_was_requested {
-        writeln!(out, "# gap open probability:            {:.6}", args.popen).unwrap();
+        writeln!(out, "# gap open probability:            {:.6}", args.popen)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if pextend_was_requested {
         writeln!(
@@ -735,7 +757,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# gap extend probability:          {:.6}",
             args.pextend
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     write_jackhmmer_option_header(&mut out, &args, &cmdline);
     let report_options = ReportOptions {
@@ -745,16 +767,18 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         ..ReportOptions::default()
     };
     if args.notextw {
-        writeln!(out, "# max ASCII text line length:      unlimited").unwrap();
+        writeln!(out, "# max ASCII text line length:      unlimited")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     } else if args.textw != 120 {
-        writeln!(out, "# max ASCII text line length:      {}", args.textw).unwrap();
+        writeln!(out, "# max ASCII text line length:      {}", args.textw)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.max {
         writeln!(
             out,
             "# Max sensitivity mode:            on [all heuristic filters off]"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.fragthresh != 0.5 {
         writeln!(
@@ -762,47 +786,57 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# define fragments if <= x*alen:   {:.3}",
             args.fragthresh
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wpb {
-        writeln!(out, "# relative weighting scheme:       Henikoff PB").unwrap();
+        writeln!(out, "# relative weighting scheme:       Henikoff PB")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wgsc {
-        writeln!(out, "# relative weighting scheme:       G/S/C").unwrap();
+        writeln!(out, "# relative weighting scheme:       G/S/C")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wblosum {
-        writeln!(out, "# relative weighting scheme:       BLOSUM filter").unwrap();
-        writeln!(out, "# frac id cutoff for BLOSUM wgts:  {:.6}", args.wid).unwrap();
+        writeln!(out, "# relative weighting scheme:       BLOSUM filter")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        writeln!(out, "# frac id cutoff for BLOSUM wgts:  {:.6}", args.wid)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.wnone {
-        writeln!(out, "# relative weighting scheme:       none").unwrap();
+        writeln!(out, "# relative weighting scheme:       none")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.eent {
-        writeln!(out, "# effective seq number scheme:     entropy weighting").unwrap();
+        writeln!(out, "# effective seq number scheme:     entropy weighting")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.eentexp {
         writeln!(
             out,
             "# effective seq number scheme:     entropy weighting using exponent-based scaling"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.eclust {
         writeln!(
             out,
             "# effective seq number scheme:     single linkage clusters"
         )
-        .unwrap();
-        writeln!(out, "# frac id cutoff for --eclust:     {:.6}", args.eid).unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        writeln!(out, "# frac id cutoff for --eclust:     {:.6}", args.eid)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.enone {
-        writeln!(out, "# effective seq number scheme:     none").unwrap();
+        writeln!(out, "# effective seq number scheme:     none")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(eset) = args.eset {
-        writeln!(out, "# effective seq number:            set to {:.6}", eset).unwrap();
+        writeln!(out, "# effective seq number:            set to {:.6}", eset)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ere) = args.ere {
-        writeln!(out, "# minimum rel entropy target:      {:.6} bits", ere).unwrap();
+        writeln!(out, "# minimum rel entropy target:      {:.6} bits", ere)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.esigma != 45.0 {
         writeln!(
@@ -810,44 +844,54 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "# entropy target sigma parameter:  {:.6} bits",
             args.esigma
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.pnone {
-        writeln!(out, "# prior scheme:                    none").unwrap();
+        writeln!(out, "# prior scheme:                    none")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.plaplace {
-        writeln!(out, "# prior scheme:                    Laplace +1").unwrap();
+        writeln!(out, "# prior scheme:                    Laplace +1")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if cpu_was_requested {
-        writeln!(out, "# number of worker threads:        {}", args.cpu).unwrap();
+        writeln!(out, "# number of worker threads:        {}", args.cpu)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if em_l_was_requested {
-        writeln!(out, "# seq length, MSV Gumbel mu fit:   {}", args.em_l).unwrap();
+        writeln!(out, "# seq length, MSV Gumbel mu fit:   {}", args.em_l)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if em_n_was_requested {
-        writeln!(out, "# seq number, MSV Gumbel mu fit:   {}", args.em_n).unwrap();
+        writeln!(out, "# seq number, MSV Gumbel mu fit:   {}", args.em_n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ev_l_was_requested {
-        writeln!(out, "# seq length, Vit Gumbel mu fit:   {}", args.ev_l).unwrap();
+        writeln!(out, "# seq length, Vit Gumbel mu fit:   {}", args.ev_l)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ev_n_was_requested {
-        writeln!(out, "# seq number, Vit Gumbel mu fit:   {}", args.ev_n).unwrap();
+        writeln!(out, "# seq number, Vit Gumbel mu fit:   {}", args.ev_n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ef_l_was_requested {
-        writeln!(out, "# seq length, Fwd exp tau fit:     {}", args.ef_l).unwrap();
+        writeln!(out, "# seq length, Fwd exp tau fit:     {}", args.ef_l)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if ef_n_was_requested {
-        writeln!(out, "# seq number, Fwd exp tau fit:     {}", args.ef_n).unwrap();
+        writeln!(out, "# seq number, Fwd exp tau fit:     {}", args.ef_n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if eft_was_requested {
-        writeln!(out, "# tail mass for Fwd exp tau fit:   {:.6}", args.eft).unwrap();
+        writeln!(out, "# tail mass for Fwd exp tau fit:   {:.6}", args.eft)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(
         out,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
-    writeln!(out).unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     let table_cmdline = normalize_jackhmmer_table_cmdline(&cmdline);
     // Read query sequences. C jackhmmer runs the full iterative search once
@@ -874,15 +918,23 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             break;
         }
         saw_query = true;
+        // jackhmmer.c:582: skip zero length queries as if they aren't even
+        // present.
+        if query_sq.n == 0 {
+            continue;
+        }
 
-        writeln!(out, "Query:       {}  [L={}]", query_sq.name, query_sq.n).unwrap();
+        writeln!(out, "Query:       {}  [L={}]", query_sq.name, query_sq.n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         if !query_sq.acc.is_empty() {
-            writeln!(out, "Accession:   {}", query_sq.acc).unwrap();
+            writeln!(out, "Accession:   {}", query_sq.acc)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
         if !query_sq.desc.is_empty() {
-            writeln!(out, "Description: {}", query_sq.desc).unwrap();
+            writeln!(out, "Description: {}", query_sq.desc)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-        writeln!(out).unwrap();
+        writeln!(out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
         let mut search = IterativeSearch::with_models(&query_sq, &models, search_options.clone())
             .unwrap_or_else(|e| {
@@ -898,7 +950,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         // C frees the previous round's hits before finding
                         // there is nothing to build from.
                         last = None;
-                        writeln!(out, "@@ No hits to build MSA from. Stopping.").unwrap();
+                        writeln!(out, "@@ No hits to build MSA from. Stopping.")
+                            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                     }
                     break;
                 }
@@ -985,7 +1038,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
 
-        writeln!(out, "//").unwrap();
+        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
     if let Some(ref mut f) = tblout_file {
@@ -1000,7 +1053,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        f.flush().unwrap();
+        f.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
         crate::report::write_table_footer(
@@ -1014,10 +1068,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ),
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        f.flush().unwrap();
+        f.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
-    writeln!(out, "[ok]").unwrap();
+    writeln!(out, "[ok]").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
 }
 
@@ -1043,7 +1098,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence reporting threshold:    E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.e_value)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.score_threshold {
         writeln!(
@@ -1052,7 +1107,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence reporting threshold:    score <= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--domE") {
         writeln!(
@@ -1060,7 +1115,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain reporting threshold:      E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.dom_e)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.dom_t {
         writeln!(
@@ -1069,7 +1124,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain reporting threshold:      score <= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--incE") {
         writeln!(
@@ -1077,7 +1132,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence inclusion threshold:    E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.inc_e)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.inc_t {
         writeln!(
@@ -1085,7 +1140,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence inclusion threshold:    score >= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--incdomE") {
         writeln!(
@@ -1093,7 +1148,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain inclusion threshold:      E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.incdom_e)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.incdom_t {
         writeln!(
@@ -1101,14 +1156,14 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain inclusion threshold:      score >= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.max {
         writeln!(
             out,
             "# Max sensitivity mode:            on [all heuristic filters off]"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--F1") {
         writeln!(
@@ -1116,7 +1171,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# MSV filter P threshold:       <= {}",
             hmmer_pure_rs::output::fmt_g(args.f1)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--F2") {
         writeln!(
@@ -1124,7 +1179,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# Vit filter P threshold:       <= {}",
             hmmer_pure_rs::output::fmt_g(args.f2)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--F3") {
         writeln!(
@@ -1132,13 +1187,15 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# Fwd filter P threshold:       <= {}",
             hmmer_pure_rs::output::fmt_g(args.f3)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.nobias {
-        writeln!(out, "# biased composition HMM filter:   off").unwrap();
+        writeln!(out, "# biased composition HMM filter:   off")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.nonull2 {
-        writeln!(out, "# null2 bias corrections:          off").unwrap();
+        writeln!(out, "# null2 bias corrections:          off")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(z) = args.z_value {
         writeln!(
@@ -1146,7 +1203,7 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence search space set to:    {}",
             hmmer_pure_rs::output::fmt_fixed0(z)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(domz) = args.domz_value {
         writeln!(
@@ -1154,13 +1211,15 @@ fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain search space set to:      {}",
             hmmer_pure_rs::output::fmt_fixed0(domz)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--seed") {
         if args.seed == 0 {
-            writeln!(out, "# random number seed:              one-time arbitrary").unwrap();
+            writeln!(out, "# random number seed:              one-time arbitrary")
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         } else {
-            writeln!(out, "# random number seed set to:       {}", args.seed).unwrap();
+            writeln!(out, "# random number seed set to:       {}", args.seed)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
 }

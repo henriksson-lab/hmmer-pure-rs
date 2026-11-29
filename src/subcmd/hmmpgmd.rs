@@ -531,7 +531,15 @@ fn handle_client(
     stream: &mut TcpStream,
 ) -> std::io::Result<bool> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let request = read_client_request_from_reader(&mut reader)?;
+    let request = match read_client_request_from_reader(&mut reader) {
+        Ok(request) => request,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+            write_c_error(stream, &e.to_string())?;
+            stream.flush()?;
+            return Ok(true);
+        }
+        Err(e) => return Err(e),
+    };
     if request.trim().is_empty() || request.trim() == "QUIT" {
         writeln!(stream, "BYE")?;
         stream.flush()?;
@@ -554,14 +562,30 @@ fn handle_client(
                     stream.flush()?;
                     return Ok(true);
                 }
+                // C: hmmdmstr.c `process_QueryCmd`; this daemon serves one
+                // sequence database, so only `--seqdb 1` names a loaded one.
+                if command.db_mode == DbMode::Seq && requested_db_index(&request) != Some(1) {
+                    write_c_error(
+                        stream,
+                        "Specified sequence database has not been loaded into the daemon. \n",
+                    )?;
+                    stream.flush()?;
+                    return Ok(true);
+                }
                 let (nmodels, nseqs) = searched_counts(state, &command.query);
                 let payload =
                     match run_worker_pool_search(worker_pool, &request, &command, nmodels, nseqs) {
                         Ok(Some(payload)) => payload,
-                        Ok(None) => {
-                            let mut results = run_query(state, &command, SearchRuntime::default())?;
-                            serialize_c_search_payload(nmodels, nseqs, &mut results)
-                        }
+                        Ok(None) => match run_query(state, &command, SearchRuntime::default()) {
+                            Ok(mut results) => {
+                                serialize_c_search_payload(nmodels, nseqs, &mut results)
+                            }
+                            Err(e) => {
+                                write_c_error(stream, &e.to_string())?;
+                                stream.flush()?;
+                                return Ok(true);
+                            }
+                        },
                         Err(e) => {
                             write_c_error(stream, &e.to_string())?;
                             stream.flush()?;
@@ -913,14 +937,18 @@ fn bind_listener(host: &str, port: u16, role: &str, backlog: usize) -> TcpListen
     listener
 }
 
+/// Read one client request: an `@`/`!` command block through its `//` line,
+/// or one legacy line. The request may hold at most
+/// `MAX_HMMPGMD_SEARCH_BODY` bytes (a longer one is `InvalidData`); bytes
+/// that are not UTF-8 are replaced, so they fail as illegal residues.
 fn read_client_request_from_reader(reader: &mut impl BufRead) -> std::io::Result<String> {
-    let mut first = String::new();
-    reader.read_line(&mut first)?;
+    let mut remaining = MAX_HMMPGMD_SEARCH_BODY;
+    let first = read_client_line(reader, &mut remaining)?;
     if first.trim_start().starts_with('@') || first.trim_start().starts_with('!') {
         let mut request = first;
         loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            let line = read_client_line(reader, &mut remaining)?;
+            if line.is_empty() {
                 break;
             }
             let done = line.trim_end() == "//";
@@ -933,6 +961,22 @@ fn read_client_request_from_reader(reader: &mut impl BufRead) -> std::io::Result
     } else {
         Ok(first.trim().to_string())
     }
+}
+
+/// One line of a client request, counted against the request's `remaining`
+/// byte budget; empty at end of stream.
+fn read_client_line(reader: &mut impl BufRead, remaining: &mut usize) -> std::io::Result<String> {
+    let mut line = Vec::new();
+    let limit = u64::try_from(*remaining).unwrap_or(u64::MAX);
+    let n = reader.by_ref().take(limit).read_until(b'\n', &mut line)?;
+    if n >= *remaining && line.last() != Some(&b'\n') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("client request is too large: more than {MAX_HMMPGMD_SEARCH_BODY} bytes"),
+        ));
+    }
+    *remaining -= n;
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
 fn write_hit_response(stream: &mut std::net::TcpStream, results: &mut [SearchHit]) {
@@ -982,7 +1026,7 @@ fn run_worker_pool_search(
         total_nmodels,
         total_nseqs,
     );
-    let (partials, mut surviving_workers) =
+    let (partials, mut surviving_workers, search_error) =
         run_worker_connections_search(active_workers, &sharded_requests);
     let complete = partials.len() == sharded_requests.len();
 
@@ -991,6 +1035,9 @@ fn run_worker_pool_search(
             .lock()
             .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
         workers.append(&mut surviving_workers);
+    }
+    if let Some(message) = search_error {
+        return Err(std::io::Error::other(message));
     }
 
     if complete {
@@ -1023,7 +1070,7 @@ fn run_worker_pool_search(
             total_nmodels,
             total_nseqs,
         );
-        let (partials, mut surviving_workers) =
+        let (partials, mut surviving_workers, search_error) =
             run_worker_connections_search(active_workers, &sharded_requests);
         let complete = partials.len() == sharded_requests.len();
         if !surviving_workers.is_empty() {
@@ -1031,6 +1078,9 @@ fn run_worker_pool_search(
                 .lock()
                 .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
             workers.append(&mut surviving_workers);
+        }
+        if let Some(message) = search_error {
+            return Err(std::io::Error::other(message));
         }
 
         if complete {
@@ -1048,19 +1098,26 @@ fn run_worker_pool_search(
     Ok(None)
 }
 
+/// Run each request on one worker: the complete payloads, the workers still
+/// connected, and the first error a worker replied with.
 fn run_worker_connections_search(
     workers: Vec<WorkerConnection>,
     request_bodies: &[WorkerRequest],
-) -> (Vec<Vec<u8>>, Vec<WorkerConnection>) {
+) -> (Vec<Vec<u8>>, Vec<WorkerConnection>, Option<String>) {
     let mut partials = Vec::new();
     let mut surviving_workers = Vec::new();
+    let mut search_error = None;
     for (idx, mut worker) in workers.into_iter().enumerate() {
         let Some(request_body) = request_bodies.get(idx) else {
             surviving_workers.push(worker);
             continue;
         };
         match run_worker_connection_search(&mut worker.stream, request_body) {
-            Ok(payload) => {
+            Ok(Err(message)) => {
+                search_error.get_or_insert(message);
+                surviving_workers.push(worker);
+            }
+            Ok(Ok(payload)) => {
                 if let Err(e) = parse_worker_payload(&payload) {
                     eprintln!("Dropping failed worker connection: {}", e);
                 } else {
@@ -1073,7 +1130,7 @@ fn run_worker_connections_search(
             }
         }
     }
-    (partials, surviving_workers)
+    (partials, surviving_workers, search_error)
 }
 
 fn worker_sharded_requests(
@@ -1360,7 +1417,9 @@ fn binary_worker_request(
         ClientQuery::Hmm(hmm) => serialize_hmmd_hmm_query(hmm),
     };
     let query_length = match &command.query {
-        ClientQuery::Sequence { seq, .. } => seq.len().saturating_add(2),
+        // C `seq->n + 2`: the digital residues with both sentinels, which
+        // may be shorter than the text (whitespace is not a residue).
+        ClientQuery::Sequence { seq, .. } => Alphabet::amino().digitize(seq.as_bytes()).len(),
         ClientQuery::Hmm(hmm) => hmm.m,
     };
     let mut body = Vec::with_capacity(
@@ -1588,10 +1647,13 @@ fn options_with_seqdb_ranges(options: &str, ranges: &str) -> String {
     filtered.join(" ")
 }
 
+/// Send one search to a worker. The outer error is a failed connection; the
+/// inner one is the worker's error reply to a request it could not run, after
+/// which the worker is still usable.
 fn run_worker_connection_search(
     stream: &mut TcpStream,
     request: &WorkerRequest,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<Result<Vec<u8>, String>> {
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     write_header(
@@ -1607,8 +1669,9 @@ fn run_worker_connection_search(
 
     let mut status = [0; 12];
     stream.read_exact(&mut status)?;
-    let code = u32::from_be_bytes(status[0..4].try_into().unwrap());
-    let msg_size = u64::from_be_bytes(status[4..12].try_into().unwrap());
+    let [c0, c1, c2, c3, s0, s1, s2, s3, s4, s5, s6, s7] = status;
+    let code = u32::from_be_bytes([c0, c1, c2, c3]);
+    let msg_size = u64::from_be_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
     let payload = read_limited_u64_body(
         stream,
         msg_size,
@@ -1616,11 +1679,9 @@ fn run_worker_connection_search(
         "worker status payload",
     )?;
     if code == 0 {
-        Ok(payload)
+        Ok(Ok(payload))
     } else {
-        Err(std::io::Error::other(
-            String::from_utf8_lossy(&payload).into_owned(),
-        ))
+        Ok(Err(String::from_utf8_lossy(&payload).into_owned()))
     }
 }
 
@@ -2141,6 +2202,8 @@ fn parse_c_client_command(request: &str) -> Result<ClientCommand, String> {
         return Err("No search database specified, --seqdb or --hmmdb.".to_string());
     };
 
+    parse_db_index_option(options)?;
+
     let query_text = lines.collect::<Vec<_>>().join("\n");
     let query = parse_client_query(&query_text, db_mode)?;
     let search_options = parse_hmmpgmd_search_options(options)?;
@@ -2152,6 +2215,56 @@ fn parse_c_client_command(request: &str) -> Result<ClientCommand, String> {
         seqdb_ranges,
         db_slice: None,
     })
+}
+
+/// The value of the `--seqdb`/`--hmmdb` option in a request's options line,
+/// if one is given.
+fn db_index_option_value(options: &str) -> Option<(&'static str, &str)> {
+    let mut words = options
+        .split_whitespace()
+        .map(|word| word.strip_prefix('@').unwrap_or(word));
+    while let Some(word) = words.next() {
+        for option in ["--seqdb", "--hmmdb"] {
+            if word == option {
+                return Some((option, words.next().unwrap_or("")));
+            }
+            if let Some(value) = word
+                .strip_prefix(option)
+                .and_then(|rest| rest.strip_prefix('='))
+            {
+                return Some((option, value));
+            }
+        }
+    }
+    None
+}
+
+/// C: esl_getopts type and range check of `--seqdb`/`--hmmdb` (`eslARG_INT`,
+/// range `n>0`; hmmer/src/hmmdutils.c `searchOpts`).
+fn parse_db_index_option(options: &str) -> Result<Option<usize>, String> {
+    let Some((option, value)) = db_index_option_value(options) else {
+        return Ok(None);
+    };
+    if value.is_empty() {
+        return Err(format!(
+            "Failed to parse options string: Option {option} requires an argument"
+        ));
+    }
+    let index = value.parse::<i64>().map_err(|_| {
+        format!("Failed to parse options string: Option {option} takes integer arg; got {value}")
+    })?;
+    if index <= 0 {
+        return Err(format!(
+            "Failed to parse options string: option {option} takes integer arg in range n>0; got {value}"
+        ));
+    }
+    Ok(Some(usize::try_from(index).unwrap_or(usize::MAX)))
+}
+
+/// The database index a C-style request names (`--seqdb <n>`/`--hmmdb <n>`).
+fn requested_db_index(request: &str) -> Option<usize> {
+    let options = request.lines().next()?;
+    parse_db_index_option(options).ok().flatten()
 }
 
 fn parse_worker_command_body(body: &[u8]) -> Result<ClientCommand, String> {
@@ -2772,7 +2885,12 @@ fn parse_fasta_query(fasta: &str) -> Result<(String, String, String), String> {
         .take_while(|line| line.trim_end() != "//")
         .map(str::trim)
         .collect();
-    if seq.is_empty() {
+    // C: esl_sqio_Parse into a digital amino sequence (hmmdmstr.c
+    // `process_QueryCmd`): an illegal residue fails the parse.
+    let dsq = Alphabet::amino()
+        .digitize_checked(seq.as_bytes())
+        .map_err(|_| "Error parsing FASTA sequence".to_string())?;
+    if dsq.len() <= 2 {
         return Err("Error zero length FASTA sequence".to_string());
     }
     Ok((name.to_string(), desc, seq))
@@ -3379,8 +3497,16 @@ fn read_limited_u64_body(
             format!("{label} is too large for this platform: {len} bytes"),
         )
     })?;
-    let mut body = vec![0; len];
-    stream.read_exact(&mut body)?;
+    // Grow the buffer as bytes arrive, so a peer that announces a large body
+    // and sends less cannot make us allocate the announced size up front.
+    let mut body = Vec::with_capacity(len.min(64 * 1024));
+    let read = Read::take(&mut *stream, len as u64).read_to_end(&mut body)?;
+    if read != len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("{label} is truncated: {read} of {len} bytes"),
+        ));
+    }
     Ok(body)
 }
 
@@ -3722,5 +3848,215 @@ mod tests {
         assert!(requests[0].body.starts_with(b"@"));
         let body = std::str::from_utf8(&requests[0].body).unwrap();
         assert!(body.contains("--seqdb_ranges 1..1,3..3,5..5"));
+    }
+
+    /// A small deterministic generator for the malformed-input tests.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Damage `bytes`: overwrite, insert or delete a few bytes, or truncate.
+    fn mutate(rng: &mut Lcg, bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        for _ in 0..1 + rng.below(4) {
+            match rng.below(5) {
+                0 if !out.is_empty() => {
+                    let i = rng.below(out.len());
+                    out[i] = rng.next() as u8;
+                }
+                1 => {
+                    let i = rng.below(out.len() + 1);
+                    out.insert(i, rng.next() as u8);
+                }
+                2 if !out.is_empty() => {
+                    let i = rng.below(out.len());
+                    out.remove(i);
+                }
+                3 => out.truncate(rng.below(out.len() + 1)),
+                _ if out.len() >= 4 => {
+                    // A length or count field set to an extreme value.
+                    let i = rng.below(out.len() - 3);
+                    let value = [0u32, 1, 0x7fff_ffff, u32::MAX][rng.below(4)];
+                    out[i..i + 4].copy_from_slice(&value.to_ne_bytes());
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn test_seqdb() -> ServerState {
+        load_seqdb(&PathBuf::from("hmmer/testsuite/20aa-alitest.fa"))
+    }
+
+    fn test_hmmdb() -> ServerState {
+        load_hmmdb(Path::new("hmmer/testsuite/20aa.hmm"))
+    }
+
+    #[test]
+    fn malformed_client_requests_return_errors() {
+        let seqdb = test_seqdb();
+        let hmmdb = test_hmmdb();
+        let hmm_text = std::fs::read_to_string("hmmer/testsuite/20aa.hmm").unwrap();
+        let options = [
+            "@--seqdb 1",
+            "@--hmmdb 1",
+            "@--seqdb",
+            "@--seqdb 0",
+            "@--seqdb -3",
+            "@--seqdb x",
+            "@--seqdb=2",
+            "@--hmmdb 1 -E",
+            "@--seqdb 1 -E nan --domE -1 --F1 inf",
+            "@--seqdb 1 -T 1e400 --incT -inf --cut_ga --max",
+            "@--hmmdb 1 --cut_tc --nobias --nonull2 --F3 0",
+            "@--seqdb 1 --seqdb_ranges 1..18446744073709551615",
+            "@--seqdb 1 --seqdb_ranges 3..1",
+            "@--seqdb 1 --seqdb_ranges ..",
+            "@--seqdb 1 --seqdb_ranges 2..3,1..1,9..9",
+            "@",
+        ];
+        let queries = [
+            String::new(),
+            "//\n".to_string(),
+            ">q\n//\n".to_string(),
+            ">\nACDE\n//\n".to_string(),
+            ">q desc\nACDEFGHIKLMNPQRSTVWY\n//\n".to_string(),
+            ">q\nAC DE\nFG\n//\n".to_string(),
+            ">q\nAC1D#E\n//\n".to_string(),
+            ">q\nAC--DE\n//\n".to_string(),
+            ">q\nAC\u{fffd}DE\n//\n".to_string(),
+            ">q\n\u{e9}\u{e9}\n//\n".to_string(),
+            "HMM\n//\n".to_string(),
+            hmm_text.clone(),
+            hmm_text[..hmm_text.len() / 2].to_string(),
+            "garbage\n//\n".to_string(),
+        ];
+        for option in options {
+            for query in &queries {
+                let request = format!("{option}\n{query}");
+                let _ = requested_db_index(&request);
+                let Ok(command) = parse_c_client_command(&request) else {
+                    continue;
+                };
+                for state in [&seqdb, &hmmdb] {
+                    let db_ok = matches!(
+                        (state, command.db_mode),
+                        (ServerState::Hmm(_), DbMode::Hmm) | (ServerState::Seq(_), DbMode::Seq)
+                    );
+                    if db_ok {
+                        let _ = run_query(state, &command, SearchRuntime::default());
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            parse_c_client_command("@--seqdb 1\n>q\nAC1DE\n//\n").unwrap_err(),
+            "Error parsing FASTA sequence"
+        );
+        assert_eq!(
+            parse_c_client_command("@--seqdb x\n>q\nACDE\n//\n").unwrap_err(),
+            "Failed to parse options string: Option --seqdb takes integer arg; got x"
+        );
+        assert_eq!(requested_db_index("@--seqdb 2\n>q\nACDE\n//\n"), Some(2));
+        assert_eq!(
+            requested_db_index("@--seqdb=1 -E 1\n>q\nACDE\n//\n"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn client_request_reader_bounds_size_and_replaces_invalid_utf8() {
+        let mut reader = Cursor::new(b"@--seqdb 1\n>q\nAC\xffDE\n//\nextra".to_vec());
+        let request = read_client_request_from_reader(&mut reader).unwrap();
+        assert_eq!(request, "@--seqdb 1\n>q\nAC\u{fffd}DE\n//\n");
+
+        let mut huge = b"@--seqdb 1\n>q\n".to_vec();
+        huge.resize(MAX_HMMPGMD_SEARCH_BODY + 10, b'A');
+        let err = read_client_request_from_reader(&mut Cursor::new(huge)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn malformed_worker_command_bodies_return_errors() {
+        let seqdb = test_seqdb();
+        let hmmdb = test_hmmdb();
+        let hmm = hmmfile::read_hmm_file_auto(Path::new("hmmer/testsuite/20aa.hmm"))
+            .unwrap()
+            .remove(0);
+        let seq_request = "@--seqdb 1\n>q d\nACDEFGHIKLMNPQRSTVWY\n//\n";
+        let seq_command = parse_c_client_command(seq_request).unwrap();
+        let hmm_command = ClientCommand {
+            db_mode: DbMode::Seq,
+            query: ClientQuery::Hmm(hmm),
+            options: SearchOptions::default(),
+            seqdb_ranges: None,
+            db_slice: None,
+        };
+        let scan_request = "@--hmmdb 1\n>q d\nACDEFGHIKLMNPQRSTVWY\n//\n";
+        let scan_command = parse_c_client_command(scan_request).unwrap();
+        let seeds = [
+            (
+                binary_worker_request(seq_request, &seq_command, HMMD_CMD_SEARCH, 0, 4).body,
+                &seqdb,
+            ),
+            (
+                binary_worker_request("@--seqdb 1", &hmm_command, HMMD_CMD_SEARCH, 1, 2).body,
+                &seqdb,
+            ),
+            (
+                binary_worker_request(scan_request, &scan_command, HMMD_CMD_SCAN, 0, 1).body,
+                &hmmdb,
+            ),
+            (seq_request.as_bytes().to_vec(), &seqdb),
+        ];
+        for (body, state) in &seeds {
+            run_worker_search(state, body, SearchRuntime::default()).unwrap();
+        }
+
+        let mut rng = Lcg(7);
+        for round in 0..800 {
+            let (seed, state) = &seeds[round % seeds.len()];
+            let body = mutate(&mut rng, seed);
+            let _ = run_worker_search(state, &body, SearchRuntime::default());
+        }
+        for len in 0..HMMD_SEARCH_CMD_FIXED_SIZE + 8 {
+            let _ = parse_worker_command_body(&seeds[0].0[..len.min(seeds[0].0.len())]);
+        }
+    }
+
+    #[test]
+    fn malformed_worker_payloads_return_errors() {
+        let mut hits = vec![
+            sample_search_hit_with_domains(),
+            sample_search_hit_with_domains(),
+        ];
+        hits[1].name = "second".to_string();
+        let payload = serialize_c_search_payload(1, 8, &mut hits);
+        parse_worker_payload(&payload).unwrap();
+
+        let mut rng = Lcg(11);
+        for _ in 0..3000 {
+            let damaged = mutate(&mut rng, &payload);
+            if parse_worker_payload(&damaged).is_ok() {
+                let _ = merge_worker_payloads(&[damaged, payload.clone()], 1, 8);
+            }
+        }
+        for len in 0..payload.len() {
+            let _ = parse_worker_payload(&payload[..len]);
+        }
     }
 }

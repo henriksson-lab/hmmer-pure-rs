@@ -42,31 +42,33 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         out,
         "# hmmstat :: display summary statistics for a profile file"
     )
-    .unwrap();
-    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/").unwrap();
-    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.").unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# Freely distributed under the BSD open source license."
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
-    writeln!(out, "#").unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "#").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     writeln!(
         out,
         "# idx  name                 accession        nseq eff_nseq      M relent   info p relE compKL"
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# ---- -------------------- ------------ -------- -------- ------ ------ ------ ------ ------"
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     for (idx, h) in hmms.iter().enumerate() {
         let st = hmm_stats(h).unwrap_or_else(|e| {
@@ -130,7 +132,7 @@ fn write_stat_row<W: Write>(
         hmmer_pure_rs::output::fmt_width6_2(p_rele as f64),
         hmmer_pure_rs::output::fmt_width6_2(comp_kl as f64)
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 }
 
 #[cfg(test)]

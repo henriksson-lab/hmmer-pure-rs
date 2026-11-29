@@ -44,31 +44,34 @@ where
 
     match press_database(&args) {
         Ok(summary) => {
-            println!("Working...    done.");
+            crate::subcmd::outln!("Working...    done.");
             if summary.nsecondary > 0 {
-                println!(
+                crate::subcmd::outln!(
                     "Pressed and indexed {} HMMs ({} names and {} accessions).",
-                    summary.nmodels, summary.nprimary, summary.nsecondary
+                    summary.nmodels,
+                    summary.nprimary,
+                    summary.nsecondary
                 );
             } else {
-                println!(
+                crate::subcmd::outln!(
                     "Pressed and indexed {} HMMs ({} names).",
-                    summary.nmodels, summary.nprimary
+                    summary.nmodels,
+                    summary.nprimary
                 );
             }
-            println!(
+            crate::subcmd::outln!(
                 "Models pressed into binary file:   {}",
                 summary.h3m.display()
             );
-            println!(
+            crate::subcmd::outln!(
                 "SSI index for binary model file:   {}",
                 summary.h3i.display()
             );
-            println!(
+            crate::subcmd::outln!(
                 "Profiles (MSV part) pressed into:  {}",
                 summary.h3f.display()
             );
-            println!(
+            crate::subcmd::outln!(
                 "Profiles (remainder) pressed into: {}",
                 summary.h3p.display()
             );

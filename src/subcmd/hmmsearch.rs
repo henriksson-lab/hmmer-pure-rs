@@ -385,70 +385,83 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         out,
         "# hmmsearch :: search profile(s) against a sequence database"
     )
-    .unwrap();
-    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/").unwrap();
-    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.").unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# Freely distributed under the BSD open source license."
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# query HMM file:                  {}",
         args.hmmfile.display()
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# target sequence database:        {}",
         args.seqdb.display()
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if let Some(format) = args.tformat.as_deref() {
-        writeln!(out, "# targ <seqfile> format asserted:  {format}").unwrap();
+        writeln!(out, "# targ <seqfile> format asserted:  {format}")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.outfile {
-        writeln!(out, "# output directed to file:         {}", path.display()).unwrap();
+        writeln!(out, "# output directed to file:         {}", path.display())
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.tblout {
-        writeln!(out, "# per-seq hits tabular output:     {}", path.display()).unwrap();
+        writeln!(out, "# per-seq hits tabular output:     {}", path.display())
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.domtblout {
-        writeln!(out, "# per-dom hits tabular output:     {}", path.display()).unwrap();
+        writeln!(out, "# per-dom hits tabular output:     {}", path.display())
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.pfamtblout {
-        writeln!(out, "# pfam-style tabular hit output:   {}", path.display()).unwrap();
+        writeln!(out, "# pfam-style tabular hit output:   {}", path.display())
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref path) = args.ali_outfile {
-        writeln!(out, "# MSA of all hits saved to file:   {}", path.display()).unwrap();
+        writeln!(out, "# MSA of all hits saved to file:   {}", path.display())
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.noali {
-        writeln!(out, "# show alignments in output:       no").unwrap();
+        writeln!(out, "# show alignments in output:       no")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.show_acc {
-        writeln!(out, "# prefer accessions over names:    yes").unwrap();
+        writeln!(out, "# prefer accessions over names:    yes")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     write_hmmsearch_option_header(&mut out, &args, &cmdline);
     if cpu_was_requested {
-        writeln!(out, "# number of worker threads:        {}", args.cpu).unwrap();
+        writeln!(out, "# number of worker threads:        {}", args.cpu)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.notextw {
-        writeln!(out, "# max ASCII text line length:      unlimited").unwrap();
+        writeln!(out, "# max ASCII text line length:      unlimited")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     } else if args.textw != 120 {
-        writeln!(out, "# max ASCII text line length:      {}", args.textw).unwrap();
+        writeln!(out, "# max ASCII text line length:      {}", args.textw)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(
         out,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
-    writeln!(out).unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     out.flush().unwrap_or_else(|e| {
         eprintln!("Error writing output: {}", e);
         std::process::exit(1);
@@ -656,19 +669,24 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
-    writeln!(out, "[ok]").unwrap();
-    out.flush().unwrap();
+    writeln!(out, "[ok]").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    out.flush()
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     if let Some(ref mut f) = tblout_file {
-        f.flush().unwrap();
+        f.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = domtblout_file {
-        f.flush().unwrap();
+        f.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = pfamtblout_file {
-        f.flush().unwrap();
+        f.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ref mut f) = ali_outfile {
-        f.flush().unwrap();
+        f.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     std::process::ExitCode::SUCCESS
 }
@@ -693,7 +711,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence reporting threshold:    E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.e_value)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.score_threshold {
         writeln!(
@@ -701,7 +719,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence reporting threshold:    score >= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--domE") {
         writeln!(
@@ -709,7 +727,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain reporting threshold:      E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.dom_e)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.dom_t {
         writeln!(
@@ -717,7 +735,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain reporting threshold:      score >= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--incE") {
         writeln!(
@@ -725,7 +743,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence inclusion threshold:    E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.inc_e)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.inc_t {
         writeln!(
@@ -733,7 +751,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence inclusion threshold:    score >= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--incdomE") {
         writeln!(
@@ -741,7 +759,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain inclusion threshold:      E-value <= {}",
             hmmer_pure_rs::output::fmt_g(args.inc_dome)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(score) = args.inc_dom_t {
         writeln!(
@@ -749,23 +767,26 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain inclusion threshold:      score >= {}",
             hmmer_pure_rs::output::fmt_g(score)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.cut_ga {
-        writeln!(out, "# model-specific thresholding:     GA cutoffs").unwrap();
+        writeln!(out, "# model-specific thresholding:     GA cutoffs")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.cut_nc {
-        writeln!(out, "# model-specific thresholding:     NC cutoffs").unwrap();
+        writeln!(out, "# model-specific thresholding:     NC cutoffs")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.cut_tc {
-        writeln!(out, "# model-specific thresholding:     TC cutoffs").unwrap();
+        writeln!(out, "# model-specific thresholding:     TC cutoffs")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.max {
         writeln!(
             out,
             "# Max sensitivity mode:            on [all heuristic filters off]"
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--F1") {
         writeln!(
@@ -773,7 +794,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# MSV filter P threshold:       <= {}",
             hmmer_pure_rs::output::fmt_g(args.f1)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--F2") {
         writeln!(
@@ -781,7 +802,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# Vit filter P threshold:       <= {}",
             hmmer_pure_rs::output::fmt_g(args.f2)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--F3") {
         writeln!(
@@ -789,13 +810,15 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# Fwd filter P threshold:       <= {}",
             hmmer_pure_rs::output::fmt_g(args.f3)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.nobias {
-        writeln!(out, "# biased composition HMM filter:   off").unwrap();
+        writeln!(out, "# biased composition HMM filter:   off")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if args.nonull2 {
-        writeln!(out, "# null2 bias corrections:          off").unwrap();
+        writeln!(out, "# null2 bias corrections:          off")
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(z) = args.z_value {
         writeln!(
@@ -803,7 +826,7 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# sequence search space set to:    {}",
             hmmer_pure_rs::output::fmt_fixed0(z)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(domz) = args.domz_value {
         writeln!(
@@ -811,13 +834,15 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# domain search space set to:      {}",
             hmmer_pure_rs::output::fmt_fixed0(domz)
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(stkey) = &args.restrictdb_stkey {
-        writeln!(out, "# Restrict db to start at seq key: {}", stkey).unwrap();
+        writeln!(out, "# Restrict db to start at seq key: {}", stkey)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(n) = args.restrictdb_n {
-        writeln!(out, "# Restrict db to # target seqs:    {}", n).unwrap();
+        writeln!(out, "# Restrict db to # target seqs:    {}", n)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if let Some(ssifile) = &args.ssifile {
         writeln!(
@@ -825,13 +850,15 @@ fn write_hmmsearch_option_header(out: &mut dyn Write, args: &Args, cmdline: &str
             "# Override ssi file to:            {}",
             ssifile.display()
         )
-        .unwrap();
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     if command_line_has_option(cmdline, "--seed") {
         if args.seed == 0 {
-            writeln!(out, "# random number seed:              one-time arbitrary").unwrap();
+            writeln!(out, "# random number seed:              one-time arbitrary")
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         } else {
-            writeln!(out, "# random number seed set to:       {}", args.seed).unwrap();
+            writeln!(out, "# random number seed set to:       {}", args.seed)
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
 }

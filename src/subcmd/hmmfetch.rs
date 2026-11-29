@@ -85,7 +85,7 @@ where
                     // would have left behind, then fail.
                     let ssi_path = ssi::path_with_appended_suffix(&args.hmmfile, ".ssi");
                     let _ = std::fs::File::create(&ssi_path);
-                    print!("Working...    ");
+                    crate::subcmd::outp!("Working...    ");
                     let _ = std::io::stdout().flush();
                     eprintln!(
                         "\nError: HMM file {} contains different alphabets",
@@ -97,16 +97,18 @@ where
         }
         match ssi::write_hmm_ssi(&args.hmmfile) {
             Ok((ssi_path, names, accessions)) => {
-                println!("Working...    done.");
+                crate::subcmd::outln!("Working...    done.");
                 if accessions > 0 {
-                    println!(
+                    crate::subcmd::outln!(
                         "Indexed {} HMMs ({} names and {} accessions).",
-                        names, names, accessions
+                        names,
+                        names,
+                        accessions
                     );
                 } else {
-                    println!("Indexed {} HMMs ({} names).", names, names);
+                    crate::subcmd::outln!("Indexed {} HMMs ({} names).", names, names);
                 }
-                println!("SSI index written to file {}", ssi_path.display());
+                crate::subcmd::outln!("SSI index written to file {}", ssi_path.display());
             }
             Err(e) => {
                 eprintln!("Error creating SSI index: {}", e);
@@ -141,11 +143,12 @@ where
                             std::process::exit(1);
                         };
                         let hmm = read_indexed_hmm(&args.hmmfile, key, offset);
-                        hmmfile::write_hmm(&mut out, &hmm).unwrap();
+                        hmmfile::write_hmm(&mut out, &hmm)
+                            .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
                         fetched += 1;
                     }
                     if args.output.is_some() {
-                        println!("\nRetrieved {} HMMs.", fetched);
+                        crate::subcmd::outln!("\nRetrieved {} HMMs.", fetched);
                     }
                     return std::process::ExitCode::SUCCESS;
                 }
@@ -175,7 +178,7 @@ where
             fetched += 1;
         }
         if args.output.is_some() {
-            println!("\nRetrieved {} HMMs.", fetched);
+            crate::subcmd::outln!("\nRetrieved {} HMMs.", fetched);
         }
     } else if let Some(ref key) = args.key {
         // Open the output file up front (F5: 0-byte file left on failure).
@@ -260,9 +263,9 @@ fn write_one(args: &Args, key: &str, hmm: &hmmer_pure_rs::Hmm) {
         args.output.clone()
     };
     let mut out = open_output(output_name.as_ref());
-    hmmfile::write_hmm(&mut out, hmm).unwrap();
+    hmmfile::write_hmm(&mut out, hmm).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
     if output_name.is_some() {
-        println!("\n\nRetrieved HMM {}.", key);
+        crate::subcmd::outln!("\n\nRetrieved HMM {}.", key);
     }
 }
 

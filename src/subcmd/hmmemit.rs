@@ -251,9 +251,10 @@ fn profile_mode(args: &Args) -> SearchMode {
 }
 
 fn write_fasta(out: &mut dyn Write, name: &str, seq: &[u8]) {
-    writeln!(out, ">{}", name).unwrap();
+    writeln!(out, ">{}", name).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     for chunk in seq.chunks(60) {
-        writeln!(out, "{}", std::str::from_utf8(chunk).unwrap()).unwrap();
+        writeln!(out, "{}", std::str::from_utf8(chunk).unwrap())
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 }
 

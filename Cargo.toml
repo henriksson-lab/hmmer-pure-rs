@@ -77,6 +77,10 @@ name = "alimask_api"
 required-features = ["cli"]
 
 [[test]]
+name = "cli_bad_input"
+required-features = ["cli"]
+
+[[test]]
 name = "cli_option_rejections"
 required-features = ["cli"]
 

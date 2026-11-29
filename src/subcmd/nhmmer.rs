@@ -546,19 +546,21 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         out,
         "# nhmmer :: search a DNA model, alignment, or sequence against a DNA database"
     )
-    .unwrap();
-    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/").unwrap();
-    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.").unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# HMMER 3.4 (Aug 2023); http://hmmer.org/")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    writeln!(out, "# Copyright (C) 2023 Howard Hughes Medical Institute.")
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# Freely distributed under the BSD open source license."
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     writeln!(
         out,
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
-    .unwrap();
+    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     write_option_header(&mut out, &args, &raw_args)
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
@@ -775,10 +777,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             };
             writeln!(out, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-        writeln!(out, "//").unwrap();
+        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
-    writeln!(out, "[ok]").unwrap();
+    writeln!(out, "[ok]").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
 }
 
