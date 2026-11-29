@@ -12,6 +12,9 @@ use crate::output::{fmt_fixed1, fmt_fixed2, fmt_fixed4, fmt_fixed5, fmt_fixed6, 
 use crate::util::cmath::{c_expf_to_f32, c_log_f64, c_logf_to_f32};
 
 const MAX_HMM_MODEL_LENGTH: usize = 1_000_000;
+/// Node rows reserved up front while reading a record; the tables grow past
+/// this only as node data actually arrives.
+const INITIAL_NODE_CAPACITY: usize = 4096;
 pub(crate) const MAX_ASCII_HMM_LINE_LEN: usize = 1 << 20;
 
 pub(crate) fn read_capped_text_line<B: BufRead>(
@@ -858,7 +861,14 @@ fn read_one_hmm_with_format<B: BufRead>(
         .ok_or_else(|| HmmerError::Format("Missing transition label line".to_string()))?;
 
     // Create the HMM
-    let mut hmm = Hmm::new(m, abc_type, k);
+    // The node tables grow as node lines are read, so a short file with a
+    // huge LENG fails at EOF instead of allocating the whole model first.
+    let mut hmm = Hmm::new(0, abc_type, k);
+    hmm.m = m;
+    let initial_rows = (m + 1).min(INITIAL_NODE_CAPACITY);
+    hmm.t.reserve(initial_rows);
+    hmm.mat.reserve(initial_rows);
+    hmm.ins.reserve(initial_rows);
     hmm.name = name;
     hmm.acc = acc;
     hmm.desc = desc;
@@ -966,8 +976,9 @@ fn read_one_hmm_with_format<B: BufRead>(
                 node
             )));
         }
+        let mut match_row = vec![0.0f32; k];
         for i in 0..k {
-            hmm.mat[node][i] = parse_hmm_value(parts[i + 1])?;
+            match_row[i] = parse_hmm_value(parts[i + 1])?;
         }
 
         let mut annot_idx = k + 1;
@@ -1031,13 +1042,18 @@ fn read_one_hmm_with_format<B: BufRead>(
         let ins_line = lines
             .next_line()?
             .ok_or_else(|| HmmerError::Format(format!("Missing node {} insert line", node)))?;
-        parse_emission_line(&ins_line, k, &mut hmm.ins[node])?;
+        let mut ins_row = vec![0.0f32; k];
+        parse_emission_line(&ins_line, k, &mut ins_row)?;
 
         // Transition line
         let trans_line = lines
             .next_line()?
             .ok_or_else(|| HmmerError::Format(format!("Missing node {} transition line", node)))?;
-        parse_transition_line(&trans_line, &mut hmm.t[node])?;
+        let mut t_row = [0.0f32; NTRANSITIONS];
+        parse_transition_line(&trans_line, &mut t_row)?;
+        hmm.mat.push(match_row);
+        hmm.ins.push(ins_row);
+        hmm.t.push(t_row);
     }
 
     // Read end-of-record marker "//"
@@ -1088,6 +1104,60 @@ fn read_one_hmm_with_format<B: BufRead>(
     }
 
     Ok(Some((hmm, format_version)))
+}
+
+/// Check that `hmm`'s tables and annotation arrays are as large as its
+/// model length and alphabet say, so the writers can index them freely.
+///
+/// `Hmm`'s fields are public, so a caller can change `m`, `abc_k` or a table
+/// after construction; the writers reject such a model instead of panicking.
+pub(crate) fn check_hmm_shape(hmm: &Hmm) -> HmmerResult<()> {
+    let abc = Alphabet::new(hmm.abc_type)?;
+    if hmm.abc_k != abc.k {
+        return Err(HmmerError::InvalidArg(format!(
+            "HMM {} has alphabet size {} but its alphabet has {} residues",
+            hmm.name, hmm.abc_k, abc.k
+        )));
+    }
+    let m = hmm.m;
+    if hmm.t.len() <= m || hmm.mat.len() <= m || hmm.ins.len() <= m {
+        return Err(HmmerError::InvalidArg(format!(
+            "HMM {} probability tables are shorter than its model length {m}",
+            hmm.name
+        )));
+    }
+    if hmm.mat[..=m]
+        .iter()
+        .chain(&hmm.ins[..=m])
+        .any(|row| row.len() < abc.k)
+    {
+        return Err(HmmerError::InvalidArg(format!(
+            "HMM {} has an emission row shorter than its alphabet size {}",
+            hmm.name, abc.k
+        )));
+    }
+    let annotations = [
+        ("RF", hmm.rf.as_ref()),
+        ("MM", hmm.mm.as_ref()),
+        ("CONS", hmm.consensus.as_ref()),
+        ("CS", hmm.cs.as_ref()),
+        ("CA", hmm.ca.as_ref()),
+    ];
+    for (label, annotation) in annotations {
+        if annotation.is_some_and(|a| a.len() <= m) {
+            return Err(HmmerError::InvalidArg(format!(
+                "HMM {} {label} annotation is shorter than its model length {m}",
+                hmm.name
+            )));
+        }
+    }
+    if hmm.map.as_ref().is_some_and(|map| map.len() <= m) {
+        return Err(HmmerError::InvalidArg(format!(
+            "HMM {} MAP annotation is shorter than its model length {m}",
+            hmm.name
+        )));
+    }
+    Ok(())
 }
 
 fn parse_hmmer3_ascii_magic(header: &str) -> HmmerResult<String> {
@@ -1314,6 +1384,7 @@ pub fn write_hmm_with_format<W: std::io::Write>(
     hmm: &Hmm,
     format: HmmAsciiFormat,
 ) -> HmmerResult<()> {
+    check_hmm_shape(hmm)?;
     let k = hmm.abc_k;
 
     if format == HmmAsciiFormat::Hmmer3f {
@@ -1602,6 +1673,12 @@ pub fn write_hmm_with_format<W: std::io::Write>(
 /// and may leave partial output; conversion cannot preserve HMMER3-specific
 /// statistics and annotations.
 pub fn write_hmm_h2_ascii<W: std::io::Write>(w: &mut W, hmm: &Hmm) -> HmmerResult<()> {
+    if hmm.abc_type == AlphabetType::Unknown {
+        return Err(HmmerError::InvalidArg(
+            "Only protein, DNA, RNA HMMs can be saved in H2 format".to_string(),
+        ));
+    }
+    check_hmm_shape(hmm)?;
     let abc = Alphabet::new(hmm.abc_type)?;
     let bg = crate::bg::Bg::new(&abc);
     let k = hmm.abc_k;
@@ -1949,6 +2026,30 @@ mod tests {
     }
 
     #[test]
+    fn writers_reject_hmm_whose_tables_disagree_with_its_shape() {
+        let mutations: [fn(&mut Hmm); 7] = [
+            |h| h.m = 5,
+            |h| h.abc_k = 25,
+            |h| h.mat[1].truncate(3),
+            |h| h.ins.truncate(1),
+            |h| h.rf = Some(vec![b'x'; 1]),
+            |h| h.map = Some(vec![0; 1]),
+            |h| h.abc_type = AlphabetType::Unknown,
+        ];
+        for mutate in mutations {
+            let mut hmm = minimal_hmm("bad", AlphabetType::Amino);
+            mutate(&mut hmm);
+            assert!(write_hmm(&mut Vec::new(), &hmm).is_err());
+            assert!(write_hmm_h2_ascii(&mut Vec::new(), &hmm).is_err());
+            assert!(crate::hmmfile_binary::write_binary_hmm(&mut Vec::new(), &hmm).is_err());
+        }
+        let hmm = minimal_hmm("good", AlphabetType::Dna);
+        write_hmm(&mut Vec::new(), &hmm).unwrap();
+        write_hmm_h2_ascii(&mut Vec::new(), &hmm).unwrap();
+        crate::hmmfile_binary::write_binary_hmm(&mut Vec::new(), &hmm).unwrap();
+    }
+
+    #[test]
     fn rejects_excessive_ascii_model_length_before_allocating() {
         let input = format!(
             "HMMER3/f\nNAME  huge\nLENG  {}\nALPH  amino\nHMM          A C D E F G H I K L M N P Q R S T V W Y\n",
@@ -1957,6 +2058,20 @@ mod tests {
 
         let err = read_hmms_from_str(&input).unwrap_err();
         assert!(err.to_string().contains("Invalid model length"));
+    }
+
+    #[test]
+    fn truncated_ascii_record_with_maximal_model_length_fails_at_eof() {
+        let input = format!(
+            "HMMER3/f\nNAME  huge\nLENG  {MAX_HMM_MODEL_LENGTH}\nALPH  amino\nHMM          A C D E F G H I K L M N P Q R S T V W Y\n            m->m     m->i     m->d     i->m     i->i     d->m     d->d\n  {ins}\n  {trans}\n",
+            ins = ["3.0"; 20].join(" "),
+            trans = ["0.5"; 7].join(" "),
+        );
+        let err = read_hmms_from_str(&input).unwrap_err();
+        assert!(
+            err.to_string().contains("Missing node 1 match line"),
+            "{err}"
+        );
     }
 
     #[test]

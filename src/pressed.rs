@@ -67,10 +67,20 @@ fn read_u8<R: Read>(r: &mut R) -> HmmerResult<u8> {
     Ok(buf[0])
 }
 
-/// Read exactly `n` bytes from `r` into a fresh `Vec<u8>`.
+/// Read exactly `n` bytes from `r` into a fresh `Vec<u8>`. The buffer grows
+/// only as data arrives, so a truncated record that claims a huge size fails
+/// at EOF instead of allocating that size first.
 fn read_bytes<R: Read>(r: &mut R, n: usize) -> HmmerResult<Vec<u8>> {
-    let mut buf = vec![0u8; n];
-    r.read_exact(&mut buf).map_err(HmmerError::Io)?;
+    let mut buf = Vec::with_capacity(n.min(1 << 16));
+    r.by_ref()
+        .take(n as u64)
+        .read_to_end(&mut buf)
+        .map_err(HmmerError::Io)?;
+    if buf.len() != n {
+        return Err(HmmerError::Io(std::io::Error::from(
+            ErrorKind::UnexpectedEof,
+        )));
+    }
     Ok(buf)
 }
 
@@ -223,6 +233,32 @@ fn write_annotation<W: Write>(w: &mut W, annotation: Option<&[u8]>, m: usize) ->
     }
 }
 
+/// Check that `om`'s striped score vectors are as large as its model length
+/// and alphabet say, so the pressed writers can index them freely.
+fn check_oprofile_shape(om: &OProfile) -> HmmerResult<()> {
+    let (q16, q8, q4) = (nqb(om.m), nqw(om.m), nqf(om.m));
+    let kp = om.abc_kp;
+    let rows_ok = |rows: usize, width: usize, lens: &mut dyn Iterator<Item = usize>| {
+        rows >= kp && lens.take(kp).all(|len| len >= width)
+    };
+    let ok = rows_ok(
+        om.sbv.len(),
+        q16 + P7O_EXTRA_SB,
+        &mut om.sbv.iter().map(Vec::len),
+    ) && rows_ok(om.rbv.len(), q16, &mut om.rbv.iter().map(Vec::len))
+        && rows_ok(om.rwv.len(), q8, &mut om.rwv.iter().map(Vec::len))
+        && rows_ok(om.rfv.len(), q4, &mut om.rfv.iter().map(Vec::len))
+        && om.twv.len() >= 8 * q8
+        && om.tfv.len() >= 8 * q4;
+    if !ok {
+        return Err(HmmerError::InvalidArg(format!(
+            "Optimized profile {} score vectors do not match its model length {} and alphabet size {}",
+            om.name, om.m, kp
+        )));
+    }
+    Ok(())
+}
+
 /// Write one C HMMER3/f `.h3f` MSV-filter record.
 /// `w` receives one native-endian binary record at its current position.
 /// `hmm` and `om` must describe the same alphabet and model. `offsets`
@@ -236,6 +272,7 @@ pub fn write_h3f_record<W: Write>(
     offsets: [i64; P7_NOFFSETS],
 ) -> HmmerResult<()> {
     let abc_type = alphabet_type_code(hmm.abc_type)?;
+    check_oprofile_shape(om)?;
     let q16 = nqb(om.m);
     let q16x = q16 + P7O_EXTRA_SB;
 
@@ -287,6 +324,7 @@ pub fn write_h3f_record<W: Write>(
 /// leave a partial record in the writer.
 pub fn write_h3p_record<W: Write>(w: &mut W, hmm: &Hmm, om: &OProfile) -> HmmerResult<()> {
     let abc_type = alphabet_type_code(hmm.abc_type)?;
+    check_oprofile_shape(om)?;
     let q8 = nqw(om.m);
     let q4 = nqf(om.m);
 
@@ -668,8 +706,10 @@ where
 /// Validate that hydrated pressed optimized profiles line up with `.h3m`
 /// HMM records in count and order before scan code indexes them in parallel.
 /// `hmms` and `oprofiles` must be in database record order. Returns a format
-/// error on a count, name, model-length, or alphabet-dimension mismatch;
-/// this does not compare every numerical scoring parameter.
+/// error on a count, name, model-length, or alphabet-dimension mismatch, and
+/// an invalid-argument error when a model's or profile's tables are smaller
+/// than its length and alphabet say; this does not compare every numerical
+/// scoring parameter.
 pub fn validate_pressed_oprofiles_match_hmms(
     hmms: &[Hmm],
     oprofiles: &[OProfile],
@@ -703,6 +743,8 @@ pub fn validate_pressed_oprofiles_match_hmms(
                 om.abc_kp
             )));
         }
+        crate::hmmfile::check_hmm_shape(hmm)?;
+        check_oprofile_shape(om)?;
     }
 
     Ok(())
@@ -1685,6 +1727,33 @@ mod tests {
     fn writer_rejects_pressed_cstr_with_embedded_nul() {
         let err = write_len_prefixed_cstr(&mut Vec::new(), "bad\0name").unwrap_err();
         assert!(err.to_string().contains("embedded NUL"));
+    }
+
+    #[test]
+    fn writers_and_validation_reject_oprofile_whose_vectors_disagree_with_its_shape() {
+        let hmm = fn3_hmm();
+        let good = oprofile_for_press(&hmm);
+        let mutations: [fn(&mut OProfile); 6] = [
+            |om| om.m += 100,
+            |om| om.abc_kp += 1,
+            |om| om.sbv[3].truncate(1),
+            |om| om.rwv.truncate(2),
+            |om| om.twv.clear(),
+            |om| om.rfv[0].clear(),
+        ];
+        for mutate in mutations {
+            let mut om = good.clone();
+            mutate(&mut om);
+            assert!(write_h3f_record(&mut Vec::new(), &hmm, &om, [0; 3]).is_err());
+            assert!(write_h3p_record(&mut Vec::new(), &hmm, &om).is_err());
+            assert!(validate_pressed_oprofiles_match_hmms(
+                std::slice::from_ref(&hmm),
+                std::slice::from_ref(&om)
+            )
+            .is_err());
+        }
+        write_h3f_record(&mut Vec::new(), &hmm, &good, [0; 3]).unwrap();
+        write_h3p_record(&mut Vec::new(), &hmm, &good).unwrap();
     }
 
     #[test]

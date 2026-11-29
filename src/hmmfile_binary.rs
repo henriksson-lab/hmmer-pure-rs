@@ -72,6 +72,26 @@ fn read_f32<R: Read>(r: &mut R) -> HmmerResult<f32> {
     Ok(f32::from_ne_bytes(buf))
 }
 
+/// Read `n` native-endian `f32`s, growing the buffer only as data arrives.
+fn read_f32_block<R: Read>(r: &mut R, n: usize) -> HmmerResult<Vec<f32>> {
+    const CHUNK: usize = 1 << 14;
+    let mut out = Vec::with_capacity(n.min(CHUNK));
+    let mut buf = vec![0u8; 4 * n.min(CHUNK)];
+    while out.len() < n {
+        let take = (n - out.len()).min(CHUNK);
+        let bytes = &mut buf[..4 * take];
+        r.read_exact(bytes).map_err(HmmerError::Io)?;
+        out.extend(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_ne_bytes(*b)),
+        );
+    }
+    Ok(out)
+}
+
 /// Read a length-prefixed C-string: `i32` length including trailing NUL, then bytes.
 /// Matches C `read_bin_string`, which treats any `len <= 0` as a NULL string
 /// with no error (the writer's NULL convention emits `len = 0`).
@@ -177,29 +197,20 @@ pub fn read_binary_hmm<R: Read>(r: &mut R) -> HmmerResult<Option<Hmm>> {
         _ => 20,
     };
 
-    let mut hmm = Hmm::new(m, abc_type, k);
+    // Read match emissions mat[1..M][0..K-1], insert emissions
+    // ins[0..M][0..K-1] and transitions t[0..M][0..6]. The blocks are read
+    // before the model is allocated, so a truncated record with a huge M
+    // fails at EOF instead of allocating the whole model first.
+    let mat = read_f32_block(r, m * k)?;
+    let ins = read_f32_block(r, (m + 1) * k)?;
+    let trans = read_f32_block(r, (m + 1) * NTRANSITIONS)?;
+
+    let mut hmm = Hmm::new(0, abc_type, k);
+    hmm.m = m;
     hmm.flags = flags;
-
-    // Read match emissions: mat[1..M][0..K-1]
-    for node in 1..=m {
-        for x in 0..k {
-            hmm.mat[node][x] = read_f32(r)?;
-        }
-    }
-
-    // Read insert emissions: ins[0..M][0..K-1]
-    for node in 0..=m {
-        for x in 0..k {
-            hmm.ins[node][x] = read_f32(r)?;
-        }
-    }
-
-    // Read transitions: t[0..M][0..6]
-    for node in 0..=m {
-        for t in 0..NTRANSITIONS {
-            hmm.t[node][t] = read_f32(r)?;
-        }
-    }
+    hmm.mat.extend(mat.chunks_exact(k).map(<[f32]>::to_vec));
+    hmm.ins = ins.chunks_exact(k).map(<[f32]>::to_vec).collect();
+    hmm.t = trans.as_chunks::<NTRANSITIONS>().0.to_vec();
 
     // Read name
     hmm.name = read_string(r)?;
@@ -371,6 +382,7 @@ pub fn write_binary_hmm_with_format<W: std::io::Write>(
     hmm: &Hmm,
     format: HmmAsciiFormat,
 ) -> HmmerResult<()> {
+    crate::hmmfile::check_hmm_shape(hmm)?;
     let k = hmm.abc_k;
     let mut flags = hmm.flags;
     if hmm.acc.is_some() {
@@ -661,6 +673,19 @@ mod tests {
         assert!(
             matches!(err, HmmerError::Format(msg) if msg.contains("Invalid binary HMM model length"))
         );
+    }
+
+    #[test]
+    fn truncated_record_with_maximal_model_length_fails_at_eof() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&MAGIC_3F.to_ne_bytes());
+        buf.extend_from_slice(&0i32.to_ne_bytes()); // flags
+        buf.extend_from_slice(&MAX_BINARY_HMM_MODEL_LENGTH.to_ne_bytes());
+        buf.extend_from_slice(&3i32.to_ne_bytes()); // amino
+        buf.extend_from_slice(&[0u8; 100]); // far fewer floats than M*K
+
+        let err = read_binary_hmm(&mut Cursor::new(buf)).unwrap_err();
+        assert!(matches!(err, HmmerError::Io(e) if e.kind() == ErrorKind::UnexpectedEof));
     }
 
     #[test]
