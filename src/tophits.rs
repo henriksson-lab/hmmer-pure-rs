@@ -770,6 +770,7 @@ pub fn included_alignment(
             ss_cons: None,
             sa_cons: None,
             pp_cons: pp_consensus(&pp_totals, &pp_counts),
+            cutoffs: crate::msa::StockholmCutoffs::default(),
         });
     }
 
@@ -839,6 +840,7 @@ pub fn included_alignment(
         ss_cons: None,
         sa_cons: None,
         pp_cons: pp_consensus(&pp_totals, &pp_counts),
+        cutoffs: crate::msa::StockholmCutoffs::default(),
     })
 }
 

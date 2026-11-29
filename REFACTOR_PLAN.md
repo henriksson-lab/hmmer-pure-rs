@@ -286,7 +286,7 @@ Groundwork tasks:
 - [x] **`Msa::from_rows`.** Add `Msa::from_rows(name, Vec<(String, Vec<u8>)>)`; it becomes public through the existing private `msa_from_rows`.
 - [ ] **New writers.** Add a Stockholm/Pfam writer for a plain `Msa`, plus `Msa → FullStockholm`. Move the A2M and Stockholm writers out of hmmalign. (A2M moved to `msa::write_a2m`; `write_msa` uses `report::write_stockholm_msa_inner` for Stockholm/Pfam. Still three Stockholm writers — that one, hmmalign's `TextMsa` writer and `write_stockholm_full`; unify when hmmalign returns a real `Msa` in Phase 2 row 9.)
 - [x] **Single entry point.** `msa::write_msa(out, &Msa, MsaFormat, is_amino)` covers Stockholm, Pfam, A2M, PSIBLAST, AFA, Clustal, ClustalLike, SELEX, PHYLIP and PHYLIPS.
-- [ ] **Alphabet guessing.** `guess_alphabet(&Msa)` and `guess_alphabet_from_sequences` go in `alphabet.rs`. The copies to remove are in hmmbuild :1395, alimask :616, nhmmer and makehmmerdb :400. (Checked 2026-11-28: hmmbuild and alimask are identical, but nhmmer's and makehmmerdb's differ — verify each against C `esl_msa_GuessAlphabet` / `esl_sq_GuessAlphabet` before merging; do it with Phase 2 rows 3 and 8.)
+- [x] **Alphabet guessing** (done in Phase 2 row 8, except nhmmer's; see TODO.md). `guess_alphabet(&Msa)` and `guess_alphabet_from_sequences` go in `alphabet.rs`. The copies to remove are in hmmbuild :1395, alimask :616, nhmmer and makehmmerdb :400. (Checked 2026-11-28: hmmbuild and alimask are identical, but nhmmer's and makehmmerdb's differ — verify each against C `esl_msa_GuessAlphabet` / `esl_sq_GuessAlphabet` before merging; do it with Phase 2 rows 3 and 8.)
 
 ### 1e. In-memory readers — done 2026-11-28
 - [x] **HMM files.** (`hmmfile::HmmReader` streams records from a path, any `Read` or bytes, detecting gzip and ASCII/binary from the leading bytes; `read_hmms_from_bytes` / `read_hmms_from_reader` collect them.) `read_hmms_from_bytes(&[u8])` / `read_hmms_from_reader(impl Read)` with format and gzip auto-detection, matching what the path versions do.
@@ -390,6 +390,27 @@ Progress:
   `nnew == 0 && nseq <= prev`). The jackhmmer CLI loop uses it; output, tables,
   `-A` and `--chkali` files identical to the baseline; +0.5% instructions.
   `tests/jackhmmer_api.rs`, `examples/jackhmmer.rs`.
+- [x] Row 8 hmmbuild (2026-11-29). `model_build.rs`: `BuildOptions {
+  architecture: Architecture::{Fast{symfrac}, Hand}, fragment_threshold,
+  weighting, effective_seqs, prior, calibration, seed, max_insert_length,
+  window_length, window_beta, gap_open, gap_extend, single_sequence_matrix }`,
+  `ModelBuilder::{new, build, write_processed_alignment}`,
+  `mean_match_relative_entropy`. `Msa` now carries its Stockholm `cutoffs`
+  (as `ESL_MSA` does; `StockholmMsa.cutoffs` removed) and gains
+  `guess_alphabet()` (C `esl_msa_GuessAlphabet`) and a crate-internal
+  file-style guesser; `alphabet::guess_alphabet_from_counts` (C
+  `esl_abc_GuessAlphabet`) moved out of makehmmerdb. The CLI keeps file
+  concerns: reading, `set_msa_name` (now ported), the summary table.
+  C-parity fixes (TODO.md): file-based model naming and the multi-MSA name
+  check, `-n` renames the alignment (so `-O` too), `--singlemx` builds
+  multi-sequence alignments normally, C's alphabet guess. Duplicates removed:
+  hmmbuild/alimask alphabet guessers, the `-O` writer's reliance on a second
+  full-Stockholm parse. `tests/hmmbuild_api.rs` (tutorial alignments, an
+  in-memory alignment, `--singlemx`, `--hand` error, all vs CLI);
+  four new C-parity tests; `examples/hmmbuild.rs`.
+  Follow-up: nhmmer's MSA/sequence query building should use
+  `ModelBuilder`/`SequenceModelBuilder` and the shared guessers (row 3
+  follow-up); the remaining Easel per-format alphabet scanners.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

@@ -470,6 +470,71 @@ impl Alphabet {
     }
 }
 
+/// C: esl_abc_GuessAlphabet (hmmer/easel/esl_alphabet.c)
+///
+/// Guess the alphabet of a residue sample from its A..Z histogram `ct`
+/// (case folded; other characters not counted). `None` when the sample has
+/// ten residues or fewer, or is ambiguous.
+pub fn guess_alphabet_from_counts(ct: &[i64; 26]) -> Option<AlphabetType> {
+    let idx = |c: u8| (c - b'A') as usize;
+    let aaonly = b"EFIJLOPQZ";
+    let allcanon = b"ACG";
+    let aacanon = b"DHKMRSVWY";
+
+    let n: i64 = ct.iter().sum();
+
+    let (mut n1, mut x1) = (0i64, 0i32);
+    for &c in aaonly {
+        let x = ct[idx(c)];
+        if x > 0 {
+            n1 += x;
+            x1 += 1;
+        }
+    }
+    let (mut n2, mut x2) = (0i64, 0i32);
+    for &c in allcanon {
+        let x = ct[idx(c)];
+        if x > 0 {
+            n2 += x;
+            x2 += 1;
+        }
+    }
+    let (mut n3, mut x3) = (0i64, 0i32);
+    for &c in aacanon {
+        let x = ct[idx(c)];
+        if x > 0 {
+            n3 += x;
+            x3 += 1;
+        }
+    }
+    let nt = ct[idx(b'T')];
+    let xt = if nt != 0 { 1 } else { 0 };
+    let nu = ct[idx(b'U')];
+    let xu = if nu != 0 { 1 } else { 0 };
+    let nx = ct[idx(b'X')];
+    let nn = ct[idx(b'N')];
+    let xn = if nn != 0 { 1 } else { 0 };
+
+    if n <= 10 {
+        None
+    } else if n > 2000 && nn == n {
+        Some(AlphabetType::Dna)
+    } else if n1 > 0 {
+        Some(AlphabetType::Amino)
+    } else if (n - (n2 + nt + nn)) as f64 <= 0.02 * n as f64 && x2 + xt == 4 {
+        Some(AlphabetType::Dna)
+    } else if (n - (n2 + nu + nn)) as f64 <= 0.02 * n as f64 && x2 + xu == 4 {
+        Some(AlphabetType::Rna)
+    } else if (n - (n1 + n2 + n3 + nn + nt + nx)) as f64 <= 0.02 * n as f64
+        && n3 > n2
+        && x1 + x2 + x3 + xn + xt >= 15
+    {
+        Some(AlphabetType::Amino)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

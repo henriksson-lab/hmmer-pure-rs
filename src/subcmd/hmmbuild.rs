@@ -8,14 +8,14 @@ use clap::{ArgAction, Parser};
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
 use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::builder;
-use hmmer_pure_rs::builder::Builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::hmmfile;
+use hmmer_pure_rs::model_build::mean_match_relative_entropy;
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::{fmt_fixed3, fmt_width6_3, fmt_width8_2};
 use hmmer_pure_rs::prior::PriorStrategy;
 use hmmer_pure_rs::seqmodel;
-use hmmer_pure_rs::util::cmath::{c_log_f64, ESL_CONST_LOG2R};
+use hmmer_pure_rs::{Architecture, BuildOptions, ModelBuilder, ScoreMatrixSource};
 
 #[derive(Parser)]
 #[command(
@@ -210,21 +210,6 @@ struct Args {
     /// Pretend all inserts are length <= n
     #[arg(long = "maxinsertlen", value_parser = parse_maxinsertlen)]
     max_insert_len: Option<usize>,
-}
-
-struct BuildAlignment {
-    msa: msa::Msa,
-    cutoffs: msa::StockholmCutoffs,
-    force_hand_arch: bool,
-    original_stockholm: Option<msa::FullStockholm>,
-}
-
-impl std::ops::Deref for BuildAlignment {
-    type Target = msa::Msa;
-
-    fn deref(&self) -> &Self::Target {
-        &self.msa
-    }
 }
 
 fn parse_positive_f64(s: &str) -> Result<f64, String> {
@@ -449,7 +434,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
     }
 
-    let alignments = read_build_alignments_maybe_stdin(&args.msafile, args.informat.as_deref())
+    let mut alignments = read_build_alignments_maybe_stdin(&args.msafile, args.informat.as_deref())
         .unwrap_or_else(|e| {
             eprintln!("Error reading MSA file: {}", e);
             std::process::exit(1);
@@ -469,12 +454,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     } else if args.amino {
         Alphabet::amino()
     } else {
-        Alphabet::new(
-            guess_msa_alphabet(&first_alignment.msa).unwrap_or_else(|e| {
-                eprintln!("{e}; please specify --amino, --dna, or --rna");
-                std::process::exit(1);
-            }),
-        )
+        Alphabet::new(guess_msa_alphabet(first_alignment).unwrap_or_else(|e| {
+            eprintln!("{e}; please specify --amino, --dna, or --rna");
+            std::process::exit(1);
+        }))
     };
     for alignment in &alignments {
         if let Err(e) = alignment.validate_digitizable(&abc) {
@@ -485,16 +468,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let bg = Bg::new(&abc);
     let nucleotide_singlemx =
         args.singlemx && matches!(abc.abc_type, AlphabetType::Dna | AlphabetType::Rna);
-    let singlemx_popen = if nucleotide_singlemx && !popen_was_requested {
-        0.03125
-    } else {
-        args.popen
-    };
-    let singlemx_pextend = if nucleotide_singlemx && !pextend_was_requested {
-        0.75
-    } else {
-        args.pextend
-    };
     // The label hmmbuild echoes for --singlemx. C prints the --mxfile path
     // (hmmbuild.c, "# subst score matrix (file)") when one is given, otherwise
     // the --mx value, with DNA1 substituted for nucleotide input
@@ -505,7 +478,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         None => args.matrix.clone(),
     };
     let score_matrix = if args.singlemx {
-        if let Some(path) = args.mxfile.as_ref() {
+        Some(if let Some(path) = args.mxfile.as_ref() {
             seqmodel::ScoreMatrix::from_file_for_alphabet(path, &abc).unwrap_or_else(|e| {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
@@ -520,9 +493,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             })
-        }
+        })
     } else {
-        seqmodel::ScoreMatrix::blosum62()
+        None
     };
 
     let mut summary_file = args.summary_out.as_ref().map(|p| {
@@ -828,7 +801,55 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             std::process::exit(1);
         })
     });
-    let calibration_config = CalibrationConfig {
+    let mut options = BuildOptions::default();
+    options.architecture = if args.hand {
+        Architecture::Hand
+    } else {
+        Architecture::Fast {
+            symfrac: args.symfrac,
+        }
+    };
+    options.fragment_threshold = args.fragthresh;
+    options.weighting = if args.wnone {
+        builder::RelativeWeighting::None
+    } else if args.wgsc {
+        builder::RelativeWeighting::Gsc
+    } else if args.wblosum {
+        builder::RelativeWeighting::Blosum {
+            identity_cutoff: args.wid,
+        }
+    } else if args.wgiven {
+        builder::RelativeWeighting::Given
+    } else {
+        builder::RelativeWeighting::PositionBased
+    };
+    options.effective_seqs = if args.enone {
+        builder::EffectiveSeqNumber::None
+    } else if args.eclust {
+        builder::EffectiveSeqNumber::Cluster {
+            identity_cutoff: args.eid,
+        }
+    } else if let Some(eset) = args.eset {
+        builder::EffectiveSeqNumber::Set(eset)
+    } else if args.eentexp {
+        builder::EffectiveSeqNumber::EntropyExp {
+            target_re: args.ere,
+            target_sigma: Some(args.esigma),
+        }
+    } else {
+        builder::EffectiveSeqNumber::Entropy {
+            target_re: args.ere,
+            target_sigma: Some(args.esigma),
+        }
+    };
+    options.prior = if args.pnone {
+        PriorStrategy::None
+    } else if args.plaplace {
+        PriorStrategy::Laplace
+    } else {
+        PriorStrategy::Default
+    };
+    options.calibration = CalibrationConfig {
         em_l: args.em_l,
         em_n: args.em_n,
         ev_l: args.ev_l,
@@ -837,137 +858,60 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         ef_n: args.ef_n,
         eft: args.eft,
     };
+    options.seed = args.seed;
+    options.max_insert_length = args.max_insert_len;
+    options.window_length = args.w_length;
+    options.window_beta = args.w_beta;
+    options.gap_open = popen_was_requested.then_some(args.popen);
+    options.gap_extend = pextend_was_requested.then_some(args.pextend);
+    options.single_sequence_matrix = score_matrix.map(ScoreMatrixSource::Matrix);
+    let model_builder = ModelBuilder::new(abc.abc_type, options).unwrap_or_else(|e| {
+        eprintln!(
+            "\nError: Failed to set single query seq score system:\n{}\n",
+            crate::subcmd::error_detail(&e)
+        );
+        std::process::exit(1);
+    });
 
-    for (idx, alignment) in alignments.iter().enumerate() {
-        let hand_arch = args.hand || alignment.force_hand_arch;
-        if hand_arch && alignment.rf.is_none() {
+    let mut nnamed = 0usize;
+    for (idx, alignment) in alignments.iter_mut().enumerate() {
+        if let Err(msg) = set_msa_name(
+            alignment,
+            idx + 1,
+            &mut nnamed,
+            args.name.as_deref(),
+            &args.msafile,
+        ) {
+            // p7_Fail("%s\n", errmsg)
+            eprintln!("\nError: {msg}\n");
+            std::process::exit(1);
+        }
+        let alignment = &*alignment;
+        if args.hand && alignment.rf.is_none() {
             eprintln!("Model file does not contain an RF line, required for --hand.");
             std::process::exit(1);
         }
-        if args.singlemx && alignment.nseq != 1 {
-            eprintln!("Error: hmmbuild --singlemx requires alignments with exactly one sequence");
-            std::process::exit(1);
-        }
-        let weighting_strategy = if args.wnone {
-            builder::RelativeWeighting::None
-        } else if args.wgsc {
-            builder::RelativeWeighting::Gsc
-        } else if args.wblosum {
-            builder::RelativeWeighting::Blosum {
-                identity_cutoff: args.wid,
-            }
-        } else if args.wgiven {
-            builder::RelativeWeighting::Given
-        } else {
-            builder::RelativeWeighting::PositionBased
-        };
         if let Some(ref mut out) = msa_out {
-            let model_mask = builder::model_mask_from_msa(
-                alignment,
-                &abc,
-                args.symfrac,
-                args.fragthresh,
-                hand_arch,
-                weighting_strategy,
-            );
-            write_processed_msa(
-                out,
-                alignment,
-                &model_mask,
-                &abc,
-                args.fragthresh,
-                hand_arch,
-                weighting_strategy,
-            );
+            model_builder
+                .write_processed_alignment(out, alignment)
+                .unwrap_or_else(|e| {
+                    eprintln!("Error writing processed alignment: {e}");
+                    std::process::exit(1);
+                });
         }
-        let mut hmm = if args.singlemx {
-            build_single_sequence_hmm(
-                alignment,
-                &abc,
-                &bg,
-                &score_matrix,
-                singlemx_popen,
-                singlemx_pextend,
-                args.seed,
-                calibration_config,
-                args.w_length,
-                args.w_beta,
-            )
-        } else {
-            builder::build_hmm_from_msa_with_prior_and_max_insert(
-                alignment,
-                &abc,
-                &bg,
-                args.symfrac,
-                args.fragthresh,
-                hand_arch,
-                weighting_strategy,
-                if args.enone {
-                    builder::EffectiveSeqNumber::None
-                } else if args.eclust {
-                    builder::EffectiveSeqNumber::Cluster {
-                        identity_cutoff: args.eid,
-                    }
-                } else if let Some(eset) = args.eset {
-                    builder::EffectiveSeqNumber::Set(eset)
-                } else if args.eentexp {
-                    builder::EffectiveSeqNumber::EntropyExp {
-                        target_re: args.ere,
-                        target_sigma: Some(args.esigma),
-                    }
-                } else {
-                    builder::EffectiveSeqNumber::Entropy {
-                        target_re: args.ere,
-                        target_sigma: Some(args.esigma),
-                    }
-                },
-                if args.pnone {
-                    PriorStrategy::None
-                } else if args.plaplace {
-                    PriorStrategy::Laplace
-                } else {
-                    PriorStrategy::Default
-                },
-                calibration_config,
-                args.seed,
-                args.max_insert_len,
-            )
+        let hmm = model_builder.build(alignment).unwrap_or_else(|e| {
             // hmmbuild.c:1045: p7_Fail("build failed: %s", bld->errbuf).
-            .unwrap_or_else(|e| {
-                eprintln!("\nError: build failed: {e}");
-                std::process::exit(1);
-            })
-        };
-        if args.singlemx {
-            // Nothing to do: p7_SingleBuilder() already calibrated with this
-            // builder's seed/config and set max_length from w_len/w_beta.
-        } else if popen_was_requested || pextend_was_requested {
-            apply_window_length_options(&mut hmm, abc.abc_type, args.w_length, args.w_beta);
-            // C (hmmbuild.c:1047) overrides the gap parameters after p7_Builder
-            // has already calibrated the model and does not recalibrate, so the
-            // STATS lines describe the model before the override. Match that.
-            apply_fixed_gap_params(
-                &mut hmm,
-                popen_was_requested.then_some(args.popen),
-                pextend_was_requested.then_some(args.pextend),
-            );
-        } else {
-            apply_window_length_options(&mut hmm, abc.abc_type, args.w_length, args.w_beta);
-        }
-        builder::copy_stockholm_cutoffs_to_hmm(alignment.cutoffs, &mut hmm);
-
-        if let Some(ref name) = args.name {
-            hmm.name = name.clone();
-        }
+            eprintln!("\nError: build failed: {}", crate::subcmd::error_detail(&e));
+            std::process::exit(1);
+        });
 
         let rel_entropy = mean_match_relative_entropy(&hmm, &bg);
         let description = hmm.desc.as_deref().unwrap_or("");
         // hmmbuild.c:1291-1311 prints msa->name here, not hmm->name. The two
         // differ under --singlemx, where p7_SingleBuilder names the model after
         // the sequence (seqmodel.c:88) while the table still shows the
-        // alignment's name. -n renames the MSA before the build
-        // (hmmbuild.c:1361-1363), so it shows here too.
-        let table_name: &str = args.name.as_deref().unwrap_or(&alignment.msa.name);
+        // alignment's name (set by set_msa_name, including -n).
+        let table_name: &str = &alignment.name;
         if abc.abc_type == AlphabetType::Amino {
             writeln!(
                 summary,
@@ -1012,162 +956,99 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 fn read_build_alignments_maybe_stdin(
     path: &std::path::Path,
     format: Option<&str>,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<BuildAlignment>> {
+) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
+    let stdin = path == std::path::Path::new("-");
+    macro_rules! read_with {
+        ($from_reader:path, $from_path:path) => {
+            if stdin {
+                let mut reader = std::io::stdin().lock();
+                $from_reader(&mut reader, "alignment".to_string())
+            } else {
+                $from_path(path)
+            }
+        };
+    }
+    // Easel's A2M reader sets an implied RF line (x for consensus columns,
+    // . for inserts; esl_msafile_a2m.c:522-528), but C hmmbuild only consults
+    // RF under --hand; the RF line is carried into the model either way.
     if format.is_some_and(is_a2m_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_a2m_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_a2m(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                // Easel's A2M reader sets an implied RF line (x for consensus
-                // columns, . for inserts; esl_msafile_a2m.c:522-528), but C
-                // hmmbuild only consults RF under --hand. Without it the
-                // architecture comes from --symfrac like any other format,
-                // so a lowercase (insert) A2M column can still become a match
-                // state. The RF line is carried into the model's RF annotation
-                // either way.
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
+        read_with!(msa::read_a2m_from_reader, msa::read_a2m)
     } else if format.is_some_and(is_afa_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_afa_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_afa(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
+        read_with!(msa::read_afa_from_reader, msa::read_afa)
     } else if format.is_some_and(is_psiblast_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_psiblast_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_psiblast(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
+        read_with!(msa::read_psiblast_from_reader, msa::read_psiblast)
     } else if format.is_some_and(is_clustal_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_clustal_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_clustal(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
+        read_with!(msa::read_clustal_from_reader, msa::read_clustal)
     } else if format.is_some_and(is_selex_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_selex_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_selex(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
+        read_with!(msa::read_selex_from_reader, msa::read_selex)
     } else if format.is_some_and(is_phylip_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_phylip_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_phylip(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
+        read_with!(msa::read_phylip_from_reader, msa::read_phylip)
     } else if format.is_some_and(is_phylips_msa_format) {
-        let msas = if path == std::path::Path::new("-") {
-            let stdin = std::io::stdin();
-            let mut reader = stdin.lock();
-            msa::read_phylips_from_reader(&mut reader, "alignment".to_string())
-        } else {
-            msa::read_phylips(path)
-        }?;
-        Ok(msas
-            .into_iter()
-            .map(|msa| BuildAlignment {
-                msa,
-                cutoffs: msa::StockholmCutoffs::default(),
-                force_hand_arch: false,
-                original_stockholm: None,
-            })
-            .collect())
-    } else if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
+        read_with!(msa::read_phylips_from_reader, msa::read_phylips)
+    } else if stdin {
         let mut bytes = Vec::new();
-        stdin.lock().read_to_end(&mut bytes)?;
-        let preserved = msa::read_stockholm_preserved_from_reader(BufReader::new(&bytes[..]))?;
-        let full = msa::read_stockholm_full_from_reader(BufReader::new(&bytes[..]))?;
-        Ok(preserved
-            .into_iter()
-            .zip(full)
-            .map(|(record, original_stockholm)| BuildAlignment {
-                msa: record.msa,
-                cutoffs: record.cutoffs,
-                force_hand_arch: false,
-                original_stockholm: Some(original_stockholm),
-            })
-            .collect())
+        std::io::stdin().lock().read_to_end(&mut bytes)?;
+        Ok(
+            msa::read_stockholm_preserved_from_reader(BufReader::new(&bytes[..]))?
+                .into_iter()
+                .map(|record| record.msa)
+                .collect(),
+        )
     } else {
-        let full = msa::read_stockholm_full(path)?;
         Ok(msa::read_stockholm_preserved(path)?
             .into_iter()
-            .zip(full)
-            .map(|(record, original_stockholm)| BuildAlignment {
-                msa: record.msa,
-                cutoffs: record.cutoffs,
-                force_hand_arch: false,
-                original_stockholm: Some(original_stockholm),
-            })
+            .map(|record| record.msa)
             .collect())
     }
+}
+
+/// C: set_msa_name (hmmer/src/hmmbuild.c)
+///
+/// Name alignment number `nali` (from 1) before it is built: `-n`, else its
+/// own name, else (first alignment only) the file name without suffix. In a
+/// file of several alignments every one must be named. `nnamed` counts the
+/// alignments that came with a name.
+fn set_msa_name(
+    msa: &mut msa::Msa,
+    nali: usize,
+    nnamed: &mut usize,
+    hmm_name: Option<&str>,
+    path: &std::path::Path,
+) -> Result<(), String> {
+    if nali == 1 {
+        if let Some(name) = hmm_name {
+            msa.name = name.to_string();
+        } else if !msa.name.is_empty() {
+            *nnamed += 1;
+        } else if path != std::path::Path::new("-") {
+            // esl_FileTail(filename, nosuffix=TRUE)
+            msa.name = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+        } else {
+            return Err(
+                "Failed to set model name: msa has no name, no msa filename, and no -n".into(),
+            );
+        }
+    } else {
+        if hmm_name.is_some() {
+            return Err("Oops. Wait. You can't use -n with an alignment database.".into());
+        } else if !msa.name.is_empty() {
+            *nnamed += 1;
+        } else {
+            // C prints cfg->nali + 1 after nali was already incremented
+            // for this alignment, so the number is one past it.
+            return Err(format!(
+                "Oops. Wait. I need name annotation on each alignment in a multi MSA file; failed on #{}",
+                nali + 1
+            ));
+        }
+        if *nnamed != nali {
+            return Err("Oops. Wait. I need name annotation on each alignment in a multi MSA file; first MSA didn't have one".into());
+        }
+    }
+    Ok(())
 }
 
 fn is_supported_msa_format(format: &str) -> bool {
@@ -1218,227 +1099,11 @@ fn is_phylips_msa_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("phylips")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_single_sequence_hmm(
-    msa: &msa::Msa,
-    abc: &Alphabet,
-    bg: &Bg,
-    matrix: &seqmodel::ScoreMatrix,
-    popen: f64,
-    pextend: f64,
-    seed: u32,
-    calibration: hmmer_pure_rs::calibrate::CalibrationConfig,
-    w_length: Option<usize>,
-    w_beta: Option<f64>,
-) -> hmmer_pure_rs::Hmm {
-    let mut dsq = vec![hmmer_pure_rs::alphabet::DSQ_SENTINEL];
-    for &sym in &msa.aseq[0] {
-        if matches!(sym, b'-' | b'.' | b'_' | b'~') || sym.is_ascii_whitespace() {
-            continue;
-        }
-        let code = abc.digitize_symbol(sym);
-        if code == hmmer_pure_rs::alphabet::DSQ_IGNORED || !abc.is_residue(code) {
-            eprintln!(
-                "Error: hmmbuild --singlemx sequence contains non-residue '{}'",
-                sym as char
-            );
-            std::process::exit(1);
-        }
-        dsq.push(code);
-    }
-    if dsq.len() == 1 {
-        eprintln!("Error: hmmbuild --singlemx requires at least one residue");
-        std::process::exit(1);
-    }
-    dsq.push(hmmer_pure_rs::alphabet::DSQ_SENTINEL);
-    let name = msa.sqname[0].as_str();
-    let mut builder = Builder::new(abc.abc_type)
-        .with_seed(seed)
-        .with_calibration(calibration)
-        .with_window(w_length.map(|w| w.min(i32::MAX as usize) as i32), w_beta);
-    builder
-        .set_score_system_from_matrix(matrix.clone(), popen, pextend, bg, abc)
-        .unwrap_or_else(|e| {
-            eprintln!("\nError: Failed to set single query seq score system:\n{e}\n");
-            std::process::exit(1);
-        });
-    // p7_SingleBuilder(), hmmbuild.c:963.
-    let mut hmm = builder
-        .single_builder(name, &dsq, dsq.len() - 2, abc, bg)
-        .unwrap_or_else(|e| {
-            eprintln!("\nError: build failed: {e}");
-            std::process::exit(1);
-        });
-    hmm.eff_nseq = 1.0;
-    if let Some(ref acc) = msa.acc {
-        hmm.acc = Some(acc.clone());
-        hmm.flags |= hmmer_pure_rs::hmm::P7H_ACC;
-    }
-    if let Some(ref desc) = msa.desc {
-        hmm.desc = Some(desc.clone());
-        hmm.flags |= hmmer_pure_rs::hmm::P7H_DESC;
-    }
-    hmm
-}
-
-fn apply_window_length_options(
-    hmm: &mut hmmer_pure_rs::Hmm,
-    alphabet_type: AlphabetType,
-    w_length: Option<usize>,
-    w_beta: Option<f64>,
-) {
-    if !matches!(alphabet_type, AlphabetType::Dna | AlphabetType::Rna) {
-        return;
-    }
-    if let Some(w_length) = w_length {
-        hmm.max_length = w_length.min(i32::MAX as usize) as i32;
-    } else if let Some(w_beta) = w_beta {
-        if w_beta == 0.0 {
-            hmm.max_length = (hmm.m.saturating_mul(4)).min(i32::MAX as usize) as i32;
-        } else {
-            builder::set_max_length_from_beta(hmm, w_beta);
-        }
-    }
-}
-
-fn apply_fixed_gap_params(hmm: &mut hmmer_pure_rs::Hmm, popen: Option<f64>, pextend: Option<f64>) {
-    use hmmer_pure_rs::hmm::{DD, DM, II, IM, MD, MI, MM};
-
-    for node in 0..=hmm.m {
-        if let Some(popen) = popen {
-            hmm.t[node][MM] = (1.0 - 2.0 * popen) as f32;
-            hmm.t[node][MI] = popen as f32;
-            hmm.t[node][MD] = popen as f32;
-        }
-        if let Some(pextend) = pextend {
-            hmm.t[node][IM] = (1.0 - pextend) as f32;
-            hmm.t[node][II] = pextend as f32;
-            hmm.t[node][DM] = (1.0 - pextend) as f32;
-            hmm.t[node][DD] = pextend as f32;
-        }
-    }
-
-    if let Some(popen) = popen {
-        hmm.t[hmm.m][MM] = (1.0 - popen) as f32;
-    }
-    hmm.t[hmm.m][MD] = 0.0;
-    hmm.t[hmm.m][DM] = 1.0;
-    hmm.t[hmm.m][DD] = 0.0;
-}
-
-fn write_processed_msa(
-    out: &mut dyn Write,
-    alignment: &BuildAlignment,
-    model_mask: &[u8],
-    abc: &Alphabet,
-    fragthresh: f32,
-    hand_arch: bool,
-    weighting_strategy: builder::RelativeWeighting,
-) {
-    let msa = &alignment.msa;
-    let (rf, aseq) = builder::tracealigned_post_msa_rows(msa, abc, model_mask, fragthresh);
-    let wgt = match weighting_strategy {
-        builder::RelativeWeighting::None => None,
-        builder::RelativeWeighting::PositionBased => {
-            Some(builder::pb_weights(msa, abc, !hand_arch))
-        }
-        builder::RelativeWeighting::Gsc => Some(builder::gsc_weights(msa, abc)),
-        builder::RelativeWeighting::Blosum { identity_cutoff } => {
-            Some(builder::blosum_weights(msa, abc, identity_cutoff))
-        }
-        builder::RelativeWeighting::Given => msa.weights.clone(),
-    };
-    let (name, acc, desc, sqname) = if let Some(original) = alignment.original_stockholm.as_ref() {
-        (
-            original.name.clone(),
-            original.acc.clone(),
-            original.desc.clone(),
-            original.sqname.clone(),
-        )
-    } else {
-        (
-            (!msa.name.is_empty()).then(|| msa.name.clone()),
-            msa.acc.clone(),
-            msa.desc.clone(),
-            msa.sqname.clone(),
-        )
-    };
-    let alen = rf.len();
-    let nseq = sqname.len();
-    let full = msa::FullStockholm {
-        name,
-        acc,
-        desc,
-        sqname,
-        aseq,
-        has_wgts: wgt.is_some(),
-        wgt: wgt.unwrap_or_else(|| vec![-1.0; nseq]),
-        sqacc: vec![None; nseq],
-        sqdesc: vec![None; nseq],
-        ss: vec![None; nseq],
-        sa: vec![None; nseq],
-        pp: vec![None; nseq],
-        rf: Some(rf),
-        alen,
-        ..Default::default()
-    };
-    msa::write_stockholm_full(out, &full, 200, None).unwrap();
-}
-
+/// The alignment's alphabet as Easel guesses it for an alignment file
+/// (C: esl_msafile_GuessAlphabet).
 fn guess_msa_alphabet(msa: &msa::Msa) -> Result<AlphabetType, String> {
-    let mut counts = [0usize; 26];
-    for row in &msa.aseq {
-        for &ch in row {
-            if ch.is_ascii_alphabetic() {
-                counts[(ch.to_ascii_uppercase() - b'A') as usize] += 1;
-            }
-        }
-    }
-    let n: usize = counts.iter().sum();
-    if n <= 10 {
-        return Err("could not determine alignment alphabet from <=10 residues".to_string());
-    }
-
-    let idx = |ch: u8| (ch - b'A') as usize;
-    let amino_only = b"EFIJLOPQZ"
-        .iter()
-        .map(|&ch| counts[idx(ch)])
-        .sum::<usize>();
-    if amino_only > 0 {
-        return Ok(AlphabetType::Amino);
-    }
-
-    let dna_core = b"ACGTN".iter().map(|&ch| counts[idx(ch)]).sum::<usize>();
-    let rna_core = b"ACGUN".iter().map(|&ch| counts[idx(ch)]).sum::<usize>();
-    let frac = |x: usize| x as f64 / n as f64;
-    let t = counts[idx(b'T')];
-    let u = counts[idx(b'U')];
-    if frac(dna_core) >= 0.98 && u == 0 {
-        return Ok(AlphabetType::Dna);
-    }
-    if frac(rna_core) >= 0.98 && t == 0 {
-        return Ok(AlphabetType::Rna);
-    }
-
-    let distinct = counts.iter().filter(|&&c| c > 0).count();
-    if frac(dna_core.max(rna_core)) < 0.98 && distinct >= 15 {
-        return Ok(AlphabetType::Amino);
-    }
-
-    Err("could not determine alignment alphabet".to_string())
-}
-
-fn mean_match_relative_entropy(hmm: &hmmer_pure_rs::Hmm, bg: &Bg) -> f32 {
-    let mut sum = 0.0_f32;
-    for node in 1..=hmm.m {
-        for x in 0..hmm.abc_k {
-            let p = hmm.mat[node][x];
-            if p > 0.0 && bg.f[x] > 0.0 {
-                sum += p * c_log_f64((p / bg.f[x]) as f64) as f32 * (ESL_CONST_LOG2R as f32);
-            }
-        }
-    }
-    sum / hmm.m as f32
+    msa.guess_alphabet_as_file()
+        .ok_or_else(|| "could not determine alignment alphabet".to_string())
 }
 
 #[cfg(test)]

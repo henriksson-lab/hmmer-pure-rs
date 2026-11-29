@@ -29,6 +29,25 @@ Fixed:
   (`report::write_pipeline_statistics`); test
   `nhmmer_statistics_header_aligns_like_c_with_many_targets`.
 
+- **hmmbuild did not name an unnamed alignment after its file**, had no
+  multi-alignment name check, and applied `-n` to the model rather than the
+  alignment (so `-O` kept the old ID). Now a port of C `set_msa_name`
+  (subcmd/hmmbuild.rs) runs before each build; tests
+  `hmmbuild_names_unnamed_alignment_after_its_file_like_c`,
+  `hmmbuild_requires_names_in_multi_alignment_files_like_c` (including C's
+  off-by-one alignment number), `hmmbuild_name_option_renames_alignment_like_c`.
+  One existing test asserted the old `-O` ID and was corrected.
+
+- **hmmbuild `--singlemx` rejected alignments of more than one sequence.**
+  C builds them normally and then applies the score system's gap
+  probabilities (hmmbuild.c:1038-1050); Rust now does too
+  (`hmmbuild_singlemx_builds_multi_sequence_alignments_normally_like_c`).
+
+- **hmmbuild/alimask guessed the alphabet with an ad-hoc heuristic** that
+  called an alignment of only A/C/G DNA (C: cannot guess). Now Easel's
+  `esl_abc_GuessAlphabet` (alphabet.rs, shared with makehmmerdb) drives a
+  port of the Stockholm file guesser; see the open item below.
+
 Open:
 
 - **nhmmer long-genome filter residue counts differ slightly from C.**
@@ -39,15 +58,25 @@ Open:
   blocked residue accounting for sequences longer than the 256 kb block
   (`c_style_blocked_msv_residue_count`) or window-overlap carry.
 
-- **hmmbuild does not name an unnamed alignment after its file.** C's
-  `set_msa_name` (hmmbuild.c:1354) uses `-n`, else the alignment's `#=GF ID`,
-  else the file name without suffix for the first alignment; a multi-MSA file
-  needs names on every alignment ("Oops. Wait. I need name annotation on each
-  alignment in a multi MSA file"). Rust writes an empty `NAME` line for
-  `hmmer/tutorial/globins4.sto` (C: `NAME  globins4`) and has no multi-MSA
-  check. The `build_c_and_rust` parity helper strips `NAME`, which is why
-  this went unnoticed. To be fixed when hmmbuild moves into the library
-  build API (REFACTOR_PLAN.md, Phase 2 row 8), with a NAME-sensitive test.
+- **hmmbuild/alimask alphabet guessing is Easel's Stockholm guesser for all
+  input formats.** C calls `esl_msafile_GuessAlphabet`, which dispatches to a
+  per-format file scanner (stockholm, a2m, afa, psiblast, selex, clustal,
+  phylip). Rust applies the Stockholm one (counts letters, guesses after
+  500/5000/50000 residues) to the first alignment's rows for every format.
+  Port the other six scanners if a format-specific difference turns up. The
+  error text also differs: C prints "couldn't guess alphabet (maybe try
+  --dna/--rna/--amino if available)", Rust "could not determine alignment
+  alphabet; please specify --amino, --dna, or --rna" (a test pins the Rust
+  text). nhmmer's query-alphabet guessers (`guess_fasta_alphabet`,
+  `guess_msa_alphabet` in subcmd/nhmmer.rs) are still separate heuristics;
+  C uses `esl_sqfile_GuessAlphabet` / `esl_msafile_GuessAlphabet` there.
+
+- **hmmbuild `--singlemx`: COMPO can differ from C in the last printed
+  digit** (one sequence, `-n`: C 3.93347, Rust 3.93348 for one residue).
+  Same in the baseline binary, so not from the refactor.
+
+- **hmmbuild reading an unnamed non-Stockholm alignment from stdin** names
+  it `alignment`; C (no file name) fails with "Failed to set model name".
 
 ## Post-merge parity pass after PR #2 - 2026-09-19 (release 0.8.0)
 

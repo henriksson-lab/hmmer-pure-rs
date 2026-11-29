@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use divsufsort::sort_in_place;
+use hmmer_pure_rs::alphabet::AlphabetType;
 
 use hmmer_pure_rs::alphabet::Alphabet;
 use hmmer_pure_rs::fm_index::FmIndex;
@@ -469,68 +470,12 @@ fn trim_ascii(bytes: &[u8]) -> &[u8] {
     &bytes[start..=end]
 }
 
-/// Faithful port of Easel `esl_abc_GuessAlphabet` (esl_alphabet.c:1251). `ct` is
-/// a 26-entry A..Z residue histogram.
 fn esl_abc_guess_alphabet(ct: &[i64; 26]) -> Option<GuessedAlphabet> {
-    let idx = |c: u8| (c - b'A') as usize;
-    let aaonly = b"EFIJLOPQZ";
-    let allcanon = b"ACG";
-    let aacanon = b"DHKMRSVWY";
-
-    let n: i64 = ct.iter().sum();
-
-    let (mut n1, mut x1) = (0i64, 0i32);
-    for &c in aaonly {
-        let x = ct[idx(c)];
-        if x > 0 {
-            n1 += x;
-            x1 += 1;
-        }
-    }
-    let (mut n2, mut x2) = (0i64, 0i32);
-    for &c in allcanon {
-        let x = ct[idx(c)];
-        if x > 0 {
-            n2 += x;
-            x2 += 1;
-        }
-    }
-    let (mut n3, mut x3) = (0i64, 0i32);
-    for &c in aacanon {
-        let x = ct[idx(c)];
-        if x > 0 {
-            n3 += x;
-            x3 += 1;
-        }
-    }
-    let nt = ct[idx(b'T')];
-    let xt = if nt != 0 { 1 } else { 0 };
-    let nu = ct[idx(b'U')];
-    let xu = if nu != 0 { 1 } else { 0 };
-    let nx = ct[idx(b'X')];
-    let nn = ct[idx(b'N')];
-    let xn = if nn != 0 { 1 } else { 0 };
-
-    // Avoid unused-assignment lint mirrors (x1..xn participate in the tests below).
-    let _ = (x1, x2, x3, xt, xu, xn);
-
-    if n <= 10 {
-        None
-    } else if n > 2000 && nn == n {
-        Some(GuessedAlphabet::Dna)
-    } else if n1 > 0 {
-        Some(GuessedAlphabet::Amino)
-    } else if (n - (n2 + nt + nn)) as f64 <= 0.02 * n as f64 && x2 + xt == 4 {
-        Some(GuessedAlphabet::Dna)
-    } else if (n - (n2 + nu + nn)) as f64 <= 0.02 * n as f64 && x2 + xu == 4 {
-        Some(GuessedAlphabet::Rna)
-    } else if (n - (n1 + n2 + n3 + nn + nt + nx)) as f64 <= 0.02 * n as f64
-        && n3 > n2
-        && x1 + x2 + x3 + xn + xt >= 15
-    {
-        Some(GuessedAlphabet::Amino)
-    } else {
-        None
+    match hmmer_pure_rs::alphabet::guess_alphabet_from_counts(ct)? {
+        AlphabetType::Amino => Some(GuessedAlphabet::Amino),
+        AlphabetType::Dna => Some(GuessedAlphabet::Dna),
+        AlphabetType::Rna => Some(GuessedAlphabet::Rna),
+        AlphabetType::Unknown => None,
     }
 }
 

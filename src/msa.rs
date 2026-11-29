@@ -1,5 +1,6 @@
 //! Multiple Sequence Alignment (MSA) I/O.
 
+use crate::alphabet::AlphabetType;
 use crate::alphabet::{Alphabet, Dsq, DSQ_ILLEGAL};
 use crate::errors::{HmmerError, HmmerResult};
 use std::collections::hash_map::Entry;
@@ -78,6 +79,9 @@ pub struct Msa {
     pub sa_cons: Option<Vec<u8>>,
     /// Consensus posterior probability annotation (#=GC PP_cons)
     pub pp_cons: Option<Vec<u8>>,
+    /// Model-specific bit-score cutoffs (`#=GF GA/TC/NC`); `hmmbuild`
+    /// copies them into the model.
+    pub cutoffs: StockholmCutoffs,
 }
 
 /// A parsed Stockholm alignment plus the original body lines needed for
@@ -85,7 +89,6 @@ pub struct Msa {
 #[derive(Debug, Clone)]
 pub struct StockholmMsa {
     pub msa: Msa,
-    pub cutoffs: StockholmCutoffs,
     pub body_lines: Vec<String>,
 }
 
@@ -134,6 +137,89 @@ impl Msa {
         }
         let sqdesc = vec![String::new(); sqname.len()];
         msa_from_rows("in-memory", name.into(), sqname, sqdesc, aseq)
+    }
+
+    /// C: esl_msa_GuessAlphabet (hmmer/easel/esl_msa.c)
+    ///
+    /// Guess the alphabet from the residues: classify each sequence (its
+    /// first 10,000 letters); if they agree (DNA and RNA votes together count
+    /// as DNA), that is the answer; otherwise judge the composition of the
+    /// whole alignment (first 10,000 letters). `None` when undecided.
+    pub fn guess_alphabet(&self) -> Option<AlphabetType> {
+        let count = |row: &[u8], ct: &mut [i64; 26], n: &mut usize| {
+            for &c in row {
+                if c.is_ascii_alphabetic() {
+                    ct[(c.to_ascii_uppercase() - b'A') as usize] += 1;
+                    *n += 1;
+                    if *n > 10_000 {
+                        break;
+                    }
+                }
+            }
+        };
+        let (mut namino, mut ndna, mut nrna) = (0usize, 0usize, 0usize);
+        for row in &self.aseq {
+            let (mut ct, mut n) = ([0i64; 26], 0usize);
+            count(row, &mut ct, &mut n);
+            match crate::alphabet::guess_alphabet_from_counts(&ct) {
+                Some(AlphabetType::Amino) => namino += 1,
+                Some(AlphabetType::Dna) => ndna += 1,
+                Some(AlphabetType::Rna) => nrna += 1,
+                _ => {}
+            }
+        }
+        let voted = if namino > 0 && ndna + nrna == 0 {
+            Some(AlphabetType::Amino)
+        } else if ndna > 0 && nrna + namino == 0 {
+            Some(AlphabetType::Dna)
+        } else if nrna > 0 && ndna + namino == 0 {
+            Some(AlphabetType::Rna)
+        } else if ndna + nrna > 0 && namino == 0 {
+            Some(AlphabetType::Dna)
+        } else {
+            None
+        };
+        if voted.is_some() {
+            return voted;
+        }
+        let (mut ct, mut n) = ([0i64; 26], 0usize);
+        for row in &self.aseq {
+            count(row, &mut ct, &mut n);
+            if n > 10_000 {
+                break;
+            }
+        }
+        crate::alphabet::guess_alphabet_from_counts(&ct)
+    }
+
+    /// C: esl_msafile_stockholm_GuessAlphabet (hmmer/easel/esl_msafile_stockholm.c),
+    /// over this alignment's rows rather than the file's lines
+    ///
+    /// Count the letters of the rows in order, guessing after 500, 5,000 and
+    /// 50,000 residues and stopping at the first confident guess; otherwise
+    /// guess from all of them. This is how `hmmbuild` and `alimask` guess
+    /// the alphabet of the alignment file they read. (The other formats'
+    /// Easel guessers scan their files slightly differently; see TODO.md.)
+    pub(crate) fn guess_alphabet_as_file(&self) -> Option<AlphabetType> {
+        let thresholds = [500usize, 5_000, 50_000];
+        let mut step = 0;
+        let mut ct = [0i64; 26];
+        let mut nres = 0usize;
+        for row in &self.aseq {
+            for &c in row {
+                if c.is_ascii_alphabetic() {
+                    ct[(c.to_ascii_uppercase() - b'A') as usize] += 1;
+                    nres += 1;
+                }
+            }
+            if step < thresholds.len() && nres > thresholds[step] {
+                if let Some(t) = crate::alphabet::guess_alphabet_from_counts(&ct) {
+                    return Some(t);
+                }
+                step += 1;
+            }
+        }
+        crate::alphabet::guess_alphabet_from_counts(&ct)
     }
 
     /// Validate that every stored alignment character can be digitized by
@@ -551,6 +637,7 @@ fn parse_afa_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
         ss_cons: None,
         sa_cons: None,
         pp_cons: None,
+        cutoffs: StockholmCutoffs::default(),
     })
 }
 
@@ -685,6 +772,7 @@ fn parse_a2m_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
         ss_cons: None,
         sa_cons: None,
         pp_cons: None,
+        cutoffs: StockholmCutoffs::default(),
     })
 }
 
@@ -1027,6 +1115,7 @@ fn msa_from_rows(
         ss_cons: None,
         sa_cons: None,
         pp_cons: None,
+        cutoffs: StockholmCutoffs::default(),
     })
 }
 
@@ -1628,8 +1717,8 @@ fn parse_stockholm_block(lines: &[String]) -> HmmerResult<Option<StockholmMsa>> 
             ss_cons,
             sa_cons,
             pp_cons,
+            cutoffs,
         },
-        cutoffs,
         body_lines,
     }))
 }
@@ -2798,9 +2887,9 @@ mod tests {
         // C `esl_msa_SetAuthor` overwrites: the LAST #=GF AU line wins (verified
         // with `esl-reformat stockholm`).
         assert_eq!(record.msa.author.as_deref(), Some("second author"));
-        assert_eq!(record.cutoffs.ga, Some([25.0, 24.5]));
-        assert_eq!(record.cutoffs.tc, Some([30.0, 30.0]));
-        assert_eq!(record.cutoffs.nc, Some([-1.0, -2.0]));
+        assert_eq!(record.msa.cutoffs.ga, Some([25.0, 24.5]));
+        assert_eq!(record.msa.cutoffs.tc, Some([30.0, 30.0]));
+        assert_eq!(record.msa.cutoffs.nc, Some([-1.0, -2.0]));
     }
 
     #[test]

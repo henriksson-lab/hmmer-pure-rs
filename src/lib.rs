@@ -89,6 +89,7 @@ pub mod hmmfile_binary;
 pub mod iterative;
 pub mod logsum;
 pub(crate) mod longtarget;
+pub mod model_build;
 pub mod msa;
 pub mod nucleotide_search;
 pub mod output;
@@ -117,6 +118,7 @@ pub use bg::Bg;
 pub use hmm::Hmm;
 pub use hmmdb::HmmDatabase;
 pub use iterative::{IterationState, IterativeSearch, IterativeSearchOptions, Round, RoundResults};
+pub use model_build::{Architecture, BuildOptions, ModelBuilder};
 pub use nucleotide_search::{
     FmDatabase, FmSeedOptions, NucleotideHit, NucleotideSearchOptions, NucleotideSearchResults,
     NucleotideSearchSession, NucleotideSearcher, Strand, Strands,

@@ -613,47 +613,11 @@ fn write_summary_report_to<W: Write + ?Sized>(
     Ok(())
 }
 
+/// The alignment's alphabet as Easel guesses it for an alignment file
+/// (C: esl_msafile_GuessAlphabet).
 fn guess_msa_alphabet(msa: &msa::Msa) -> Result<AlphabetType, String> {
-    let mut counts = [0usize; 26];
-    for row in &msa.aseq {
-        for &ch in row {
-            if ch.is_ascii_alphabetic() {
-                counts[(ch.to_ascii_uppercase() - b'A') as usize] += 1;
-            }
-        }
-    }
-    let n: usize = counts.iter().sum();
-    if n <= 10 {
-        return Err("could not determine alignment alphabet from <=10 residues".to_string());
-    }
-
-    let idx = |ch: u8| (ch - b'A') as usize;
-    let amino_only = b"EFIJLOPQZ"
-        .iter()
-        .map(|&ch| counts[idx(ch)])
-        .sum::<usize>();
-    if amino_only > 0 {
-        return Ok(AlphabetType::Amino);
-    }
-
-    let dna_core = b"ACGTN".iter().map(|&ch| counts[idx(ch)]).sum::<usize>();
-    let rna_core = b"ACGUN".iter().map(|&ch| counts[idx(ch)]).sum::<usize>();
-    let frac = |x: usize| x as f64 / n as f64;
-    let t = counts[idx(b'T')];
-    let u = counts[idx(b'U')];
-    if frac(dna_core) >= 0.98 && u == 0 {
-        return Ok(AlphabetType::Dna);
-    }
-    if frac(rna_core) >= 0.98 && t == 0 {
-        return Ok(AlphabetType::Rna);
-    }
-
-    let distinct = counts.iter().filter(|&&c| c > 0).count();
-    if frac(dna_core.max(rna_core)) < 0.98 && distinct >= 15 {
-        return Ok(AlphabetType::Amino);
-    }
-
-    Err("could not determine alignment alphabet".to_string())
+    msa.guess_alphabet_as_file()
+        .ok_or_else(|| "could not determine alignment alphabet".to_string())
 }
 
 fn mark_fragments_old_full(msa: &mut msa::FullStockholm, abc: &Alphabet, fragthresh: f64) {

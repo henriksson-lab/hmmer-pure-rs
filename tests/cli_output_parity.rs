@@ -8018,7 +8018,9 @@ fn hmmbuild_name_symfrac_and_summary_output_work() {
     assert!(hmm.contains("NAME  custom\n"));
     let processed = std::fs::read_to_string(processed_msa).unwrap();
     assert!(processed.starts_with("# STOCKHOLM 1.0\n"));
-    assert!(processed.contains("#=GF ID test\n"));
+    // C set_msa_name renames the alignment itself before building, so the
+    // resaved alignment carries the -n name too (checked against C 3.4).
+    assert!(processed.contains("#=GF ID custom\n"));
     assert!(processed.contains("#=GC RF xxxxxxxxxxxxxxxxxxxx\n"));
     assert!(processed.trim_end().ends_with("//"));
 }
@@ -13830,4 +13832,87 @@ fn nhmmer_statistics_header_aligns_like_c_with_many_targets() {
     let (c_lines, r_lines) = (header_lines(&c.stdout), header_lines(&r.stdout));
     assert_eq!(c_lines.len(), 2, "unexpected C output");
     assert_eq!(r_lines, c_lines);
+}
+
+/// Run C `hmmbuild --cpu 0` (serial, as the Rust port) and Rust `hmmer build`
+/// on `msa`; return (exit codes, stderr, HMM files without the DATE line).
+fn hmmbuild_c_and_rust_full(opts: &[&str], msa: &std::path::Path) -> [(i32, String, String); 2] {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |cmd: &mut Command, out: &std::path::Path| {
+        let o = cmd.output().unwrap();
+        let hmm = std::fs::read_to_string(out)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.starts_with("DATE"))
+            .map(|l| format!("{l}\n"))
+            .collect::<String>();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+            hmm,
+        )
+    };
+    let c_out = dir.path().join("c.hmm");
+    let r_out = dir.path().join("r.hmm");
+    let c = run(
+        Command::new(c_hmmbuild())
+            .arg("--cpu")
+            .arg("0")
+            .args(opts)
+            .arg(&c_out)
+            .arg(msa),
+        &c_out,
+    );
+    let r = run(
+        Command::new(hmmer())
+            .arg("build")
+            .args(opts)
+            .arg(&r_out)
+            .arg(msa),
+        &r_out,
+    );
+    [c, r]
+}
+
+#[test]
+fn hmmbuild_names_unnamed_alignment_after_its_file_like_c() {
+    // globins4.sto has no #=GF ID: C names the model "globins4".
+    let msa = std::path::Path::new(project_root()).join("hmmer/tutorial/globins4.sto");
+    let [c, r] = hmmbuild_c_and_rust_full(&[], &msa);
+    assert!(c.2.contains("NAME  globins4\n"), "{}", c.2);
+    assert_eq!(c, r);
+}
+
+#[test]
+fn hmmbuild_requires_names_in_multi_alignment_files_like_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let msa = dir.path().join("multi.sto");
+    std::fs::write(
+        &msa,
+        "# STOCKHOLM 1.0\n#=GF ID a1\ns1 ACDEFGHIKLMNPQRSTVWY\ns2 ACDEFGHIKLMNPQRSTVWY\n//\n\
+         # STOCKHOLM 1.0\ns1 ACDEFGHIKLMNPQRSTVWY\ns2 ACDEFGHIKLMNPQRSTVWY\n//\n",
+    )
+    .unwrap();
+    let [c, r] = hmmbuild_c_and_rust_full(&[], &msa);
+    assert_eq!(c.0, 1);
+    assert!(c.1.contains("I need name annotation"), "{}", c.1);
+    assert_eq!(c, r);
+}
+
+#[test]
+fn hmmbuild_singlemx_builds_multi_sequence_alignments_normally_like_c() {
+    // C uses the score matrix only for one-sequence alignments; others are
+    // built normally and get the score system's gap probabilities.
+    let msa = std::path::Path::new(project_root()).join("hmmer/tutorial/globins4.sto");
+    let [c, r] = hmmbuild_c_and_rust_full(&["--singlemx"], &msa);
+    assert_eq!(c.0, 0, "{}", c.1);
+    assert_eq!(c, r);
+}
+
+#[test]
+fn hmmbuild_name_option_renames_alignment_like_c() {
+    let msa = std::path::Path::new(project_root()).join("hmmer/testsuite/20aa.sto");
+    let [c, r] = hmmbuild_c_and_rust_full(&["-n", "custom"], &msa);
+    assert!(c.2.contains("NAME  custom\n"));
+    assert_eq!(c, r);
 }
