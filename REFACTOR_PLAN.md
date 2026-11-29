@@ -541,6 +541,60 @@ template for rows 3 and 6. After 1b it must call `longtarget.rs`, not
   - The README gets the same table plus one short example per family.
 - [x] **Release notes.** CHANGELOG.md (0.10.0).
 
+## Phase 4: input/output completeness
+
+### 4a. Compressed files (gzip), parallel where possible
+
+C reads `.gz` sequence, alignment and HMM files through a `gzip -dc` pipe
+(esl_sqio.c, esl_msafile.c, p7_hmmfile.c). Today the port is uneven:
+`hmmfile` and `sequence::open_seq_file` decode with `flate2` on one thread,
+makehmmerdb decodes in memory, and `msa::MsaFile` does not decompress at all.
+
+- [ ] **One shared input layer.** A single `util::compress` (or `io`) module
+  opens a path, detects gzip by magic bytes (`1f 8b`) as well as the `.gz`
+  suffix, and returns a reader. Every reader uses it: sequences, alignments
+  (`MsaFile::open`), HMM files, score matrices, FM/dsqdata inputs where C
+  allows it, and stdin. Multi-member gzip (as `cat a.gz b.gz` produces) must
+  work.
+- [ ] **Parallel decompression when the stream allows it.**
+  - BGZF (blocked gzip, as written by `bgzip`) has independent blocks.
+    Decompress blocks on worker threads and keep their order.
+  - Multi-member files can be split at member boundaries the same way.
+  - A plain single-member gzip stream cannot be split. Decompress it on its
+    own thread, ahead of the parser, through a bounded channel, so parsing
+    and inflating overlap.
+  - The thread count follows the command's `--cpu`/`threads` option, and
+    decompression never changes results.
+- [ ] **Parallel compression for outputs where C or users write gzip.** For
+  example `hmmpress`/`makehmmerdb` inputs prepared by tests and any
+  `--gzip`-style output a command gains. Compress in independent blocks
+  (pigz/BGZF style) on worker threads. The output must be a valid gzip file
+  that `gzip -d` reads.
+- [ ] **Error reporting as C.** A failed or truncated stream is reported like
+  C's pipe failures. The `MsaFileError` and sequence-file errors already name
+  the file; add C's "through a pipe" wording where C uses it.
+- [ ] **Dependencies.** Prefer `flate2` (already a dependency) with a fast
+  backend (`zlib-rs` or `miniz_oxide`). Add a crate for BGZF/parallel blocks
+  only if it is small and maintained; otherwise implement the block splitting
+  on top of `flate2`.
+- [ ] **Tests.** The same inputs plain, gzipped, multi-member and BGZF give
+  byte-identical output. A truncated `.gz` file is an error, never a panic.
+  The thread count does not change results.
+
+### 4b. CLI options and messages
+
+- **Port every C command-line option.** Each C option should exist with C's
+  meaning and defaults. Exceptions should be rare and listed with a reason
+  (today: `--mpi`, which needs an MPI build). Where an option is missing,
+  add it rather than document it away.
+- **Usage texts are not ported.** Command-line syntax errors (unknown option,
+  missing or bad value, wrong argument count) keep clap's wording and help
+  text. Everything else matches C: option semantics, the option header in
+  reports, runtime error messages and exit codes. Easel's long-option
+  abbreviations are supported (done 2026-11-29).
+- [ ] **Audit.** List every option in every C program's `ESL_OPTIONS` table
+  against the clap definitions, and add the missing ones with parity tests.
+
 ## Examples (one per subcommand)
 
 `examples/<name>.rs`, each runnable with `cargo run --release --example <name>`:
@@ -588,6 +642,12 @@ Decided (2026-11-28):
 - Option defaults match each CLI command (principle 9).
 - In-memory API is acceptable; stream wherever C streams and loading matters
   (principle 10, "Streaming requirements").
+
+Decided (2026-11-29):
+- Compressed input and output use threads where the format allows it
+  (Phase 4a).
+- C's usage texts are not ported; clap's command-line error messages stay.
+  Every C option is ported unless there is a stated reason not to (Phase 4b).
 
 Still open:
 
