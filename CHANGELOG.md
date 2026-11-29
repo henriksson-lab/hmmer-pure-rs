@@ -55,7 +55,7 @@ under "Behaviour changes" below; those are fixes towards C.
   unchanged):
   - `g_msv`, `g_viterbi`, `g_forward`, `g_backward`, `g_hybrid`,
     `g_decoding`, `g_optimal_accuracy` return `HmmerResult<f32>`;
-    `g_oa_trace` returns `HmmerResult<Trace>`;
+    `g_oa_trace` and `trace::g_trace` return `HmmerResult<Trace>`;
   - `null2_by_expectation` and `null2_by_trace` return
     `HmmerResult<Vec<f32>>`;
   - `OProfile::convert` returns `HmmerResult<OProfile>`;
@@ -65,6 +65,8 @@ under "Behaviour changes" below; those are fixes towards C.
     `Gmx::special` (which return `Option<f32>`);
   - `Profile::tsc`, `set_tsc`, `msc` and `isc` are crate-private; read the
     public `tsc`/`rsc` tables instead.
+  - new `Profile::try_new` returns `HmmerError::Range` for a node count
+    whose tables cannot be allocated; `Profile::from_hmm` uses it.
 
   These became infallible: `vectorops::d_copy`, `f_copy`, `i_copy` and
   `i_reverse` copy only the shared prefix of mismatched slices;

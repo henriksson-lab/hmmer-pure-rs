@@ -227,7 +227,7 @@ impl Profile {
                 "model has no reachable match states".into(),
             ));
         }
-        let mut profile = Self::new(hmm.m, &abc);
+        let mut profile = Self::try_new(hmm.m, &abc)?;
         profile_config(hmm, bg, &mut profile, length, mode.into())?;
         Ok(profile)
     }
@@ -238,11 +238,53 @@ impl Profile {
     /// All transition/emission scores are initialised to `-inf`; metadata
     /// (name/acc/desc/annotation arrays) is empty. The caller is expected to
     /// populate scores via [`profile_config`].
+    ///
+    /// Like `Vec::with_capacity`, this aborts or panics only if `alloc_m`
+    /// nodes cannot be allocated at all. Use [`Profile::try_new`] when
+    /// `alloc_m` comes from untrusted input; [`Profile::from_hmm`] sizes the
+    /// profile from a checked model.
     pub fn new(alloc_m: usize, abc: &Alphabet) -> Self {
+        Self::with_tables(
+            alloc_m,
+            abc,
+            vec![f32::NEG_INFINITY; (alloc_m + 1) * P7P_NTRANS],
+            vec![vec![f32::NEG_INFINITY; (alloc_m + 2) * P7P_NR]; abc.kp],
+        )
+    }
+
+    /// As [`Profile::new`], but returns [`HmmerError::Range`] instead of
+    /// failing when the tables for `alloc_m` nodes overflow `usize` or cannot
+    /// be allocated.
+    pub fn try_new(alloc_m: usize, abc: &Alphabet) -> HmmerResult<Self> {
+        let too_big = || HmmerError::Range(format!("profile of {alloc_m} nodes is too large"));
+        let tsc_len = alloc_m
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(P7P_NTRANS))
+            .ok_or_else(too_big)?;
+        let rsc_len = alloc_m
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(P7P_NR))
+            .ok_or_else(too_big)?;
+        let filled = |len: usize| -> HmmerResult<Vec<f32>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).map_err(|_| too_big())?;
+            v.resize(len, f32::NEG_INFINITY);
+            Ok(v)
+        };
+        let tsc = filled(tsc_len)?;
+        let mut rsc = Vec::new();
+        rsc.try_reserve_exact(abc.kp).map_err(|_| too_big())?;
+        for _ in 0..abc.kp {
+            rsc.push(filled(rsc_len)?);
+        }
+        // The annotation arrays are alloc_m + 2 bytes, smaller than rsc rows.
+        Ok(Self::with_tables(alloc_m, abc, tsc, rsc))
+    }
+
+    /// C: p7_profile_Create (p7_profile.c), given its score tables.
+    fn with_tables(alloc_m: usize, abc: &Alphabet, tsc: Vec<f32>, rsc: Vec<Vec<f32>>) -> Self {
         let kp = abc.kp;
         let k = abc.k;
-        let tsc = vec![f32::NEG_INFINITY; (alloc_m + 1) * P7P_NTRANS];
-        let rsc = vec![vec![f32::NEG_INFINITY; (alloc_m + 2) * P7P_NR]; kp];
         let xsc = [[f32::NEG_INFINITY; P7P_NXTRANS]; P7P_NXSTATES];
 
         Profile {

@@ -284,3 +284,32 @@ fn random_helpers_have_safe_edge_cases() {
     assert_eq!(pp_to_char(f32::INFINITY), '*');
     assert_eq!(pp_to_char(-1.0), '.');
 }
+
+/// `g_trace` checks its arguments like the DP kernels it follows.
+#[test]
+fn viterbi_trace_rejects_bad_arguments() {
+    use hmmer_pure_rs::trace::g_trace;
+    let (_, abc, _, gm) = model();
+    let (dsq, l) = target(&abc);
+    let mut gx = Gmx::try_new(gm.m, l).unwrap();
+    g_viterbi(&dsq, l, &gm, &mut gx).unwrap();
+    assert!(g_trace(&dsq, l, &gm, &gx).is_ok());
+    assert!(g_trace(&dsq[..l], l, &gm, &gx).is_err());
+    let mut bad = dsq.clone();
+    bad[1] = 200;
+    assert!(g_trace(&bad, l, &gm, &gx).is_err());
+    let small = Gmx::try_new(1, 1).unwrap();
+    assert!(g_trace(&dsq, l, &gm, &small).is_err());
+    let mut wide = gm.clone();
+    wide.m += 10;
+    assert!(g_trace(&dsq, l, &wide, &gx).is_err());
+}
+
+#[test]
+fn profile_try_new_rejects_impossible_sizes() {
+    let abc = Alphabet::amino();
+    assert!(Profile::try_new(usize::MAX, &abc).is_err());
+    assert!(Profile::try_new(usize::MAX / 8, &abc).is_err());
+    let gm = Profile::try_new(10, &abc).unwrap();
+    assert_eq!(gm.tsc.len(), Profile::new(10, &abc).tsc.len());
+}

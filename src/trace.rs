@@ -3,6 +3,7 @@
 
 use crate::alphabet::{Alphabet, Dsq};
 use crate::dp::gmx::*;
+use crate::errors::HmmerResult;
 use crate::profile::*;
 
 /// State types in a trace.
@@ -229,10 +230,27 @@ fn esl_fcompare_old(a: f32, b: f32, tol: f32) -> bool {
 /// `l` is the target residue count, excluding sentinels; `dsq[1..=l]`
 /// must contain codes in the profile alphabet. `gx` must be the completed
 /// generic Viterbi matrix for this exact sequence and configured profile,
-/// with room for `l` residues and `gm.m` model nodes. An undersized matrix
-/// or sequence gives an empty trace; a mismatched matrix yields an invalid
-/// (truncated) traceback.
-pub fn g_trace(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> Trace {
+/// with room for `l` residues and `gm.m` model nodes. A matrix that was not
+/// filled by Viterbi for this sequence yields an invalid (truncated)
+/// traceback, never a panic.
+///
+/// Returns [`HmmerError::InvalidArg`] if `gm` has no nodes or score tables
+/// that do not fit `gm.m` and its alphabet, if `dsq` is shorter than `l + 1`
+/// or holds a residue code outside the alphabet at `1..=l`, or if `gx` is
+/// smaller than `gm.m` by `l`.
+///
+/// [`HmmerError::InvalidArg`]: crate::errors::HmmerError::InvalidArg
+pub fn g_trace(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> HmmerResult<Trace> {
+    crate::dp::check_seq_args(dsq, l, gm, gx)?;
+    Ok(g_trace_unchecked(dsq, l, gm, gx))
+}
+
+/// C: p7_GTrace (generic_vtrace.c)
+///
+/// [`g_trace`] without its profile and residue checks, for callers that
+/// built the profile, sequence and matrix together. An undersized matrix or
+/// sequence still gives an empty trace.
+pub(crate) fn g_trace_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> Trace {
     let m = gm.m;
     let mut tr = Trace::new();
     let tol = 1e-5_f32;
@@ -862,7 +880,7 @@ mod tests {
         let mut gx = Gmx::new(gm.m, l);
         g_viterbi_unchecked(&dsq, l, &gm, &mut gx);
 
-        let tr = g_trace(&dsq, l, &gm, &gx);
+        let tr = g_trace(&dsq, l, &gm, &gx).unwrap();
         assert!(tr.n > 0, "Trace should be non-empty");
 
         // Should contain S...B...M...E...C...T
@@ -901,7 +919,7 @@ mod tests {
         let mut gx = Gmx::new(gm.m, l);
         g_viterbi_unchecked(&dsq, l, &gm, &mut gx);
 
-        let tr = g_trace(&dsq, l, &gm, &gx);
+        let tr = g_trace(&dsq, l, &gm, &gx).unwrap();
         let ad = alignment_display(&tr, &dsq, &hmm, &abc);
         assert!(ad.is_some());
         let ad = ad.unwrap();

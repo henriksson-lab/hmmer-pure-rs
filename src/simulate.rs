@@ -26,7 +26,7 @@ use crate::profile::{
 };
 use crate::simd::oprofile::OProfile;
 use crate::stats::gumbel;
-use crate::trace::{g_trace, State};
+use crate::trace::{g_trace_unchecked, State};
 use crate::util::cmath::{c_log_f64, c_logf_to_f32, c_sqrt_f64, ESL_CONST_LOG2};
 use crate::util::random::Mt19937;
 
@@ -173,7 +173,7 @@ pub fn simulate(
         };
         let bits = ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32;
         let alilen = if options.algorithm == SimAlgorithm::Viterbi {
-            g_trace(&dsq, l, &gm, &gx)
+            g_trace_unchecked(&dsq, l, &gm, &gx)
                 .st
                 .iter()
                 .filter(|&&state| matches!(state, State::M | State::D | State::I))
