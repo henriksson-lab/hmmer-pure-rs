@@ -188,9 +188,13 @@ pub(crate) fn parse_makehmmerdb_target_database(
 
     let (fwd_only, freq_sa, freq_cnt_b, block_count, sequences, ambiguities) =
         read_makehmmerdb_c_metadata_payload(&mut payload)?;
-    let mut records_by_block = Vec::with_capacity(block_count);
-    let mut reverse_records_by_block = Vec::with_capacity(block_count);
-    let mut c_stream_records = Vec::with_capacity(block_count * if fwd_only { 1 } else { 2 });
+    // Each FM record has a fixed header of at least 32 bytes; bound the
+    // preallocation by what the payload can hold.
+    let block_capacity = block_count.min(makehmmerdb_remaining(&payload) / 32);
+    let mut records_by_block = Vec::with_capacity(block_capacity);
+    let mut reverse_records_by_block = Vec::with_capacity(block_capacity);
+    let mut c_stream_records =
+        Vec::with_capacity(block_capacity * if fwd_only { 1 } else { 2 });
     for block_id in 0..block_count {
         let record = read_makehmmerdb_c_fm_record(
             &mut payload,
@@ -263,7 +267,11 @@ pub(crate) fn parse_makehmmerdb_target_database(
                     if text.len() == record.text_bases_len {
                         Arc::<[u8]>::from(text.into_boxed_slice())
                     } else {
-                        Arc::<[u8]>::from(text[..record.text_bases_len].to_vec())
+                        // The C stream reader keeps text packed (`text` is
+                        // empty); a short text is never sliced past its end.
+                        Arc::<[u8]>::from(
+                            text.get(..record.text_bases_len).unwrap_or_default().to_vec(),
+                        )
                     }
                 })
                 .collect()
@@ -1294,7 +1302,7 @@ pub(crate) fn fm_convert_range_to_dsq(
             dsq.push(packed_dna_quad_dsq_at(&record.packed_text, pos)?);
         }
     } else {
-        for &base in &record.text[first..end] {
+        for &base in record.text.get(first..end)? {
             dsq.push(match base {
                 b'A' | b'a' => 0,
                 b'C' | b'c' => 1,
@@ -1370,6 +1378,12 @@ pub(crate) fn fm_compute_sequence_offset(
         if seq_meta[mid].fm_start <= pos {
             lo = mid;
         } else if mid == 0 || seq_meta[mid - 1].fm_start > pos {
+            // C sets hi = mid here; with mid == hi (pos before every start
+            // in the block, possible only in a corrupt database) it would
+            // never terminate.
+            if mid == hi {
+                return None;
+            }
             hi = mid;
         } else {
             return Some(mid - 1);
@@ -3949,4 +3963,44 @@ pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(fm_start: usize, length: usize) -> NhmmerFmSequenceMeta {
+        NhmmerFmSequenceMeta {
+            name: String::new(),
+            acc: String::new(),
+            desc: String::new(),
+            target_start: 0,
+            fm_start,
+            length,
+        }
+    }
+
+    #[test]
+    fn sequence_offset_before_every_start_terminates() {
+        let record = NhmmerFmIndexRecord {
+            block_id: 0,
+            kind: 0,
+            text_start: 0,
+            text_len: 8,
+            text: Arc::from([]),
+            packed_text: Arc::from([]),
+            mapped_packed_text: None,
+            seq_offset: 0,
+            seq_count: 2,
+            ambig_offset: 0,
+            ambig_count: 0,
+            overlap_bases: 0,
+            fm: FmIndex::build(b"ACGTACGT"),
+        };
+        // Corrupt metadata: both sequences start after the position.
+        let seqs = [meta(10, 5), meta(20, 5)];
+        assert_eq!(fm_compute_sequence_offset(&record, &seqs, 5), None);
+        assert_eq!(fm_compute_sequence_offset(&record, &seqs, 12), Some(0));
+        assert_eq!(fm_compute_sequence_offset(&record, &seqs, 22), Some(1));
+    }
 }

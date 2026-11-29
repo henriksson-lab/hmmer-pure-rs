@@ -277,7 +277,10 @@ impl PackedDnaBwt {
     fn count_eq(&self, start: usize, end: usize, ch: u8) -> usize {
         match ch {
             0 => self.terminal_in_range(start, end),
-            b'A' => self.count_code_eq(start, end, 0) - self.terminal_in_range(start, end),
+            // A corrupt file can store a non-A code at `term_loc`.
+            b'A' => self
+                .count_code_eq(start, end, 0)
+                .saturating_sub(self.terminal_in_range(start, end)),
             b'C' => self.count_code_eq(start, end, 1),
             b'G' => self.count_code_eq(start, end, 2),
             b'T' => self.count_code_eq(start, end, 3),
@@ -357,9 +360,12 @@ struct OccRank {
     sym_of: Vec<i16>,
     /// `occ_sb[sb * n_sym + s]` = count of symbol `s` in `bwt[0 .. sb*FREQ_CNT_SB]`.
     occ_sb: Vec<usize>,
-    /// `occ_b[b * n_sym + s]` = count of symbol `s` in `bwt[sb_start .. b*FREQ_CNT_B]`
+    /// `occ_b[b * n_sym + s]` = count of symbol `s` in `bwt[sb_start .. b*freq_b]`
     /// where `sb_start` is the start of the superblock containing block `b`.
     occ_b: Vec<u16>,
+    /// Block width of `occ_b` (`FREQ_CNT_B`, or makehmmerdb's `--bin_length`):
+    /// a power of two that divides `FREQ_CNT_SB`.
+    freq_b: usize,
 }
 
 impl OccRank {
@@ -415,6 +421,7 @@ impl OccRank {
             sym_of,
             occ_sb,
             occ_b,
+            freq_b: FREQ_CNT_B,
         }
     }
 
@@ -432,6 +439,13 @@ impl OccRank {
     ) -> Result<Self, String> {
         if freq_cnt_b == 0 {
             return Err("FM-index occurrence sampling frequency is zero".to_string());
+        }
+        // occ() finds a block row as pos / freq_cnt_b and relies on blocks
+        // tiling each superblock exactly.
+        if !freq_cnt_b.is_power_of_two() || freq_cnt_b > FREQ_CNT_SB {
+            return Err(format!(
+                "FM-index occurrence block width {freq_cnt_b} is not a power of 2 up to {FREQ_CNT_SB}"
+            ));
         }
         let nb = 1 + bwt_len.div_ceil(freq_cnt_b);
         let nsb = 1 + bwt_len.div_ceil(FREQ_CNT_SB);
@@ -480,6 +494,7 @@ impl OccRank {
             sym_of,
             occ_sb,
             occ_b,
+            freq_b: freq_cnt_b,
         })
     }
 }
@@ -725,9 +740,9 @@ impl FmIndex {
         let raw_sa_bytes = raw_sa_count
             .checked_mul(4)
             .ok_or_else(|| "FM-index suffix-array sample span overflows usize".to_string())?;
-        let slice = mapped_bytes
-            .as_slice()
-            .get(raw_sa_offset..raw_sa_offset + raw_sa_bytes)
+        let slice = raw_sa_offset
+            .checked_add(raw_sa_bytes)
+            .and_then(|end| mapped_bytes.as_slice().get(raw_sa_offset..end))
             .ok_or_else(|| "FM-index suffix-array samples are outside mapped file".to_string())?;
         for (idx, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
             let row = idx
@@ -1544,12 +1559,14 @@ impl FmIndex {
         let s = s as usize;
         let ns = rank.n_sym();
         let sb = pos / FREQ_CNT_SB;
-        let b = pos / FREQ_CNT_B;
-        let mut cnt = rank.occ_sb[sb * ns + s];
-        if b != sb * (FREQ_CNT_SB / FREQ_CNT_B) {
-            cnt += rank.occ_b[b * ns + s] as usize;
+        let b = pos / rank.freq_b;
+        // Rows past the tables (pos beyond the BWT, reachable only from
+        // inconsistent on-disk occurrence counts) count as zero.
+        let mut cnt = rank.occ_sb.get(sb * ns + s).copied().unwrap_or(0);
+        if b != sb * (FREQ_CNT_SB / rank.freq_b) {
+            cnt += rank.occ_b.get(b * ns + s).copied().unwrap_or(0) as usize;
         }
-        let block_start = b * FREQ_CNT_B;
+        let block_start = b * rank.freq_b;
         if let Some(packed) = &self.packed_dna_bwt {
             return cnt + packed.count_eq(block_start, pos, ch);
         }
@@ -1570,17 +1587,17 @@ impl FmIndex {
         let rank = &self.occ_rank;
         let ns = rank.n_sym();
         let sb = pos / FREQ_CNT_SB;
-        let b = pos / FREQ_CNT_B;
+        let b = pos / rank.freq_b;
         let mut cnt = 0usize;
         for (s, &sym) in rank.symbols.iter().enumerate() {
             if sym < ch {
-                cnt += rank.occ_sb[sb * ns + s];
-                if b != sb * (FREQ_CNT_SB / FREQ_CNT_B) {
-                    cnt += rank.occ_b[b * ns + s] as usize;
+                cnt += rank.occ_sb.get(sb * ns + s).copied().unwrap_or(0);
+                if b != sb * (FREQ_CNT_SB / rank.freq_b) {
+                    cnt += rank.occ_b.get(b * ns + s).copied().unwrap_or(0) as usize;
                 }
             }
         }
-        let block_start = b * FREQ_CNT_B;
+        let block_start = b * rank.freq_b;
         if let Some(packed) = &self.packed_dna_bwt {
             return cnt + packed.count_lt(block_start, pos, ch);
         }
@@ -2020,5 +2037,45 @@ mod tests {
             want.sort_unstable();
             assert_eq!(got, want, "locate mismatch for {pat:?}");
         }
+    }
+
+    #[test]
+    fn packed_terminal_with_non_a_code_does_not_underflow() {
+        // A corrupt file stores T (code 3) at the terminal row.
+        let packed = PackedDnaBwt {
+            bytes: vec![0xFF],
+            mapped_bytes: None,
+            mapped_offset: 0,
+            byte_len: 1,
+            len: 4,
+            term_loc: 0,
+        };
+        assert_eq!(packed.count_eq(0, 4, b'A'), 0);
+    }
+
+    #[test]
+    fn makehmmerdb_occ_block_width_must_tile_superblocks() {
+        let bwt = b"ACG\0T".to_vec();
+        for freq_cnt_b in [3, 100, 2 * FREQ_CNT_SB] {
+            let nb = 1 + bwt.len().div_ceil(freq_cnt_b);
+            let result = FmIndex::from_makehmmerdb_raw_parts(
+                bwt.clone(),
+                vec![0],
+                3,
+                8,
+                freq_cnt_b,
+                vec![0; nb * 4],
+                vec![0; 8],
+            );
+            assert!(result.is_err(), "freq_cnt_b {freq_cnt_b}");
+        }
+    }
+
+    #[test]
+    fn occ_past_the_tables_counts_zero() {
+        let index = FmIndex::build(b"ACGTACGT");
+        let past = index.bwt_len() + 10 * FREQ_CNT_SB;
+        let _ = index.count(b"ACGTACGTACGTACGT");
+        assert!(index.occ(b'A', past) <= index.bwt_len());
     }
 }
