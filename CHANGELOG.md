@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.0 (unreleased)
+## 0.10.0 (2026-11-29)
 
 Every `hmmer` command is now a library call that works on data in memory.
 The CLI became an optional feature and the library no longer panics or exits
