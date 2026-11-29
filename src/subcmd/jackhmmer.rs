@@ -2,6 +2,8 @@
 //! Builds single-seq HMM, searches, collects hits into MSA, rebuilds, repeats.
 
 use crate::report::*;
+use crate::subcmd::{GivenOptions, HEADER_RULE};
+use hmmer_pure_rs::output::{fmt_fixed0, fmt_g};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -427,51 +429,15 @@ fn parse_pextend(s: &str) -> Result<f64, String> {
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
-    let cpu_was_requested = args
-        .iter()
-        .any(|arg| arg == "--cpu" || arg.starts_with("--cpu="))
-        || std::env::var_os("HMMER_NCPU").is_some();
-    let matrix_was_requested = args
-        .iter()
-        .any(|arg| arg == "--mx" || arg.starts_with("--mx="));
-    let mxfile_was_requested = args
-        .iter()
-        .any(|arg| arg == "--mxfile" || arg.starts_with("--mxfile="));
-    let popen_was_requested = args
-        .iter()
-        .any(|arg| arg == "--popen" || arg.starts_with("--popen="));
-    let pextend_was_requested = args
-        .iter()
-        .any(|arg| arg == "--pextend" || arg.starts_with("--pextend="));
     let wid_was_requested = args
         .iter()
         .any(|arg| arg == "--wid" || arg.starts_with("--wid="));
     let eid_was_requested = args
         .iter()
         .any(|arg| arg == "--eid" || arg.starts_with("--eid="));
-    let em_l_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EmL" || arg.starts_with("--EmL="));
-    let em_n_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EmN" || arg.starts_with("--EmN="));
-    let ev_l_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EvL" || arg.starts_with("--EvL="));
-    let ev_n_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EvN" || arg.starts_with("--EvN="));
-    let ef_l_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EfL" || arg.starts_with("--EfL="));
-    let ef_n_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EfN" || arg.starts_with("--EfN="));
-    let eft_was_requested = args
-        .iter()
-        .any(|arg| arg == "--Eft" || arg.starts_with("--Eft="));
-    let args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let args = Args::parse_from(&args);
+    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
+    let args = Args::parse_from(&raw_args);
+    let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     let pipeline_opts = pipeline_options(&args);
     // Filter thresholds as the pipeline applies them, for the statistics block.
     if args.cut_ga {
@@ -669,232 +635,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    writeln!(
-        out,
-        "# query sequence file:             {}",
-        args.seqfile.display()
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    if let Some(format) = args.qformat.as_deref() {
-        writeln!(out, "# query <seqfile> format asserted: {format}")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    writeln!(
-        out,
-        "# target sequence database:        {}",
-        args.seqdb.display()
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    if let Some(format) = args.tformat.as_deref() {
-        writeln!(out, "# target <seqdb> format asserted:  {format}")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    // C: esl_opt_IsUsed(go, "-N"), which is false for the default value.
-    if args.max_iterations != 5 {
-        writeln!(
-            out,
-            "# maximum iterations set to:       {}",
-            args.max_iterations
-        )
+    write_option_header(&mut out, &args, &given)
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(output) = &args.output {
-        writeln!(
-            out,
-            "# output directed to file:         {}",
-            output.display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(tblout) = &args.tblout {
-        writeln!(
-            out,
-            "# per-seq hits tabular output:     {}",
-            tblout.display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(domtblout) = &args.domtblout {
-        writeln!(
-            out,
-            "# per-dom hits tabular output:     {}",
-            domtblout.display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ali_outfile) = &args.ali_outfile {
-        writeln!(
-            out,
-            "# MSA of hits saved to file:       {}",
-            ali_outfile.display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.show_acc {
-        writeln!(out, "# prefer accessions over names:    yes")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.noali {
-        writeln!(out, "# show alignments in output:       no")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if matrix_was_requested {
-        writeln!(out, "# subst score matrix (built-in):   {}", args.matrix)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if mxfile_was_requested {
-        writeln!(
-            out,
-            "# subst score matrix (file):       {}",
-            args.mxfile.as_ref().unwrap().display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if popen_was_requested {
-        writeln!(out, "# gap open probability:            {:.6}", args.popen)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if pextend_was_requested {
-        writeln!(
-            out,
-            "# gap extend probability:          {:.6}",
-            args.pextend
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    write_jackhmmer_option_header(&mut out, &args, &cmdline);
     let report_options = ReportOptions {
         show_accessions: args.show_acc,
         alignments: !args.noali,
         line_width: (!args.notextw).then_some(args.textw),
         ..ReportOptions::default()
     };
-    if args.notextw {
-        writeln!(out, "# max ASCII text line length:      unlimited")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    } else if args.textw != 120 {
-        writeln!(out, "# max ASCII text line length:      {}", args.textw)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.max {
-        writeln!(
-            out,
-            "# Max sensitivity mode:            on [all heuristic filters off]"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.fragthresh != 0.5 {
-        writeln!(
-            out,
-            "# define fragments if <= x*alen:   {:.3}",
-            args.fragthresh
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wpb {
-        writeln!(out, "# relative weighting scheme:       Henikoff PB")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wgsc {
-        writeln!(out, "# relative weighting scheme:       G/S/C")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wblosum {
-        writeln!(out, "# relative weighting scheme:       BLOSUM filter")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(out, "# frac id cutoff for BLOSUM wgts:  {:.6}", args.wid)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wnone {
-        writeln!(out, "# relative weighting scheme:       none")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.eent {
-        writeln!(out, "# effective seq number scheme:     entropy weighting")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.eentexp {
-        writeln!(
-            out,
-            "# effective seq number scheme:     entropy weighting using exponent-based scaling"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.eclust {
-        writeln!(
-            out,
-            "# effective seq number scheme:     single linkage clusters"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(out, "# frac id cutoff for --eclust:     {:.6}", args.eid)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.enone {
-        writeln!(out, "# effective seq number scheme:     none")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(eset) = args.eset {
-        writeln!(out, "# effective seq number:            set to {:.6}", eset)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ere) = args.ere {
-        writeln!(out, "# minimum rel entropy target:      {:.6} bits", ere)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.esigma != 45.0 {
-        writeln!(
-            out,
-            "# entropy target sigma parameter:  {:.6} bits",
-            args.esigma
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.pnone {
-        writeln!(out, "# prior scheme:                    none")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.plaplace {
-        writeln!(out, "# prior scheme:                    Laplace +1")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if cpu_was_requested {
-        writeln!(out, "# number of worker threads:        {}", args.cpu)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if em_l_was_requested {
-        writeln!(out, "# seq length, MSV Gumbel mu fit:   {}", args.em_l)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if em_n_was_requested {
-        writeln!(out, "# seq number, MSV Gumbel mu fit:   {}", args.em_n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ev_l_was_requested {
-        writeln!(out, "# seq length, Vit Gumbel mu fit:   {}", args.ev_l)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ev_n_was_requested {
-        writeln!(out, "# seq number, Vit Gumbel mu fit:   {}", args.ev_n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ef_l_was_requested {
-        writeln!(out, "# seq length, Fwd exp tau fit:     {}", args.ef_l)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ef_n_was_requested {
-        writeln!(out, "# seq number, Fwd exp tau fit:     {}", args.ef_n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if eft_was_requested {
-        writeln!(out, "# tail mass for Fwd exp tau fit:   {:.6}", args.eft)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    writeln!(
-        out,
-        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    writeln!(out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     let table_cmdline = normalize_jackhmmer_table_cmdline(&cmdline);
     // Read query sequences. C jackhmmer runs the full iterative search once
@@ -1094,150 +842,371 @@ fn normalize_jackhmmer_table_cmdline(cmdline: &str) -> String {
     }
 }
 
-fn write_jackhmmer_option_header(out: &mut dyn Write, args: &Args, cmdline: &str) {
-    if command_line_has_option(cmdline, "-E") {
+/// C: output_header (jackhmmer.c), after the banner: one line per option
+/// that `esl_opt_IsUsed` reports, in C's order. Flags that are on by default
+/// (`--hand`, `--wpb`, `--eent`) never count as used.
+fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "# query sequence file:             {}",
+        args.seqfile.display()
+    )?;
+    writeln!(
+        out,
+        "# target sequence database:        {}",
+        args.seqdb.display()
+    )?;
+    if o.is_used("-N", Some("5")) {
+        writeln!(
+            out,
+            "# maximum iterations set to:       {}",
+            o.integer("-N")
+        )?;
+    }
+    if o.is_used("-o", None) {
+        writeln!(out, "# output directed to file:         {}", o.string("-o"))?;
+    }
+    if o.is_used("-A", None) {
+        writeln!(out, "# MSA of hits saved to file:       {}", o.string("-A"))?;
+    }
+    if o.is_used("--tblout", None) {
+        writeln!(
+            out,
+            "# per-seq hits tabular output:     {}",
+            o.string("--tblout")
+        )?;
+    }
+    if o.is_used("--domtblout", None) {
+        writeln!(
+            out,
+            "# per-dom hits tabular output:     {}",
+            o.string("--domtblout")
+        )?;
+    }
+    if o.is_used("--chkhmm", None) {
+        writeln!(
+            out,
+            "# HMM checkpoint files output:     {}-<i>.hmm",
+            o.string("--chkhmm")
+        )?;
+    }
+    if o.is_used("--chkali", None) {
+        writeln!(
+            out,
+            "# MSA checkpoint files output:     {}-<i>.sto",
+            o.string("--chkali")
+        )?;
+    }
+    if o.is_used("--acc", None) {
+        writeln!(out, "# prefer accessions over names:    yes")?;
+    }
+    if o.is_used("--noali", None) {
+        writeln!(out, "# show alignments in output:       no")?;
+    }
+    if o.is_used("--notextw", None) {
+        writeln!(out, "# max ASCII text line length:      unlimited")?;
+    }
+    if o.is_used("--textw", Some("120")) {
+        writeln!(
+            out,
+            "# max ASCII text line length:      {}",
+            o.integer("--textw")
+        )?;
+    }
+    if o.is_used("--popen", Some("0.02")) {
+        writeln!(
+            out,
+            "# gap open probability:            {:.6}",
+            o.real("--popen")
+        )?;
+    }
+    if o.is_used("--pextend", Some("0.4")) {
+        writeln!(
+            out,
+            "# gap extend probability:          {:.6}",
+            o.real("--pextend")
+        )?;
+    }
+    if o.is_used("--mx", Some("BLOSUM62")) {
+        writeln!(
+            out,
+            "# subst score matrix (built-in):   {}",
+            o.string("--mx")
+        )?;
+    }
+    if o.is_used("--mxfile", None) {
+        writeln!(
+            out,
+            "# subst score matrix (file):       {}",
+            o.string("--mxfile")
+        )?;
+    }
+    if o.is_used("-E", Some("10.0")) {
         writeln!(
             out,
             "# sequence reporting threshold:    E-value <= {}",
-            hmmer_pure_rs::output::fmt_g(args.e_value)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("-E"))
+        )?;
     }
-    if let Some(score) = args.score_threshold {
+    // C prints "score <=" for -T and --domT here (jackhmmer.c only).
+    if o.is_used("-T", None) {
         writeln!(
             out,
-            // C jackhmmer prints "<=" here, despite score thresholds being minimums.
             "# sequence reporting threshold:    score <= {}",
-            hmmer_pure_rs::output::fmt_g(score)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("-T"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--domE") {
+    if o.is_used("--domE", Some("10.0")) {
         writeln!(
             out,
             "# domain reporting threshold:      E-value <= {}",
-            hmmer_pure_rs::output::fmt_g(args.dom_e)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--domE"))
+        )?;
     }
-    if let Some(score) = args.dom_t {
+    if o.is_used("--domT", None) {
         writeln!(
             out,
-            // C jackhmmer prints "<=" here, despite score thresholds being minimums.
             "# domain reporting threshold:      score <= {}",
-            hmmer_pure_rs::output::fmt_g(score)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--domT"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--incE") {
+    if o.is_used("--incE", Some("0.001")) {
         writeln!(
             out,
             "# sequence inclusion threshold:    E-value <= {}",
-            hmmer_pure_rs::output::fmt_g(args.inc_e)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--incE"))
+        )?;
     }
-    if let Some(score) = args.inc_t {
+    if o.is_used("--incT", None) {
         writeln!(
             out,
             "# sequence inclusion threshold:    score >= {}",
-            hmmer_pure_rs::output::fmt_g(score)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--incT"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--incdomE") {
+    if o.is_used("--incdomE", Some("0.001")) {
         writeln!(
             out,
             "# domain inclusion threshold:      E-value <= {}",
-            hmmer_pure_rs::output::fmt_g(args.incdom_e)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--incdomE"))
+        )?;
     }
-    if let Some(score) = args.incdom_t {
+    if o.is_used("--incdomT", None) {
         writeln!(
             out,
             "# domain inclusion threshold:      score >= {}",
-            hmmer_pure_rs::output::fmt_g(score)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--incdomT"))
+        )?;
     }
-    if args.max {
+    // C has the --cut_ga/--cut_nc/--cut_tc lines commented out.
+    if o.is_used("--max", None) {
         writeln!(
             out,
             "# Max sensitivity mode:            on [all heuristic filters off]"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        )?;
     }
-    if command_line_has_option(cmdline, "--F1") {
+    if o.is_used("--F1", Some("0.02")) {
         writeln!(
             out,
             "# MSV filter P threshold:       <= {}",
-            hmmer_pure_rs::output::fmt_g(args.f1)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--F1"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--F2") {
+    if o.is_used("--F2", Some("1e-3")) {
         writeln!(
             out,
             "# Vit filter P threshold:       <= {}",
-            hmmer_pure_rs::output::fmt_g(args.f2)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--F2"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--F3") {
+    if o.is_used("--F3", Some("1e-5")) {
         writeln!(
             out,
             "# Fwd filter P threshold:       <= {}",
-            hmmer_pure_rs::output::fmt_g(args.f3)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--F3"))
+        )?;
     }
-    if args.nobias {
-        writeln!(out, "# biased composition HMM filter:   off")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--nobias", None) {
+        writeln!(out, "# biased composition HMM filter:   off")?;
     }
-    if args.nonull2 {
-        writeln!(out, "# null2 bias corrections:          off")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--fast", None) {
+        writeln!(out, "# model architecture construction: fast/heuristic")?;
     }
-    if let Some(z) = args.z_value {
+    if o.is_used("--hand", Some("default")) {
+        writeln!(
+            out,
+            "# model architecture construction: hand-specified by RF annotation"
+        )?;
+    }
+    if o.is_used("--symfrac", Some("0.5")) {
+        writeln!(
+            out,
+            "# sym frac for model structure:    {:.3}",
+            o.real("--symfrac")
+        )?;
+    }
+    if o.is_used("--fragthresh", Some("0.5")) {
+        writeln!(
+            out,
+            "# define fragments if <= x*alen:   {:.3}",
+            o.real("--fragthresh")
+        )?;
+    }
+    if o.is_used("--wpb", Some("default")) {
+        writeln!(out, "# relative weighting scheme:       Henikoff PB")?;
+    }
+    if o.is_used("--wgsc", None) {
+        writeln!(out, "# relative weighting scheme:       G/S/C")?;
+    }
+    if o.is_used("--wblosum", None) {
+        writeln!(out, "# relative weighting scheme:       BLOSUM filter")?;
+    }
+    if o.is_used("--wnone", None) {
+        writeln!(out, "# relative weighting scheme:       none")?;
+    }
+    if o.is_used("--wid", Some("0.62")) {
+        writeln!(
+            out,
+            "# frac id cutoff for BLOSUM wgts:  {:.6}",
+            o.real("--wid")
+        )?;
+    }
+    if o.is_used("--eent", Some("default")) {
+        writeln!(out, "# effective seq number scheme:     entropy weighting")?;
+    }
+    if o.is_used("--eclust", None) {
+        writeln!(
+            out,
+            "# effective seq number scheme:     single linkage clusters"
+        )?;
+    }
+    if o.is_used("--enone", None) {
+        writeln!(out, "# effective seq number scheme:     none")?;
+    }
+    if o.is_used("--eset", None) {
+        writeln!(
+            out,
+            "# effective seq number:            set to {:.6}",
+            o.real("--eset")
+        )?;
+    }
+    if o.is_used("--ere", None) {
+        writeln!(
+            out,
+            "# minimum rel entropy target:      {:.6} bits",
+            o.real("--ere")
+        )?;
+    }
+    if o.is_used("--esigma", Some("45.0")) {
+        writeln!(
+            out,
+            "# entropy target sigma parameter:  {:.6} bits",
+            o.real("--esigma")
+        )?;
+    }
+    if o.is_used("--eid", Some("0.62")) {
+        writeln!(
+            out,
+            "# frac id cutoff for --eclust:     {:.6}",
+            o.real("--eid")
+        )?;
+    }
+    if o.is_used("--pnone", None) {
+        writeln!(out, "# prior scheme:                    none")?;
+    }
+    if o.is_used("--plaplace", None) {
+        writeln!(out, "# prior scheme:                    Laplace +1")?;
+    }
+    if o.is_used("--EmL", Some("200")) {
+        writeln!(
+            out,
+            "# seq length, MSV Gumbel mu fit:   {}",
+            o.integer("--EmL")
+        )?;
+    }
+    if o.is_used("--EmN", Some("200")) {
+        writeln!(
+            out,
+            "# seq number, MSV Gumbel mu fit:   {}",
+            o.integer("--EmN")
+        )?;
+    }
+    if o.is_used("--EvL", Some("200")) {
+        writeln!(
+            out,
+            "# seq length, Vit Gumbel mu fit:   {}",
+            o.integer("--EvL")
+        )?;
+    }
+    if o.is_used("--EvN", Some("200")) {
+        writeln!(
+            out,
+            "# seq number, Vit Gumbel mu fit:   {}",
+            o.integer("--EvN")
+        )?;
+    }
+    if o.is_used("--EfL", Some("100")) {
+        writeln!(
+            out,
+            "# seq length, Fwd exp tau fit:     {}",
+            o.integer("--EfL")
+        )?;
+    }
+    if o.is_used("--EfN", Some("200")) {
+        writeln!(
+            out,
+            "# seq number, Fwd exp tau fit:     {}",
+            o.integer("--EfN")
+        )?;
+    }
+    if o.is_used("--Eft", Some("0.04")) {
+        writeln!(
+            out,
+            "# tail mass for Fwd exp tau fit:   {:.6}",
+            o.real("--Eft")
+        )?;
+    }
+    if o.is_used("--nonull2", None) {
+        writeln!(out, "# null2 bias corrections:          off")?;
+    }
+    if o.is_used("-Z", None) {
         writeln!(
             out,
             "# sequence search space set to:    {}",
-            hmmer_pure_rs::output::fmt_fixed0(z)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_fixed0(o.real("-Z"))
+        )?;
     }
-    if let Some(domz) = args.domz_value {
+    if o.is_used("--domZ", None) {
         writeln!(
             out,
             "# domain search space set to:      {}",
-            hmmer_pure_rs::output::fmt_fixed0(domz)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_fixed0(o.real("--domZ"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--seed") {
-        if args.seed == 0 {
-            writeln!(out, "# random number seed:              one-time arbitrary")
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        } else {
-            writeln!(out, "# random number seed set to:       {}", args.seed)
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
+    o.write_seed_lines(out)?;
+    if o.is_used("--qformat", None) {
+        writeln!(
+            out,
+            "# query <seqfile> format asserted: {}",
+            o.string("--qformat")
+        )?;
     }
-}
-
-fn command_line_has_option(cmdline: &str, option: &str) -> bool {
-    let compact_short = option
-        .strip_prefix('-')
-        .filter(|rest| !rest.starts_with('-') && rest.chars().count() == 1)
-        .map(|_| option);
-    cmdline.split_whitespace().any(|token| {
-        token == option
-            || token.starts_with(&format!("{option}="))
-            || compact_short
-                .is_some_and(|short| token.starts_with(short) && token.len() > short.len())
-    })
+    if o.is_used("--tformat", None) {
+        writeln!(
+            out,
+            "# target <seqdb> format asserted:  {}",
+            o.string("--tformat")
+        )?;
+    }
+    if o.is_used("--cpu", Some("2")) {
+        writeln!(
+            out,
+            "# number of worker threads:        {}",
+            o.integer("--cpu")
+        )?;
+    }
+    writeln!(out, "{HEADER_RULE}")?;
+    writeln!(out)
 }
 
 fn validate_sequence_format(label: &str, format: Option<&str>) {

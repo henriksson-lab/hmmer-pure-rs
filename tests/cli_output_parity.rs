@@ -518,7 +518,7 @@ fn phmmer_reports_c_style_header_option_annotations() {
             "--domZ",
             "5",
             "--seed",
-            "42",
+            "43",
             "--EmL",
             "80",
             "--EmN",
@@ -559,7 +559,7 @@ fn phmmer_reports_c_style_header_option_annotations() {
         "# null2 bias corrections:          off\n",
         "# sequence search space set to:    10\n",
         "# domain search space set to:      5\n",
-        "# random number seed set to:       42\n",
+        "# random number seed set to:       43\n",
         "# seq length, MSV Gumbel mu fit:   80\n",
         "# seq number, MSV Gumbel mu fit:   30\n",
         "# seq length, Vit Gumbel mu fit:   90\n",
@@ -665,7 +665,7 @@ fn jackhmmer_reports_c_style_header_option_annotations_and_cpu_only_when_request
             "--domZ",
             "5",
             "--seed",
-            "42",
+            "43",
             "--EmL",
             "80",
             "--EmN",
@@ -706,7 +706,7 @@ fn jackhmmer_reports_c_style_header_option_annotations_and_cpu_only_when_request
         "# null2 bias corrections:          off\n",
         "# sequence search space set to:    10\n",
         "# domain search space set to:      5\n",
-        "# random number seed set to:       42\n",
+        "# random number seed set to:       43\n",
         "# number of worker threads:        1\n",
         "# seq length, MSV Gumbel mu fit:   80\n",
         "# seq number, MSV Gumbel mu fit:   30\n",
@@ -1197,7 +1197,8 @@ fn phmmer_accepts_explicit_default_substitution_matrix() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("# subst score matrix (built-in):   BLOSUM62\n"));
+    // C: esl_opt_IsUsed is false for the default string, so no matrix line.
+    assert!(!stdout.contains("# subst score matrix"));
     assert!(stdout.contains("Scores for complete sequences"));
 }
 
@@ -1282,7 +1283,8 @@ fn jackhmmer_accepts_explicit_default_substitution_matrix() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.contains("# subst score matrix (built-in):   BLOSUM62\n"));
+    // C: esl_opt_IsUsed is false for the default string, so no matrix line.
+    assert!(!stdout.contains("# subst score matrix"));
     assert!(stdout.contains("Scores for complete sequences"));
 }
 
@@ -2229,7 +2231,9 @@ fn hmmscan_cpu_zero_is_threading_off_and_matches_serial_output() {
 
     let cpu0_stdout = String::from_utf8(cpu0.stdout).unwrap();
     let cpu1_stdout = String::from_utf8(cpu1.stdout).unwrap();
-    assert!(cpu0_stdout.contains("# multithread parallelization:     off\n"));
+    // hmmscan's --cpu default is "0", so C prints no line for --cpu 0.
+    assert!(!cpu0_stdout.contains("# multithread parallelization"));
+    assert!(cpu1_stdout.contains("# multithread parallelization:     1 workers\n"));
     assert_eq!(
         stdout_without_cpu_header(&cpu0_stdout),
         stdout_without_cpu_header(&cpu1_stdout)
@@ -2374,8 +2378,8 @@ fn hmmscan_reports_profile_threshold_options_in_header() {
             ],
         ),
         (
-            vec!["--seed", "42"],
-            vec!["# random number seed set to:       42\n"],
+            vec!["--seed", "43"],
+            vec!["# random number seed set to:       43\n"],
         ),
         (
             vec!["--seed", "0"],
@@ -2396,7 +2400,9 @@ fn hmmscan_reports_profile_threshold_options_in_header() {
             assert!(stdout.contains(line), "{line:?} missing from:\n{stdout}");
         }
         if command_args.windows(2).any(|w| w == ["--seed", "0"]) {
-            assert!(!stdout.contains("# random number seed set to:       0\n"));
+            // C's `if (seed == 0 && fprintf(..) < 0) ...; else if (fprintf(..))`
+            // prints the "set to" line after "one-time arbitrary" too.
+            assert!(stdout.contains("# random number seed set to:       0\n"));
         }
     }
 }
@@ -3424,7 +3430,8 @@ fn nhmmscan_output_file_acc_noali_textw_cpu_and_seed_work() {
     )));
     assert!(text.contains("# prefer accessions over names:    yes\n"));
     assert!(text.contains("# show alignments in output:       no\n"));
-    assert!(text.contains("# max ASCII text line length:      120\n"));
+    // --textw 120 is the default string: C prints no line for it.
+    assert!(!text.contains("# max ASCII text line length"));
     assert!(text.contains("# multithread parallelization:     1 workers\n"));
     assert!(text.contains("# random number seed set to:       7\n"));
     assert!(!text.contains("  Alignment:\n"));
@@ -3493,8 +3500,8 @@ fn nhmmscan_reports_profile_threshold_options_in_header() {
             vec!["# search only bottom strand:       on\n"],
         ),
         (
-            vec!["--seed", "42"],
-            vec!["# random number seed set to:       42\n"],
+            vec!["--seed", "43"],
+            vec!["# random number seed set to:       43\n"],
         ),
         (
             vec!["--seed", "0"],
@@ -3515,7 +3522,9 @@ fn nhmmscan_reports_profile_threshold_options_in_header() {
             assert!(stdout.contains(line), "{line:?} missing from:\n{stdout}");
         }
         if command_args.windows(2).any(|w| w == ["--seed", "0"]) {
-            assert!(!stdout.contains("# random number seed set to:       0\n"));
+            // C's `if (seed == 0 && fprintf(..) < 0) ...; else if (fprintf(..))`
+            // prints the "set to" line after "one-time arbitrary" too.
+            assert!(stdout.contains("# random number seed set to:       0\n"));
         }
     }
 }

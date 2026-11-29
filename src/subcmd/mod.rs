@@ -141,3 +141,143 @@ pub(crate) fn exit_alphabet_guess_failure(
     eprintln!("   while parsing for {} format", decode_msa_format(format));
     std::process::exit(26)
 }
+
+/// An option as given on the command line.
+#[derive(Clone, Copy)]
+pub(crate) enum RawOption<'a> {
+    /// An option that takes no value.
+    Flag,
+    /// An option with its value string, as typed.
+    Value(&'a str),
+}
+
+/// The options given on a command line, as text, for the ports of C's
+/// `output_header()` functions, which print one line per option that
+/// `esl_opt_IsUsed` reports.
+pub(crate) struct GivenOptions<'a> {
+    /// `(name, value)` for each option occurrence, in command-line order.
+    given: Vec<(String, RawOption<'a>)>,
+}
+
+impl<'a> GivenOptions<'a> {
+    /// C: none (Rust-only). Collects the options in `raw` (the program name,
+    /// then the arguments) that `cmd` knows: `--name value`, `--name=value`,
+    /// `-X value`, `-Xvalue` and `-X=value`. `cmd` tells which options take a
+    /// value, so an option's value is never mistaken for an option.
+    pub(crate) fn new(cmd: &clap::Command, raw: &'a [String]) -> Self {
+        let mut long: Vec<(&str, bool)> = Vec::new();
+        let mut short: Vec<(char, bool)> = Vec::new();
+        for arg in cmd.get_arguments() {
+            let takes_value = arg.get_action().takes_values();
+            if let Some(l) = arg.get_long() {
+                long.push((l, takes_value));
+            }
+            if let Some(s) = arg.get_short() {
+                short.push((s, takes_value));
+            }
+        }
+        let mut given = Vec::new();
+        let mut i = 1;
+        while i < raw.len() {
+            let arg = raw[i].as_str();
+            i += 1;
+            if arg == "--" {
+                break;
+            }
+            let (name, takes_value, inline) = if let Some(body) = arg.strip_prefix("--") {
+                let (name, inline) = match body.split_once('=') {
+                    Some((n, v)) => (n, Some(v)),
+                    None => (body, None),
+                };
+                let Some(&(_, takes_value)) = long.iter().find(|(l, _)| *l == name) else {
+                    continue;
+                };
+                (format!("--{name}"), takes_value, inline)
+            } else if let Some(body) = arg.strip_prefix('-') {
+                let mut chars = body.chars();
+                let Some(c) = chars.next() else { continue };
+                let Some(&(_, takes_value)) = short.iter().find(|(s, _)| *s == c) else {
+                    continue;
+                };
+                let rest = chars.as_str();
+                let inline = (!rest.is_empty()).then(|| rest.strip_prefix('=').unwrap_or(rest));
+                (format!("-{c}"), takes_value, inline)
+            } else {
+                continue;
+            };
+            let value = if !takes_value {
+                RawOption::Flag
+            } else if let Some(v) = inline {
+                RawOption::Value(v)
+            } else if let Some(v) = raw.get(i) {
+                i += 1;
+                RawOption::Value(v.as_str())
+            } else {
+                continue;
+            };
+            given.push((name, value));
+        }
+        Self { given }
+    }
+
+    /// C: none (Rust-only). The last occurrence of option `name`.
+    fn get(&self, name: &str) -> Option<RawOption<'a>> {
+        self.given
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|&(_, v)| v)
+    }
+
+    /// C: esl_opt_IsUsed (easel/esl_getopts.c). Whether option `name` was
+    /// given with a value other than its default string `default` (compared
+    /// as text, so `-E 10` counts as used against a default of `"10.0"`).
+    /// A flag counts as used unless it is on by default (`Some(..)`).
+    pub(crate) fn is_used(&self, name: &str, default: Option<&str>) -> bool {
+        match self.get(name) {
+            Some(RawOption::Flag) => default.is_none(),
+            Some(RawOption::Value(v)) => default != Some(v),
+            None => false,
+        }
+    }
+
+    /// C: esl_opt_GetString (easel/esl_getopts.c), for an option given on
+    /// the command line; empty if it was not.
+    pub(crate) fn string(&self, name: &str) -> &'a str {
+        match self.get(name) {
+            Some(RawOption::Value(v)) => v,
+            _ => "",
+        }
+    }
+
+    /// C: esl_opt_GetReal (easel/esl_getopts.c): the value as a double
+    /// (clap has already rejected values that are not numbers).
+    pub(crate) fn real(&self, name: &str) -> f64 {
+        self.string(name).trim().parse().unwrap_or(0.0)
+    }
+
+    /// C: esl_opt_GetInteger (easel/esl_getopts.c): the value as an integer.
+    pub(crate) fn integer(&self, name: &str) -> i64 {
+        self.string(name).trim().parse().unwrap_or(0)
+    }
+
+    /// C: the `--seed` lines of every search program's output_header (e.g.
+    /// hmmer/src/hmmsearch.c). C writes `if (seed == 0 && fprintf(..) < 0)
+    /// ...; else if (fprintf(..) < 0)`: the first fprintf succeeds, so for
+    /// seed 0 the "set to" line follows the "one-time arbitrary" line.
+    pub(crate) fn write_seed_lines(&self, out: &mut dyn std::io::Write) -> std::io::Result<()> {
+        if self.is_used("--seed", Some("42")) {
+            let seed = self.integer("--seed");
+            if seed == 0 {
+                writeln!(out, "# random number seed:              one-time arbitrary")?;
+            }
+            writeln!(out, "# random number seed set to:       {seed}")?;
+        }
+        Ok(())
+    }
+}
+
+/// The rule that closes the banner and the option header of every search
+/// program (C: p7_banner and output_header).
+pub(crate) const HEADER_RULE: &str =
+    "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -";

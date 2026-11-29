@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
+use crate::subcmd::{GivenOptions, HEADER_RULE};
 use hmmer_pure_rs::alphabet::Alphabet;
 use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::errors::HmmerError;
@@ -238,8 +239,9 @@ fn parse_window_beta(s: &str) -> Result<f64, String> {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
     let table_cmdline = normalize_nhmmscan_table_cmdline(&cmdline);
-    let args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let args = Args::parse_from(&args);
+    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
+    let args = Args::parse_from(&raw_args);
+    let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     validate_sequence_format("nhmmscan --qformat", args.qformat.as_deref());
     if matches!(args.w_length, Some(0..=3)) {
         eprintln!("Invalid window length value");
@@ -361,107 +363,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    writeln!(
-        out,
-        "# query sequence file:             {}",
-        args.seqfile.display()
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    if let Some(format) = args.qformat.as_deref() {
-        writeln!(out, "# input seqfile format asserted:   {format}")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(w_beta) = args.w_beta {
-        writeln!(out, "# window length beta value:        {}", w_beta)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(w_length) = args.w_length {
-        writeln!(out, "# window length :                  {}", w_length)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.b1 != 110 {
-        writeln!(out, "# biased comp MSV window len:      {}", args.b1)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.b2 != 240 {
-        writeln!(out, "# biased comp Viterbi window len:  {}", args.b2)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.b3 != 1000 {
-        writeln!(out, "# biased comp Forward window len:  {}", args.b3)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(path) = &args.bgfile {
-        writeln!(out, "# file with custom bg probs:       {}", path.display())
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    writeln!(
-        out,
-        "# target HMM database:             {}",
-        args.hmmdb.display()
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    if let Some(ref path) = args.output {
-        writeln!(out, "# output directed to file:         {}", path.display())
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ref path) = args.tblout {
-        writeln!(out, "# per-seq hits tabular output:     {}", path.display())
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ref path) = args.dfamtblout {
-        writeln!(out, "# hits output in Dfam format:      {}", path.display())
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.acc {
-        writeln!(out, "# prefer accessions over names:    yes")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.noali {
-        writeln!(out, "# show alignments in output:       no")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if command_line_has_option(&cmdline, "--cpu") || std::env::var_os("HMMER_NCPU").is_some() {
-        if args.cpu == 0 {
-            writeln!(out, "# multithread parallelization:     off")
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        } else {
-            writeln!(
-                out,
-                "# multithread parallelization:     {} workers",
-                args.cpu
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
-    }
-    if args.notextw {
-        writeln!(out, "# max ASCII text line length:      unlimited")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(textw) = args.textw {
-        writeln!(out, "# max ASCII text line length:      {}", textw)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(z) = args.z_value {
-        writeln!(out, "# sequence search space set to:    {}", fmt_fixed0(z))
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    write_nhmmscan_option_header(out, &args, &cmdline);
-    if command_line_has_option(&cmdline, "--seed") {
-        if args.seed == 0 {
-            writeln!(out, "# random number seed:              one-time arbitrary")
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        } else {
-            writeln!(out, "# random number seed set to:       {}", args.seed)
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
-    }
-    writeln!(
-        out,
-        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    writeln!(out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    write_option_header(out, &args, &given)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     let report_options = ReportOptions {
         show_accessions: args.acc,
@@ -483,8 +386,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }) {
         query_idx += 1;
-        writeln!(out, "Query:       {}  [L={}]", sq.name, sq.n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        // C prints the header before searching (nhmmscan.c serial_master).
+        crate::report::write_sequence_query_header(
+            out,
+            &sq.name,
+            sq.n,
+            Some(&sq.acc),
+            Some(&sq.desc),
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         let results = scanner.scan(&sq).unwrap_or_else(|e| {
             eprintln!("Error: {}", crate::subcmd::error_detail(&e));
             std::process::exit(1);
@@ -527,99 +437,193 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-fn write_nhmmscan_option_header(out: &mut dyn Write, args: &Args, cmdline: &str) {
-    if command_line_has_option(cmdline, "-E") {
+/// C: output_header (nhmmscan.c), after the banner: one line per option
+/// that `esl_opt_IsUsed` reports, in C's order. `--cpu` defaults to "0" here.
+fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "# query sequence file:             {}",
+        args.seqfile.display()
+    )?;
+    writeln!(
+        out,
+        "# target HMM database:             {}",
+        args.hmmdb.display()
+    )?;
+    if o.is_used("-o", None) {
+        writeln!(out, "# output directed to file:         {}", o.string("-o"))?;
+    }
+    if o.is_used("--tblout", None) {
+        writeln!(
+            out,
+            "# per-seq hits tabular output:     {}",
+            o.string("--tblout")
+        )?;
+    }
+    if o.is_used("--dfamtblout", None) {
+        writeln!(
+            out,
+            "# hits output in Dfam format:      {}",
+            o.string("--dfamtblout")
+        )?;
+    }
+    if o.is_used("--acc", None) {
+        writeln!(out, "# prefer accessions over names:    yes")?;
+    }
+    if o.is_used("--noali", None) {
+        writeln!(out, "# show alignments in output:       no")?;
+    }
+    if o.is_used("--notextw", None) {
+        writeln!(out, "# max ASCII text line length:      unlimited")?;
+    }
+    if o.is_used("--textw", Some("120")) {
+        writeln!(
+            out,
+            "# max ASCII text line length:      {}",
+            o.integer("--textw")
+        )?;
+    }
+    if o.is_used("-E", Some("10.0")) {
         writeln!(
             out,
             "# profile reporting threshold:     E-value <= {}",
-            fmt_g(args.e_value)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("-E"))
+        )?;
     }
-    if let Some(score) = args.score_threshold {
+    if o.is_used("-T", None) {
         writeln!(
             out,
             "# profile reporting threshold:     score >= {}",
-            fmt_g(score)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("-T"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--incE") {
+    if o.is_used("--incE", Some("0.01")) {
         writeln!(
             out,
             "# profile inclusion threshold:     E-value <= {}",
-            fmt_g(args.inc_e)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--incE"))
+        )?;
     }
-    if let Some(score) = args.inc_t {
+    if o.is_used("--incT", None) {
         writeln!(
             out,
             "# profile inclusion threshold:     score >= {}",
-            fmt_g(score)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            fmt_g(o.real("--incT"))
+        )?;
     }
-    if args.cut_ga {
-        writeln!(out, "# model-specific thresholding:     GA cutoffs")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--cut_ga", None) {
+        writeln!(out, "# model-specific thresholding:     GA cutoffs")?;
     }
-    if args.cut_nc {
-        writeln!(out, "# model-specific thresholding:     NC cutoffs")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--cut_nc", None) {
+        writeln!(out, "# model-specific thresholding:     NC cutoffs")?;
     }
-    if args.cut_tc {
-        writeln!(out, "# model-specific thresholding:     TC cutoffs")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--cut_tc", None) {
+        writeln!(out, "# model-specific thresholding:     TC cutoffs")?;
     }
-    if args.max {
+    if o.is_used("--max", None) {
         writeln!(
             out,
             "# Max sensitivity mode:            on [all heuristic filters off]"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        )?;
     }
-    if command_line_has_option(cmdline, "--F1") {
-        writeln!(out, "# MSV filter P threshold:       <= {}", fmt_g(args.f1))
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--F1", Some("0.02")) {
+        writeln!(
+            out,
+            "# MSV filter P threshold:       <= {}",
+            fmt_g(o.real("--F1"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--F2") {
-        writeln!(out, "# Vit filter P threshold:       <= {}", fmt_g(args.f2))
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--F2", Some("3e-3")) {
+        writeln!(
+            out,
+            "# Vit filter P threshold:       <= {}",
+            fmt_g(o.real("--F2"))
+        )?;
     }
-    if command_line_has_option(cmdline, "--F3") {
-        writeln!(out, "# Fwd filter P threshold:       <= {}", fmt_g(args.f3))
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--F3", Some("3e-5")) {
+        writeln!(
+            out,
+            "# Fwd filter P threshold:       <= {}",
+            fmt_g(o.real("--F3"))
+        )?;
     }
-    if args.nobias {
-        writeln!(out, "# biased composition HMM filter:   off")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--nobias", None) {
+        writeln!(out, "# biased composition HMM filter:   off")?;
     }
-    if args.nonull2 {
-        writeln!(out, "# null2 bias corrections:          off")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--B1", Some("110")) {
+        writeln!(
+            out,
+            "# biased comp MSV window len:      {}",
+            o.integer("--B1")
+        )?;
     }
-    if args.watson {
-        writeln!(out, "# search only top strand:          on")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--B2", Some("240")) {
+        writeln!(
+            out,
+            "# biased comp Viterbi window len:  {}",
+            o.integer("--B2")
+        )?;
     }
-    if args.crick {
-        writeln!(out, "# search only bottom strand:       on")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    if o.is_used("--B3", Some("1000")) {
+        writeln!(
+            out,
+            "# biased comp Forward window len:  {}",
+            o.integer("--B3")
+        )?;
     }
-}
-
-fn command_line_has_option(cmdline: &str, option: &str) -> bool {
-    let compact_short = option
-        .strip_prefix('-')
-        .filter(|rest| !rest.starts_with('-') && rest.chars().count() == 1)
-        .map(|_| option);
-    cmdline.split_whitespace().any(|token| {
-        token == option
-            || token.starts_with(&format!("{option}="))
-            || compact_short
-                .is_some_and(|short| token.starts_with(short) && token.len() > short.len())
-    })
+    if o.is_used("--bgfile", None) {
+        writeln!(
+            out,
+            "# file with custom bg probs:       {}",
+            o.string("--bgfile")
+        )?;
+    }
+    if o.is_used("--nonull2", None) {
+        writeln!(out, "# null2 bias corrections:          off")?;
+    }
+    if o.is_used("--watson", None) {
+        writeln!(out, "# search only top strand:          on")?;
+    }
+    if o.is_used("--crick", None) {
+        writeln!(out, "# search only bottom strand:       on")?;
+    }
+    if o.is_used("-Z", None) {
+        writeln!(
+            out,
+            "# sequence search space set to:    {}",
+            fmt_fixed0(o.real("-Z"))
+        )?;
+    }
+    o.write_seed_lines(out)?;
+    if o.is_used("--qformat", None) {
+        writeln!(
+            out,
+            "# input seqfile format asserted:   {}",
+            o.string("--qformat")
+        )?;
+    }
+    if o.is_used("--w_beta", None) {
+        writeln!(
+            out,
+            "# window length beta value:        {}",
+            fmt_g(o.real("--w_beta"))
+        )?;
+    }
+    if o.is_used("--w_length", None) {
+        writeln!(
+            out,
+            "# window length :                  {}",
+            o.integer("--w_length")
+        )?;
+    }
+    if o.is_used("--cpu", Some("0")) {
+        match o.integer("--cpu") {
+            0 => writeln!(out, "# multithread parallelization:     off")?,
+            n => writeln!(out, "# multithread parallelization:     {n} workers")?,
+        }
+    }
+    writeln!(out, "{HEADER_RULE}")?;
+    writeln!(out)
 }
 
 fn normalize_nhmmscan_table_cmdline(cmdline: &str) -> String {

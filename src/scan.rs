@@ -1042,11 +1042,14 @@ impl NucleotideScanResults {
         out: &mut W,
         options: &ReportOptions,
     ) -> io::Result<()> {
-        // nhmmscan prints only the name and length of the query.
-        writeln!(
+        // nhmmscan.c serial_master: the name and length, then the accession
+        // and description when the query has them.
+        report::write_sequence_query_header(
             out,
-            "Query:       {}  [L={}]",
-            self.query.name, self.query.len
+            &self.query.name,
+            self.query.len,
+            Some(&self.query.acc),
+            Some(&self.query.desc),
         )?;
         self.write_report_body(out, options)?;
         writeln!(out, "//")

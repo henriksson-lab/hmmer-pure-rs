@@ -35,6 +35,7 @@ use hmmer_pure_rs::{
 };
 
 use crate::fm_search::*;
+use crate::subcmd::{GivenOptions, HEADER_RULE};
 
 #[derive(Parser)]
 #[command(
@@ -456,9 +457,9 @@ fn parse_gap_extend(s: &str) -> Result<f64, String> {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
     let table_cmdline = normalize_nhmmer_table_cmdline(&cmdline);
-    let raw_args = args.clone();
-    let args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let args = Args::parse_from(&args);
+    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
+    let args = Args::parse_from(&raw_args);
+    let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
 
     if let Some(ref format) = args.tformat {
         if format.eq_ignore_ascii_case("fasta") || is_fmindex_target_format(format) {
@@ -561,7 +562,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    write_option_header(&mut out, &args, &raw_args)
+    write_option_header(&mut out, &args, &given, args.cpu)
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     // Alignment display line width. Mirrors C nhmmer.c:571-572:
@@ -784,21 +785,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-/// C: output_header (hmmer/src/nhmmer.c), after the banner
-///
-/// One line per option in use, in C's order. As C's `esl_opt_IsUsed`, an
-/// option counts as used when given with a value other than its default
-/// (compared as text: `--popen 0.03125` is not shown, `-E 10` is).
-fn write_option_header(out: &mut dyn Write, args: &Args, raw: &[String]) -> std::io::Result<()> {
-    let used = |name: &str, default: Option<&str>| match raw_option_value(raw, name) {
-        Some(RawOption::Flag) => true,
-        Some(RawOption::Value(v)) => default != Some(v),
-        None => false,
-    };
-    let text = |name: &str| match raw_option_value(raw, name) {
-        Some(RawOption::Value(v)) => v.to_string(),
-        _ => String::new(),
-    };
+/// C: output_header (nhmmer.c), after the banner: one line per option that
+/// `esl_opt_IsUsed` reports, in C's order.
+fn write_option_header(
+    out: &mut dyn Write,
+    args: &Args,
+    o: &GivenOptions,
+    ncpus: usize,
+) -> std::io::Result<()> {
     writeln!(
         out,
         "# query file:                      {}",
@@ -809,335 +803,326 @@ fn write_option_header(out: &mut dyn Write, args: &Args, raw: &[String]) -> std:
         "# target sequence database:        {}",
         args.seqdb.display()
     )?;
-    let lines: [(bool, String); 9] = [
-        (
-            used("-o", None),
-            format!("# output directed to file:         {}", text("-o")),
-        ),
-        (
-            used("-A", None),
-            format!("# MSA of all hits saved to file:   {}", text("-A")),
-        ),
-        (
-            used("--tblout", None),
-            format!("# hits tabular output:             {}", text("--tblout")),
-        ),
-        (
-            used("--dfamtblout", None),
-            format!(
-                "# hits output in Dfam format:      {}",
-                text("--dfamtblout")
-            ),
-        ),
-        (
-            used("--aliscoresout", None),
-            format!(
-                "# alignment scores output:         {}",
-                text("--aliscoresout")
-            ),
-        ),
-        (
-            used("--hmmout", None),
-            format!("# hmm output:                      {}", text("--hmmout")),
-        ),
-        (
-            used("--acc", None),
-            "# prefer accessions over names:    yes".to_string(),
-        ),
-        (
-            used("--noali", None),
-            "# show alignments in output:       no".to_string(),
-        ),
-        (
-            used("--notextw", None),
-            "# max ASCII text line length:      unlimited".to_string(),
-        ),
-    ];
-    for (on, line) in lines {
-        if on {
-            writeln!(out, "{line}")?;
-        }
+    if o.is_used("-o", None) {
+        writeln!(out, "# output directed to file:         {}", o.string("-o"))?;
     }
-    if used("--textw", Some("120")) {
-        writeln!(out, "# max ASCII text line length:      {}", args.textw)?;
+    if o.is_used("-A", None) {
+        writeln!(out, "# MSA of all hits saved to file:   {}", o.string("-A"))?;
     }
-    if used("--singlemx", None) {
+    if o.is_used("--tblout", None) {
+        writeln!(
+            out,
+            "# hits tabular output:             {}",
+            o.string("--tblout")
+        )?;
+    }
+    if o.is_used("--dfamtblout", None) {
+        writeln!(
+            out,
+            "# hits output in Dfam format:      {}",
+            o.string("--dfamtblout")
+        )?;
+    }
+    if o.is_used("--aliscoresout", None) {
+        writeln!(
+            out,
+            "# alignment scores output:         {}",
+            o.string("--aliscoresout")
+        )?;
+    }
+    if o.is_used("--hmmout", None) {
+        writeln!(
+            out,
+            "# hmm output:                      {}",
+            o.string("--hmmout")
+        )?;
+    }
+    if o.is_used("--acc", None) {
+        writeln!(out, "# prefer accessions over names:    yes")?;
+    }
+    if o.is_used("--noali", None) {
+        writeln!(out, "# show alignments in output:       no")?;
+    }
+    if o.is_used("--notextw", None) {
+        writeln!(out, "# max ASCII text line length:      unlimited")?;
+    }
+    if o.is_used("--textw", Some("120")) {
+        writeln!(
+            out,
+            "# max ASCII text line length:      {}",
+            o.integer("--textw")
+        )?;
+    }
+    if o.is_used("--singlemx", None) {
         writeln!(out, "# Use score matrix for 1-seq MSAs:  on")?;
     }
-    if used("--popen", Some("0.03125")) {
-        writeln!(out, "# gap open probability:            {:.6}", args.popen)?;
+    if o.is_used("--popen", Some("0.03125")) {
+        writeln!(
+            out,
+            "# gap open probability:            {:.6}",
+            o.real("--popen")
+        )?;
     }
-    if used("--pextend", Some("0.75")) {
+    if o.is_used("--pextend", Some("0.75")) {
         writeln!(
             out,
             "# gap extend probability:          {:.6}",
-            args.pextend
+            o.real("--pextend")
         )?;
     }
-    if used("--mx", Some("DNA1")) {
-        writeln!(out, "# subst score matrix (built-in):   {}", text("--mx"))?;
+    if o.is_used("--mx", Some("DNA1")) {
+        writeln!(
+            out,
+            "# subst score matrix (built-in):   {}",
+            o.string("--mx")
+        )?;
     }
-    if used("--mxfile", None) {
+    if o.is_used("--mxfile", None) {
         writeln!(
             out,
             "# subst score matrix (file):       {}",
-            text("--mxfile")
+            o.string("--mxfile")
         )?;
     }
-    if used("-E", Some("10.0")) {
+    if o.is_used("-E", Some("10.0")) {
         writeln!(
             out,
             "# sequence reporting threshold:    E-value <= {}",
-            fmt_g(args.e_value)
+            fmt_g(o.real("-E"))
         )?;
     }
-    if let (true, Some(t)) = (used("-T", None), args.score_threshold) {
+    if o.is_used("-T", None) {
         writeln!(
             out,
             "# sequence reporting threshold:    score >= {}",
-            fmt_g(t)
+            fmt_g(o.real("-T"))
         )?;
     }
-    if used("--incE", Some("0.01")) {
+    if o.is_used("--incE", Some("0.01")) {
         writeln!(
             out,
             "# sequence inclusion threshold:    E-value <= {}",
-            fmt_g(args.inc_e)
+            fmt_g(o.real("--incE"))
         )?;
     }
-    if let (true, Some(t)) = (used("--incT", None), args.inc_t) {
+    if o.is_used("--incT", None) {
         writeln!(
             out,
             "# sequence inclusion threshold:    score >= {}",
-            fmt_g(t)
+            fmt_g(o.real("--incT"))
         )?;
     }
-    for (name, line) in [
-        ("--cut_ga", "# model-specific thresholding:     GA cutoffs"),
-        ("--cut_nc", "# model-specific thresholding:     NC cutoffs"),
-        ("--cut_tc", "# model-specific thresholding:     TC cutoffs"),
-        (
-            "--max",
-            "# Max sensitivity mode:            on [all heuristic filters off]",
-        ),
-    ] {
-        if used(name, None) {
-            writeln!(out, "{line}")?;
-        }
+    if o.is_used("--cut_ga", None) {
+        writeln!(out, "# model-specific thresholding:     GA cutoffs")?;
     }
-    if used("--F1", None) {
-        writeln!(out, "# SSV filter P threshold:       <= {}", fmt_g(args.f1))?;
+    if o.is_used("--cut_nc", None) {
+        writeln!(out, "# model-specific thresholding:     NC cutoffs")?;
     }
-    if used("--F2", Some("3e-3")) {
-        writeln!(out, "# Vit filter P threshold:       <= {}", fmt_g(args.f2))?;
+    if o.is_used("--cut_tc", None) {
+        writeln!(out, "# model-specific thresholding:     TC cutoffs")?;
     }
-    if used("--F3", Some("3e-5")) {
-        writeln!(out, "# Fwd filter P threshold:       <= {}", fmt_g(args.f3))?;
+    if o.is_used("--max", None) {
+        writeln!(
+            out,
+            "# Max sensitivity mode:            on [all heuristic filters off]"
+        )?;
     }
-    if used("--nobias", None) {
+    if o.is_used("--F1", None) {
+        writeln!(
+            out,
+            "# SSV filter P threshold:       <= {}",
+            fmt_g(o.real("--F1"))
+        )?;
+    }
+    if o.is_used("--F2", Some("3e-3")) {
+        writeln!(
+            out,
+            "# Vit filter P threshold:       <= {}",
+            fmt_g(o.real("--F2"))
+        )?;
+    }
+    if o.is_used("--F3", Some("3e-5")) {
+        writeln!(
+            out,
+            "# Fwd filter P threshold:       <= {}",
+            fmt_g(o.real("--F3"))
+        )?;
+    }
+    if o.is_used("--nobias", None) {
         writeln!(out, "# biased composition HMM filter:   off")?;
     }
-    if used("--B1", Some("110")) {
-        writeln!(out, "# biased comp SSV window len:      {}", args.b1)?;
+    if o.is_used("--B1", Some("110")) {
+        writeln!(
+            out,
+            "# biased comp SSV window len:      {}",
+            o.integer("--B1")
+        )?;
     }
-    if used("--B2", Some("240")) {
-        writeln!(out, "# biased comp Viterbi window len:  {}", args.b2)?;
+    if o.is_used("--B2", Some("240")) {
+        writeln!(
+            out,
+            "# biased comp Viterbi window len:  {}",
+            o.integer("--B2")
+        )?;
     }
-    if used("--B3", Some("1000")) {
-        writeln!(out, "# biased comp Forward window len:  {}", args.b3)?;
+    if o.is_used("--B3", Some("1000")) {
+        writeln!(
+            out,
+            "# biased comp Forward window len:  {}",
+            o.integer("--B3")
+        )?;
     }
-    if used("--bgfile", None) {
+    if o.is_used("--bgfile", None) {
         writeln!(
             out,
             "# file with custom bg probs:       {}",
-            text("--bgfile")
+            o.string("--bgfile")
         )?;
     }
-    if used("--dna", None) {
+    if o.is_used("--dna", None) {
         writeln!(out, "# input query is asserted as:      DNA")?;
     }
-    if used("--rna", None) {
+    if o.is_used("--rna", None) {
         writeln!(out, "# input query is asserted as:      RNA")?;
     }
-    if used("--seed_max_depth", Some("15")) {
-        writeln!(
-            out,
-            "# FM Seed length:                  {}",
-            args.seed_max_depth
-        )?;
+    // C prints the FM seed lines only `#if defined (eslENABLE_SSE)`.
+    if cfg!(target_arch = "x86_64") {
+        if o.is_used("--seed_max_depth", Some("15")) {
+            writeln!(
+                out,
+                "# FM Seed length:                  {}",
+                o.integer("--seed_max_depth")
+            )?;
+        }
+        if o.is_used("--seed_sc_thresh", Some("14")) {
+            writeln!(
+                out,
+                "# FM score threshold (bits):       {}",
+                fmt_g(o.real("--seed_sc_thresh"))
+            )?;
+        }
+        if o.is_used("--seed_sc_density", Some("0.75")) {
+            writeln!(
+                out,
+                "# FM score density (bits/pos):     {}",
+                fmt_g(o.real("--seed_sc_density"))
+            )?;
+        }
+        if o.is_used("--seed_drop_max_len", Some("4")) {
+            writeln!(
+                out,
+                "# FM max neg-growth length:        {}",
+                o.integer("--seed_drop_max_len")
+            )?;
+        }
+        if o.is_used("--seed_drop_lim", Some("0.3")) {
+            writeln!(
+                out,
+                "# FM max run drop:                 {}",
+                fmt_g(o.real("--seed_drop_lim"))
+            )?;
+        }
+        if o.is_used("--seed_req_pos", Some("5")) {
+            writeln!(
+                out,
+                "# FM req positive run length:      {}",
+                o.integer("--seed_req_pos")
+            )?;
+        }
+        if o.is_used("--seed_consens_match", Some("11")) {
+            writeln!(
+                out,
+                "# FM consec consensus match req:   {}",
+                o.integer("--seed_consens_match")
+            )?;
+        }
+        if o.is_used("--seed_ssv_length", Some("100")) {
+            writeln!(
+                out,
+                "# FM len used for Vit window:      {}",
+                o.integer("--seed_ssv_length")
+            )?;
+        }
     }
-    if used("--seed_sc_thresh", Some("14")) {
-        writeln!(
-            out,
-            "# FM score threshold (bits):       {}",
-            fmt_g(args.seed_sc_thresh as f64)
-        )?;
-    }
-    if used("--seed_sc_density", Some("0.75")) {
-        writeln!(
-            out,
-            "# FM score density (bits/pos):     {}",
-            fmt_g(args.seed_sc_density as f64)
-        )?;
-    }
-    if used("--seed_drop_max_len", Some("4")) {
-        writeln!(
-            out,
-            "# FM max neg-growth length:        {}",
-            args.seed_drop_max_len
-        )?;
-    }
-    if used("--seed_drop_lim", Some("0.3")) {
-        writeln!(
-            out,
-            "# FM max run drop:                 {}",
-            fmt_g(args.seed_drop_lim as f64)
-        )?;
-    }
-    if used("--seed_req_pos", Some("5")) {
-        writeln!(
-            out,
-            "# FM req positive run length:      {}",
-            args.seed_req_pos
-        )?;
-    }
-    if used("--seed_consens_match", Some("11")) {
-        writeln!(
-            out,
-            "# FM consec consensus match req:   {}",
-            args.seed_consens_match
-        )?;
-    }
-    if used("--seed_ssv_length", Some("100")) {
-        writeln!(
-            out,
-            "# FM len used for Vit window:      {}",
-            args.seed_ssv_length
-        )?;
-    }
-    if used("--restrictdb_stkey", None) {
+    if o.is_used("--restrictdb_stkey", Some("0")) {
         writeln!(
             out,
             "# Restrict db to start at seq key: {}",
-            text("--restrictdb_stkey")
+            o.string("--restrictdb_stkey")
         )?;
     }
-    if let (true, Some(n)) = (used("--restrictdb_n", Some("-1")), args.restrictdb_n) {
-        writeln!(out, "# Restrict db to # target seqs:    {n}")?;
+    if o.is_used("--restrictdb_n", Some("-1")) {
+        writeln!(
+            out,
+            "# Restrict db to # target seqs:    {}",
+            o.integer("--restrictdb_n")
+        )?;
     }
-    if used("--ssifile", None) {
+    if o.is_used("--ssifile", None) {
         writeln!(
             out,
             "# Override ssi file to:            {}",
-            text("--ssifile")
+            o.string("--ssifile")
         )?;
     }
-    for (name, line) in [
-        ("--nonull2", "# null2 bias corrections:          off"),
-        ("--watson", "# search only top strand:          on"),
-        ("--crick", "# search only bottom strand:       on"),
-    ] {
-        if used(name, None) {
-            writeln!(out, "{line}")?;
-        }
+    if o.is_used("--nonull2", None) {
+        writeln!(out, "# null2 bias corrections:          off")?;
     }
-    if let (true, Some(z)) = (used("-Z", None), args.z_value) {
-        writeln!(out, "# database size is set to:         {z:.1} Mb")?;
+    if o.is_used("--watson", None) {
+        writeln!(out, "# search only top strand:          on")?;
     }
-    if used("--seed", Some("42")) {
-        // C: `if (seed == 0 && fprintf(...) < 0) ...; else if (fprintf(...)
-        // < 0)`: the first fprintf succeeds, so the else branch runs too.
-        if args.seed == 0 {
-            writeln!(out, "# random number seed:              one-time arbitrary")?;
-        }
-        writeln!(out, "# random number seed set to:       {}", args.seed)?;
+    if o.is_used("--crick", None) {
+        writeln!(out, "# search only bottom strand:       on")?;
     }
-    if used("--qformat", None) {
+    if o.is_used("-Z", None) {
+        writeln!(
+            out,
+            "# database size is set to:         {:.1} Mb",
+            o.real("-Z")
+        )?;
+    }
+    o.write_seed_lines(out)?;
+    if o.is_used("--qformat", None) {
         writeln!(
             out,
             "# query format asserted:           {}",
-            text("--qformat")
+            o.string("--qformat")
         )?;
     }
-    if used("--qsingle_seqs", None) {
+    if o.is_used("--qsingle_seqs", None) {
         writeln!(out, "# query contains individual seqs:  on")?;
     }
-    if used("--tformat", None) {
+    if o.is_used("--tformat", None) {
         writeln!(
             out,
             "# target format asserted:          {}",
-            text("--tformat")
+            o.string("--tformat")
         )?;
     }
-    if let (true, Some(beta)) = (used("--w_beta", None), args.w_beta) {
-        writeln!(out, "# window length beta value:        {}", fmt_g(beta))?;
+    if o.is_used("--w_beta", None) {
+        writeln!(
+            out,
+            "# window length beta value:        {}",
+            fmt_g(o.real("--w_beta"))
+        )?;
     }
-    if let (true, Some(w)) = (used("--w_length", None), args.w_length) {
-        writeln!(out, "# window length :                  {w}")?;
+    if o.is_used("--w_length", None) {
+        writeln!(
+            out,
+            "# window length :                  {}",
+            o.integer("--w_length")
+        )?;
     }
-    if let (true, Some(b)) = (used("--block_length", None), args.block_length) {
-        writeln!(out, "# block length :                   {b}")?;
+    if o.is_used("--block_length", None) {
+        writeln!(
+            out,
+            "# block length :                   {}",
+            o.integer("--block_length")
+        )?;
     }
-    writeln!(out, "# number of worker threads:        {}", args.cpu)?;
-    writeln!(
-        out,
-        "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
-    )?;
+    writeln!(out, "# number of worker threads:        {ncpus}")?;
+    writeln!(out, "{HEADER_RULE}")?;
     writeln!(out)
-}
-
-/// An option as given on the command line.
-enum RawOption<'a> {
-    Flag,
-    Value(&'a str),
-}
-
-/// The last occurrence of option `name` in `raw` (`--name value`,
-/// `--name=value`, or `-Xvalue` for a one-letter option). Options that take
-/// no value are reported as [`RawOption::Flag`].
-fn raw_option_value<'a>(raw: &'a [String], name: &str) -> Option<RawOption<'a>> {
-    const FLAGS: &[&str] = &[
-        "--acc",
-        "--noali",
-        "--notextw",
-        "--singlemx",
-        "--cut_ga",
-        "--cut_nc",
-        "--cut_tc",
-        "--max",
-        "--nobias",
-        "--dna",
-        "--rna",
-        "--qsingle_seqs",
-        "--nonull2",
-        "--watson",
-        "--crick",
-    ];
-    let takes_value = !FLAGS.contains(&name);
-    let short = name.len() == 2 && !name.starts_with("--");
-    let mut found = None;
-    // Skip the program and subcommand names.
-    let mut i = 1;
-    while i < raw.len() {
-        let arg = raw[i].as_str();
-        if arg == name {
-            if takes_value {
-                found = raw.get(i + 1).map(|v| RawOption::Value(v.as_str()));
-                i += 1;
-            } else {
-                found = Some(RawOption::Flag);
-            }
-        } else if let Some(v) = arg
-            .strip_prefix(name)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            found = Some(RawOption::Value(v));
-        } else if short && takes_value && arg.len() > 2 && arg.starts_with(name) {
-            found = Some(RawOption::Value(&arg[2..]));
-        }
-        i += 1;
-    }
-    found
 }
 
 fn command_line_has_option(cmdline: &str, option: &str) -> bool {
