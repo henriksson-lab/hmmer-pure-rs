@@ -115,6 +115,15 @@
         clippy::unimplemented
     )
 )]
+// Ported C keeps C's shape so it can be checked line by line against the
+// original (REFACTOR_PLAN.md: 1:1 provenance): its argument lists, index
+// loops and literal constants (e.g. the Cephes polynomials) stay as in C.
+#![allow(
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::excessive_precision,
+    clippy::explicit_counter_loop
+)]
 
 // Let the crate refer to itself by name, so the CLI subcommand modules (moved
 // in from the binary) can keep using their existing `hmmer_pure_rs::` paths.

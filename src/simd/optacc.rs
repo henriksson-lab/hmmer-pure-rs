@@ -400,11 +400,9 @@ pub unsafe fn oa_trace_coords_pmx(
                     hmmto = hmmto.max(k);
                 }
             }
-            State::I => {
-                if i > 0 {
-                    sqfrom = sqfrom.min(i);
-                    sqto = sqto.max(i);
-                }
+            State::I if i > 0 => {
+                sqfrom = sqfrom.min(i);
+                sqto = sqto.max(i);
             }
             _ => {}
         }

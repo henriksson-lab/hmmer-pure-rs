@@ -317,7 +317,7 @@ impl RegularSaSamples {
     fn position_for_row(&self, row: usize) -> Option<usize> {
         match self {
             RegularSaSamples::InMemory { positions, freq_sa } => {
-                if row % *freq_sa != 0 {
+                if !row.is_multiple_of(*freq_sa) {
                     return None;
                 }
                 positions.get(row / *freq_sa).map(|&pos| pos as usize)
@@ -329,7 +329,7 @@ impl RegularSaSamples {
                 freq_sa,
                 text_len,
             } => {
-                if row % *freq_sa != 0 {
+                if !row.is_multiple_of(*freq_sa) {
                     return None;
                 }
                 let idx = row / *freq_sa;
@@ -729,17 +729,14 @@ impl FmIndex {
             .as_slice()
             .get(raw_sa_offset..raw_sa_offset + raw_sa_bytes)
             .ok_or_else(|| "FM-index suffix-array samples are outside mapped file".to_string())?;
-        for (idx, chunk) in slice.chunks_exact(4).enumerate() {
+        for (idx, chunk) in slice.as_chunks::<4>().0.iter().enumerate() {
             let row = idx
                 .checked_mul(freq_sa)
                 .ok_or_else(|| "FM-index suffix-array sample row overflows usize".to_string())?;
             if row >= bwt_len {
                 continue;
             }
-            let &[b0, b1, b2, b3] = chunk else {
-                return Err("FM-index suffix-array sample is truncated".to_string());
-            };
-            let pos = i32::from_le_bytes([b0, b1, b2, b3]);
+            let pos = i32::from_le_bytes(*chunk);
             let pos = if pos < 0 {
                 i32::try_from(text_len)
                     .map_err(|_| "FM-index suffix-array sample exceeds i32 range".to_string())?
@@ -1191,11 +1188,11 @@ impl FmIndex {
                 "FM-index occurrence superblock table is outside mapped file".to_string()
             })?;
         let mut occ_b = Vec::with_capacity(occ_b_count);
-        for chunk in occ_b_slice.chunks_exact(2) {
+        for chunk in occ_b_slice.as_chunks::<2>().0 {
             occ_b.push(u16::from_le_bytes([chunk[0], chunk[1]]));
         }
         let mut occ_sb = Vec::with_capacity(occ_sb_count);
-        for chunk in occ_sb_slice.chunks_exact(4) {
+        for chunk in occ_sb_slice.as_chunks::<4>().0 {
             occ_sb.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         let occ_rank =

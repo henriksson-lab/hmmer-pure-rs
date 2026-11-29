@@ -487,9 +487,7 @@ pub fn set_degenerate_probs(
     }
     if let Some(fj) = fj {
         fj[k] = 0.0;
-        for jp in (k + 1)..(kp - 2) {
-            fj[jp] = p[kp - 3][jp];
-        }
+        fj[(k + 1)..(kp - 2)].copy_from_slice(&p[kp - 3][(k + 1)..(kp - 2)]);
         fj[kp - 2] = 0.0;
         fj[kp - 1] = 0.0;
     }

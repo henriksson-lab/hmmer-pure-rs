@@ -2061,6 +2061,7 @@ impl Builder {
     ///    (p7_builder.c:1010). This port's callers build the profile and
     ///    optimized profile themselves from the returned HMM, via
     ///    `profile_config()` / `OProfile::convert()`.
+    ///
     /// `name` becomes the model name. `n` is the number of query residues,
     /// with codes in `dsq[1..=n]` from `abc` and digital sentinels outside
     /// that range. `abc` and `bg` must match the builder's alphabet.

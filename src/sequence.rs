@@ -696,6 +696,105 @@ fn open_seq_file_inner(
     })
 }
 
+/// C: esl_sqfile_GuessAlphabet (hmmer/easel/esl_sqio.c), for the ASCII
+/// formats sqascii_GuessAlphabet, then esl_sq_GuessAlphabet and
+/// esl_abc_GuessAlphabet
+///
+/// Guess the alphabet of a sequence file from its text, as the HMMER
+/// programs do when no `--amino`/`--dna`/`--rna` is given: count the letters
+/// of the first sequence's leading 4,000 residues. `None` means the alphabet
+/// cannot be guessed (too few residues, or ambiguous).
+pub fn guess_sequence_file_alphabet(text: &[u8], format: SequenceFormat) -> Option<AlphabetType> {
+    let counts = match format {
+        SequenceFormat::Fasta => first_sequence_residue_counts(text),
+        _ => {
+            // Read the first record's letters: the amino alphabet has a code
+            // for every letter, so nothing is lost on the way back to text.
+            let abc = Alphabet::amino();
+            let mut file = SeqFile::from_bytes(text, abc.clone()).with_format(format);
+            let mut sq = Sequence::new();
+            if !file.read(&mut sq).ok()? {
+                return None;
+            }
+            let mut counts = [0i64; 26];
+            for &c in sq.residue_text(&abc).iter().take(4000) {
+                if c.is_ascii_alphabetic() {
+                    counts[(c.to_ascii_uppercase() - b'A') as usize] += 1;
+                }
+            }
+            counts
+        }
+    };
+    crate::alphabet::guess_alphabet_from_counts(&counts)
+}
+
+/// Histogram of A..Z over the first sequence's leading 4000-residue window,
+/// counting at most 10000 residues. Mirrors `esl_sq_GuessAlphabet` operating on
+/// the window produced by `sqascii_ReadWindow(.., 0, 4000, ..)`.
+fn first_sequence_residue_counts(raw_input: &[u8]) -> [i64; 26] {
+    let mut counts = [0i64; 26];
+    let mut in_first_seq = false;
+    let mut header_done = false;
+    let mut window_residues = 0i64; // residues admitted to the 4000-base window
+    let mut counted = 0i64; // residues actually tallied (cap 10000)
+
+    for line in raw_input.split(|&b| b == b'\n') {
+        let trimmed = trim_ascii(line);
+        if trimmed.first() == Some(&b'>') {
+            if in_first_seq {
+                break; // reached the 2nd sequence; first one is complete
+            }
+            in_first_seq = true;
+            header_done = true;
+            continue;
+        }
+        if !header_done {
+            // skip leading blank lines / comments before the first record
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Non-FASTA leading content: bail out (C would treat differently;
+            // makehmmerdb only supports FASTA here).
+            return counts;
+        }
+        if !in_first_seq {
+            continue;
+        }
+        for &ch in trimmed {
+            if ch.is_ascii_whitespace() {
+                continue;
+            }
+            // ReadWindow caps the recorded window at 4000 residues.
+            if window_residues >= 4000 {
+                return counts;
+            }
+            window_residues += 1;
+            let upper = ch.to_ascii_uppercase();
+            if upper.is_ascii_uppercase() {
+                counts[(upper - b'A') as usize] += 1;
+                counted += 1;
+                if counted > 10000 {
+                    return counts;
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn trim_ascii(bytes: &[u8]) -> &[u8] {
+    let start = bytes.iter().position(|b| !b.is_ascii_whitespace());
+    let start = match start {
+        Some(s) => s,
+        None => return &[],
+    };
+    let end = bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .unwrap_or(start);
+    &bytes[start..=end]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -961,103 +1060,4 @@ mod tests {
         let err = reader.read(&mut sq).unwrap_err();
         assert!(err.to_string().contains("sequence file line exceeds"));
     }
-}
-
-/// C: esl_sqfile_GuessAlphabet (hmmer/easel/esl_sqio.c), for the ASCII
-/// formats sqascii_GuessAlphabet, then esl_sq_GuessAlphabet and
-/// esl_abc_GuessAlphabet
-///
-/// Guess the alphabet of a sequence file from its text, as the HMMER
-/// programs do when no `--amino`/`--dna`/`--rna` is given: count the letters
-/// of the first sequence's leading 4,000 residues. `None` means the alphabet
-/// cannot be guessed (too few residues, or ambiguous).
-pub fn guess_sequence_file_alphabet(text: &[u8], format: SequenceFormat) -> Option<AlphabetType> {
-    let counts = match format {
-        SequenceFormat::Fasta => first_sequence_residue_counts(text),
-        _ => {
-            // Read the first record's letters: the amino alphabet has a code
-            // for every letter, so nothing is lost on the way back to text.
-            let abc = Alphabet::amino();
-            let mut file = SeqFile::from_bytes(text, abc.clone()).with_format(format);
-            let mut sq = Sequence::new();
-            if !file.read(&mut sq).ok()? {
-                return None;
-            }
-            let mut counts = [0i64; 26];
-            for &c in sq.residue_text(&abc).iter().take(4000) {
-                if c.is_ascii_alphabetic() {
-                    counts[(c.to_ascii_uppercase() - b'A') as usize] += 1;
-                }
-            }
-            counts
-        }
-    };
-    crate::alphabet::guess_alphabet_from_counts(&counts)
-}
-
-/// Histogram of A..Z over the first sequence's leading 4000-residue window,
-/// counting at most 10000 residues. Mirrors `esl_sq_GuessAlphabet` operating on
-/// the window produced by `sqascii_ReadWindow(.., 0, 4000, ..)`.
-fn first_sequence_residue_counts(raw_input: &[u8]) -> [i64; 26] {
-    let mut counts = [0i64; 26];
-    let mut in_first_seq = false;
-    let mut header_done = false;
-    let mut window_residues = 0i64; // residues admitted to the 4000-base window
-    let mut counted = 0i64; // residues actually tallied (cap 10000)
-
-    for line in raw_input.split(|&b| b == b'\n') {
-        let trimmed = trim_ascii(line);
-        if trimmed.first() == Some(&b'>') {
-            if in_first_seq {
-                break; // reached the 2nd sequence; first one is complete
-            }
-            in_first_seq = true;
-            header_done = true;
-            continue;
-        }
-        if !header_done {
-            // skip leading blank lines / comments before the first record
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Non-FASTA leading content: bail out (C would treat differently;
-            // makehmmerdb only supports FASTA here).
-            return counts;
-        }
-        if !in_first_seq {
-            continue;
-        }
-        for &ch in trimmed {
-            if ch.is_ascii_whitespace() {
-                continue;
-            }
-            // ReadWindow caps the recorded window at 4000 residues.
-            if window_residues >= 4000 {
-                return counts;
-            }
-            window_residues += 1;
-            let upper = ch.to_ascii_uppercase();
-            if upper.is_ascii_uppercase() {
-                counts[(upper - b'A') as usize] += 1;
-                counted += 1;
-                if counted > 10000 {
-                    return counts;
-                }
-            }
-        }
-    }
-    counts
-}
-
-fn trim_ascii(bytes: &[u8]) -> &[u8] {
-    let start = bytes.iter().position(|b| !b.is_ascii_whitespace());
-    let start = match start {
-        Some(s) => s,
-        None => return &[],
-    };
-    let end = bytes
-        .iter()
-        .rposition(|b| !b.is_ascii_whitespace())
-        .unwrap_or(start);
-    &bytes[start..=end]
 }

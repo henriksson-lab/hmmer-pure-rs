@@ -34,7 +34,22 @@ under "Behaviour changes" below; those are fixes towards C.
 - **Cutoffs moved.** `StockholmMsa::cutoffs` became `Msa::cutoffs`.
 - **More functions return errors.** Library functions that used to panic or
   exit on bad input now return `HmmerError`, which has new variants
-  (`MissingCutoff`, `Unsupported`, `Range`, `Internal`, ...).
+  (`MissingCutoff`, `Unsupported`, `Range`, `Internal`, ...). These now
+  return `HmmerResult`:
+  - `Alphabet::new` (unknown alphabet) and `Alphabet::revcomp` (amino);
+    `Alphabet::dna/rna/amino` stay infallible;
+  - `profile::profile_config` and `Pipeline::run`/`run_cloned`;
+  - `ProbMx::new`, `new_full`, `resize_parser` and `resize_full` (size
+    overflow), plus new infallible `ProbMx::empty`, `empty_full` and
+    `resize_full_like`;
+  - `included_alignment` on `TopHits` and the search results, now
+    `HmmerResult<Option<Msa>>`;
+  - `builder::tracealigned_post_msa_rows` and
+    `seqmodel::build_single_seq_hmm`;
+  - `FmIndex::build_sampled` and `build_sampled_with_rate`.
+
+  `ScoreMatrix::blosum62()` and `dna1()` return
+  `Result<_, ScoreMatrixError>`.
 - **Report writers return `io::Result`.** They no longer panic on write
   errors.
 - **New option fields.** `NucleotideSearchOptions` has new fields

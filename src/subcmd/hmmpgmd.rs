@@ -268,7 +268,7 @@ struct SearchHit {
 
 enum ServerState {
     Hmm(Box<HmmDbState>),
-    Seq(SeqDbState),
+    Seq(Box<SeqDbState>),
 }
 
 type WorkerPool = Arc<Mutex<Vec<WorkerConnection>>>;
@@ -453,13 +453,13 @@ fn load_seqdb(seqdb: &PathBuf) -> ServerState {
     }
     eprintln!("Loaded {} sequences", sequences.len());
 
-    ServerState::Seq(SeqDbState {
+    ServerState::Seq(Box::new(SeqDbState {
         path: seqdb.clone(),
         cache_id: seqdb_cache_id(seqdb),
         sequences,
         abc,
         serial_pool: serial_pool(),
-    })
+    }))
 }
 
 fn seqdb_cache_id(seqdb: &PathBuf) -> String {

@@ -714,12 +714,15 @@ pub(crate) fn validate_makehmmerdb_index_records(
     Ok(())
 }
 
+/// The forward and reverse FM records and their mapped bytes.
+type FmIndexRecords = (Vec<NhmmerFmIndexRecord>, Vec<Arc<[u8]>>);
+
 pub(crate) fn build_raw_c_stream_fm_index_records(
     records_by_block: &mut [NhmmerFmRecord],
     reverse_records_by_block: &mut [Option<NhmmerFmRecord>],
     fwd_only: bool,
     mapped_bytes: Option<Arc<MmapBytes>>,
-) -> Result<(Vec<NhmmerFmIndexRecord>, Vec<Arc<[u8]>>), String> {
+) -> Result<FmIndexRecords, String> {
     let record_passes = if fwd_only { 1 } else { 2 };
     let mut records = Vec::with_capacity(records_by_block.len() * record_passes);
     let mut block_texts = Vec::with_capacity(records_by_block.len());
@@ -1334,7 +1337,7 @@ pub(crate) fn fm_convert_range_to_dsq(
             dsq[j] = a;
         }
         if last % 2 == 1 {
-            let mid = (last + 1) / 2;
+            let mid = last.div_ceil(2);
             dsq[mid] = complement_dna_dsq(dsq[mid]);
         }
     }
@@ -1363,7 +1366,7 @@ pub(crate) fn fm_compute_sequence_offset(
         return Some(hi);
     }
     loop {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if seq_meta[mid].fm_start <= pos {
             lo = mid;
         } else if mid == 0 || seq_meta[mid - 1].fm_start > pos {

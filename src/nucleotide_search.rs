@@ -768,6 +768,9 @@ impl TargetOutcome {
     }
 }
 
+/// A queued target: its 1-based index, the sequence and its windows.
+type PendingTarget = (i64, Sequence, Vec<(usize, usize)>);
+
 /// An unfinished streaming search; obtain results with [`Self::finish`].
 ///
 /// [`Self::add`] copies the target, so the caller's buffer can be reused at
@@ -777,7 +780,7 @@ impl TargetOutcome {
 pub struct NucleotideSearchSession<'s> {
     searcher: &'s NucleotideSearcher,
     long_target: LongTargetConfig,
-    pending: Vec<(i64, Sequence, Vec<(usize, usize)>)>,
+    pending: Vec<PendingTarget>,
     pending_residues: usize,
     windows: WindowReader,
     hits: Vec<Hit>,

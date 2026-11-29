@@ -1589,6 +1589,8 @@ fn open_target_seq_file(
 
 /// A target database: an FM index (`makehmmerdb`), or a sequence file read
 /// one sequence at a time, as C's serial_loop reads it.
+// One per query; the size difference does not matter.
+#[allow(clippy::large_enum_variant)]
 enum TargetDatabase {
     Fm(FmDatabase),
     Sequences {
