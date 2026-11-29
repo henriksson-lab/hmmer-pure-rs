@@ -380,14 +380,16 @@ impl ScoreMatrix {
         // we don't want at lambda=0. (esl_scorematrix.c:1279-1283)
         let mut fx = -1.0_f64;
         let mut lambda_guess = 1.0 / self.max() as f64;
-        while lambda_guess < 50.0 {
+        // The finiteness test bounds the loop when max() <= 0 sends the guess
+        // to +/-inf; a NaN f(lambda) would otherwise never break it.
+        while lambda_guess < 50.0 && lambda_guess.is_finite() {
             fx = self.lambda_fdf(fi, fj, lambda_guess).0;
             if fx > 0.0 {
                 break;
             }
             lambda_guess *= 2.0;
         }
-        if fx <= 0.0 {
+        if fx.is_nan() || fx <= 0.0 {
             return Err(ScoreMatrixError::Invalid(
                 "Failed to bracket root for solving lambda".to_string(),
             ));
@@ -815,5 +817,17 @@ mod tests {
             matches!(&err, ScoreMatrixError::Invalid(m) if m.contains("Expected to see a column")),
             "unexpected: {err}"
         );
+    }
+
+    #[test]
+    fn probify_all_negative_matrix_with_zero_background_terminates() {
+        // max() < 0 drives the lambda guess to -inf; all-zero background
+        // frequencies then make f(lambda) NaN once exp() overflows, which used
+        // to loop forever.
+        let abc = Alphabet::dna();
+        let text = "A C G T\n-1 -1 -1 -1\n-1 -1 -1 -1\n-1 -1 -1 -1\n-1 -1 -1 -1\n";
+        let s = ScoreMatrix::read(text, None, &abc).unwrap();
+        let f = [0.0; 4];
+        assert!(s.probify_given_bg(&f, &f, &abc).is_err());
     }
 }

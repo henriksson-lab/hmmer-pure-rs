@@ -1,7 +1,7 @@
 //! Multiple Sequence Alignment (MSA) I/O.
 
 use crate::alphabet::AlphabetType;
-use crate::alphabet::{Alphabet, Dsq, DSQ_ILLEGAL};
+use crate::alphabet::{Alphabet, Dsq, DSQ_IGNORED, DSQ_ILLEGAL};
 use crate::errors::{HmmerError, HmmerResult};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -200,16 +200,23 @@ impl Msa {
     /// maps them to the alphabet gap code before normal symbol digitization.
     ///
     /// Returns a format error identifying the first unsupported symbol and its
-    /// sequence name. Does not mutate or digitize the alignment, and does not
-    /// check row lengths or annotation dimensions.
+    /// sequence name. Does not mutate or digitize the alignment. Because the
+    /// fields are public, it also checks the shape the model builder relies
+    /// on: `nseq` names and rows, every row and every present column
+    /// annotation (`rf`, `mm`, `ss_cons`, `sa_cons`, `pp_cons`, `pp`) `alen`
+    /// long, and one weight per sequence when weights are given.
     pub fn validate_digitizable(&self, abc: &Alphabet) -> HmmerResult<()> {
+        self.validate_shape()?;
         for (idx, seq) in self.aseq.iter().enumerate() {
             for &ch in seq {
                 if ch == b'-' || ch == b'.' {
                     continue;
                 }
                 let code = abc.digitize_symbol(ch);
-                if code == DSQ_ILLEGAL {
+                // Ignored symbols (whitespace) are invalid inside an aligned
+                // row, as in Easel's esl_abc_ValidateSeq: `digitize` would
+                // drop them and leave the row shorter than `alen`.
+                if code == DSQ_ILLEGAL || code == DSQ_IGNORED {
                     let display = if ch.is_ascii_graphic() || ch == b' ' {
                         (ch as char).to_string()
                     } else {
@@ -218,6 +225,64 @@ impl Msa {
                     let name = self.sqname.get(idx).map(String::as_str).unwrap_or("?");
                     return Err(HmmerError::Format(format!(
                         "Stockholm sequence {name} contains illegal symbol '{display}'"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Check that the alignment's parallel vectors and column annotations
+    /// agree with `nseq` and `alen` (see [`Self::validate_digitizable`]).
+    fn validate_shape(&self) -> HmmerResult<()> {
+        let nseq = self.nseq;
+        if self.sqname.len() != nseq || self.aseq.len() != nseq {
+            return Err(HmmerError::Format(format!(
+                "alignment has {} names and {} rows for {nseq} sequences",
+                self.sqname.len(),
+                self.aseq.len()
+            )));
+        }
+        let alen = self.alen;
+        for (name, row) in self.sqname.iter().zip(&self.aseq) {
+            if row.len() != alen {
+                return Err(HmmerError::Format(format!(
+                    "sequence {name} has aligned length {}, expected {alen}",
+                    row.len()
+                )));
+            }
+        }
+        if let Some(w) = &self.weights {
+            if w.len() != nseq {
+                return Err(HmmerError::Format(format!(
+                    "alignment has {} weights for {nseq} sequences",
+                    w.len()
+                )));
+            }
+        }
+        let columns = [
+            ("RF", &self.rf),
+            ("MM", &self.mm),
+            ("SS_cons", &self.ss_cons),
+            ("SA_cons", &self.sa_cons),
+            ("PP_cons", &self.pp_cons),
+        ];
+        for (tag, line) in columns {
+            if let Some(line) = line {
+                if line.len() != alen {
+                    return Err(HmmerError::Format(format!(
+                        "#=GC {tag} annotation has length {}, expected {alen}",
+                        line.len()
+                    )));
+                }
+            }
+        }
+        for (name, pp) in self.sqname.iter().zip(&self.pp) {
+            if let Some(pp) = pp {
+                if pp.len() != alen {
+                    return Err(HmmerError::Format(format!(
+                        "#=GR {name} PP annotation has length {}, expected {alen}",
+                        pp.len()
                     )));
                 }
             }
@@ -1406,9 +1471,12 @@ fn parse_selex_alignment(text: &str, alignment_name: String) -> HmmerResult<Opti
 
 fn parse_interleaved_phylip_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
     let (nseq, alen, records) = parse_phylip_lines(text)?;
-    let mut sqname = Vec::with_capacity(nseq);
-    let mut sqdesc = Vec::with_capacity(nseq);
-    let mut aseq = vec![Vec::<u8>::new(); nseq];
+    // `nseq` comes from the header: allocate no more rows than there are
+    // lines, so a huge declared count is reported below, not allocated.
+    let nalloc = nseq.min(records.len());
+    let mut sqname = Vec::with_capacity(nalloc);
+    let mut sqdesc = Vec::with_capacity(nalloc);
+    let mut aseq = vec![Vec::<u8>::new(); nalloc];
 
     for (row, (line_idx, line)) in records.into_iter().enumerate() {
         if row < nseq {
@@ -1436,10 +1504,12 @@ fn parse_interleaved_phylip_alignment(text: &str, alignment_name: String) -> Hmm
 
 fn parse_sequential_phylip_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
     let (nseq, alen, records) = parse_phylip_lines(text)?;
+    // Bound the header's `nseq` by the line count before allocating.
+    let nalloc = nseq.min(records.len());
     let mut iter = records.into_iter();
-    let mut sqname = Vec::with_capacity(nseq);
-    let mut sqdesc = Vec::with_capacity(nseq);
-    let mut aseq = Vec::with_capacity(nseq);
+    let mut sqname = Vec::with_capacity(nalloc);
+    let mut sqdesc = Vec::with_capacity(nalloc);
+    let mut aseq = Vec::with_capacity(nalloc);
 
     for seq_idx in 0..nseq {
         let Some((line_idx, line)) = iter.next() else {
@@ -2609,6 +2679,89 @@ fn parse_full_gr(msa: &mut FullStockholm, body: &str) -> HmmerResult<()> {
 
 fn finalize_full(msa: &mut FullStockholm) -> HmmerResult<()> {
     msa.alen = msa.aseq.first().map(|s| s.len()).unwrap_or(0);
+    check_full_stockholm(msa).map_err(HmmerError::Format)
+}
+
+/// Check that a [`FullStockholm`]'s per-sequence vectors are parallel to
+/// `sqname` and that every row and aligned annotation is `alen` long, as
+/// Easel's Stockholm parser requires. The writer slices all of them by
+/// alignment column, so it relies on this.
+fn check_full_stockholm(msa: &FullStockholm) -> Result<(), String> {
+    let nseq = msa.sqname.len();
+    let per_seq = [
+        ("aligned sequence", msa.aseq.len()),
+        ("weight", msa.wgt.len()),
+        ("#=GS AC", msa.sqacc.len()),
+        ("#=GS DE", msa.sqdesc.len()),
+        ("#=GR SS", msa.ss.len()),
+        ("#=GR SA", msa.sa.len()),
+        ("#=GR PP", msa.pp.len()),
+    ];
+    for (what, n) in per_seq {
+        if n != nseq {
+            return Err(format!(
+                "Stockholm alignment has {n} {what} entries for {nseq} sequences"
+            ));
+        }
+    }
+    for (tag, vals) in &msa.gs {
+        if vals.len() != nseq {
+            return Err(format!(
+                "Stockholm #=GS {tag} has {} entries for {nseq} sequences",
+                vals.len()
+            ));
+        }
+    }
+    for (tag, vals) in &msa.gr {
+        if vals.len() != nseq {
+            return Err(format!(
+                "Stockholm #=GR {tag} has {} entries for {nseq} sequences",
+                vals.len()
+            ));
+        }
+    }
+    let alen = msa.alen;
+    for (name, row) in msa.sqname.iter().zip(&msa.aseq) {
+        if row.len() != alen {
+            return Err(format!(
+                "Stockholm sequence {name} has aligned length {}, expected {alen}",
+                row.len()
+            ));
+        }
+    }
+    let gr_fixed = [("SS", &msa.ss), ("SA", &msa.sa), ("PP", &msa.pp)];
+    let gr_other = msa.gr.iter().map(|(tag, vals)| (tag.as_str(), vals));
+    for (tag, vals) in gr_fixed.into_iter().chain(gr_other) {
+        for (name, val) in msa.sqname.iter().zip(vals) {
+            if let Some(v) = val {
+                if v.len() != alen {
+                    return Err(format!(
+                        "Stockholm #=GR {name} {tag} annotation has length {}, expected {alen}",
+                        v.len()
+                    ));
+                }
+            }
+        }
+    }
+    let gc_fixed = [
+        ("SS_cons", &msa.ss_cons),
+        ("SA_cons", &msa.sa_cons),
+        ("PP_cons", &msa.pp_cons),
+        ("RF", &msa.rf),
+        ("MM", &msa.mm),
+    ];
+    let gc_fixed = gc_fixed
+        .into_iter()
+        .filter_map(|(tag, v)| v.as_deref().map(|v| (tag, v)));
+    let gc_other = msa.gc.iter().map(|(tag, v)| (tag.as_str(), v.as_slice()));
+    for (tag, v) in gc_fixed.chain(gc_other) {
+        if v.len() != alen {
+            return Err(format!(
+                "Stockholm #=GC {tag} annotation has length {}, expected {alen}",
+                v.len()
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -2634,13 +2787,24 @@ fn max_width<I: IntoIterator<Item = usize>>(lens: I) -> usize {
 /// `cpl` is a positive number of alignment columns per output block; use
 /// 200 for normal Stockholm output. `msa` must have consistent row and
 /// annotation lengths. Writes to `out` without flushing it, and propagates
-/// I/O errors, which may leave partial output.
+/// I/O errors, which may leave partial output. A zero `cpl`, or rows,
+/// annotations or per-sequence vectors whose lengths disagree with `alen`
+/// and `sqname`, return an [`std::io::ErrorKind::InvalidInput`] error before
+/// anything is written.
 pub fn write_stockholm_full(
     out: &mut dyn std::io::Write,
     msa: &FullStockholm,
     cpl: usize,
     abc: Option<&crate::alphabet::Alphabet>,
 ) -> std::io::Result<()> {
+    if cpl == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Stockholm columns per line must be positive",
+        ));
+    }
+    check_full_stockholm(msa)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     // In digital mode, sequences are textized through the alphabet: residues
     // map to canonical symbols and all gap chars normalize to '-'. Annotation
     // (#=GR/#=GC) stays text in either mode, so we only transform aseq.
@@ -2995,6 +3159,24 @@ pub struct WriteRow<'a> {
     pub aseq: &'a str,
 }
 
+/// The common aligned length of `rows` (0 for no rows), or an
+/// `InvalidInput` error if they differ. The interleaved writers slice every
+/// row by column, so they check this first.
+fn write_rows_alen(rows: &[WriteRow<'_>]) -> std::io::Result<usize> {
+    let alen = rows.first().map(|r| r.aseq.len()).unwrap_or(0);
+    if let Some(row) = rows.iter().find(|r| r.aseq.len() != alen) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "sequence {} has aligned length {}, expected {alen}",
+                row.name,
+                row.aseq.len()
+            ),
+        ));
+    }
+    Ok(alen)
+}
+
 /// Write an aligned FASTA (AFA) alignment to `out`.
 ///
 /// Faithful port of Easel's text-mode `esl_msafile_afa_Write`: each record is a
@@ -3037,8 +3219,9 @@ pub fn write_afa(out: &mut dyn std::io::Write, rows: &[WriteRow<'_>]) -> std::io
 ///
 /// `rows` must contain aligned text rows of equal length in columns.
 /// Writes to `out` without flushing it. I/O failures propagate and may
-/// leave partial output. Supply ASCII alignment text; block writers may
-/// panic if row lengths or annotation widths are inconsistent.
+/// leave partial output. Supply ASCII alignment text. Rows of differing
+/// lengths return an [`std::io::ErrorKind::InvalidInput`] error before
+/// anything is written.
 ///
 /// `clustallike = true` writes an EASEL header using `easel_version`;
 /// `false` writes a CLUSTAL 2.1 header and ignores that version string.
@@ -3049,7 +3232,7 @@ pub fn write_clustal(
     easel_version: &str,
 ) -> std::io::Result<()> {
     let cpl = 60usize;
-    let alen = rows.first().map(|r| r.aseq.len()).unwrap_or(0);
+    let alen = write_rows_alen(rows)?;
     let maxnamelen = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
     let consline = text_consensus_line(rows, alen);
 
@@ -3120,8 +3303,9 @@ fn text_consensus_line(rows: &[WriteRow<'_>], alen: usize) -> Vec<u8> {
 ///
 /// `rows` must contain aligned text rows of equal length in columns.
 /// Writes to `out` without flushing it. I/O failures propagate and may
-/// leave partial output. Supply ASCII alignment text; block writers may
-/// panic if row lengths or annotation widths are inconsistent.
+/// leave partial output. Supply ASCII alignment text. Rows of differing
+/// lengths return an [`std::io::ErrorKind::InvalidInput`] error before
+/// anything is written.
 ///
 /// If supplied, `rf` is a zero-based reference annotation with one byte per
 /// alignment column; it must cover the full alignment width.
@@ -3131,7 +3315,7 @@ pub fn write_psiblast(
     rf: Option<&str>,
 ) -> std::io::Result<()> {
     let cpl = 60usize;
-    let alen = rows.first().map(|r| r.aseq.len()).unwrap_or(0);
+    let alen = write_rows_alen(rows)?;
     let maxnamelen = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
     let rf_bytes = rf.map(|s| s.as_bytes());
     let first = rows.first().map(|r| r.aseq.as_bytes());
@@ -3187,8 +3371,9 @@ pub fn write_psiblast(
 ///
 /// `rows` must contain aligned text rows of equal length in columns.
 /// Writes to `out` without flushing it. I/O failures propagate and may
-/// leave partial output. Supply ASCII alignment text; block writers may
-/// panic if row lengths or annotation widths are inconsistent.
+/// leave partial output. Supply ASCII alignment text. Rows of differing
+/// lengths return an [`std::io::ErrorKind::InvalidInput`] error before
+/// anything is written.
 ///
 /// If supplied, `rf` is a zero-based reference annotation with one byte per
 /// alignment column; it must cover the full alignment width.
@@ -3198,7 +3383,7 @@ pub fn write_selex(
     rf: Option<&str>,
 ) -> std::io::Result<()> {
     let cpl = 60usize;
-    let alen = rows.first().map(|r| r.aseq.len()).unwrap_or(0);
+    let alen = write_rows_alen(rows)?;
     let maxnamelen = rows.iter().map(|r| r.name.len()).max().unwrap_or(0).max(4);
 
     let mut apos = 0usize;
@@ -3209,7 +3394,7 @@ pub fn write_selex(
         }
         if let Some(rf) = rf {
             write!(out, "{:<width$} ", "#=RF", width = maxnamelen)?;
-            out.write_all(&rf.as_bytes()[apos..end.min(rf.len())])?;
+            out.write_all(rf.as_bytes().get(apos..end.min(rf.len())).unwrap_or(&[]))?;
             writeln!(out)?;
         }
         for row in rows {
@@ -3234,8 +3419,9 @@ pub fn write_selex(
 ///
 /// `rows` must contain aligned text rows of equal length in columns.
 /// Writes to `out` without flushing it. I/O failures propagate and may
-/// leave partial output. Supply ASCII alignment text; block writers may
-/// panic if row lengths or annotation widths are inconsistent.
+/// leave partial output. Supply ASCII alignment text. Rows of differing
+/// lengths return an [`std::io::ErrorKind::InvalidInput`] error before
+/// anything is written.
 pub fn write_phylip(
     out: &mut dyn std::io::Write,
     rows: &[WriteRow<'_>],
@@ -3243,7 +3429,7 @@ pub fn write_phylip(
 ) -> std::io::Result<()> {
     let rpl = 60usize;
     let namewidth = 10usize;
-    let alen = rows.first().map(|r| r.aseq.len()).unwrap_or(0);
+    let alen = write_rows_alen(rows)?;
 
     let rectify = |seg: &[u8]| -> Vec<u8> {
         seg.iter()
@@ -4000,8 +4186,9 @@ pub fn write_msa(
     let rows: Vec<WriteRow<'_>> = msa
         .sqname
         .iter()
+        .zip(&aseq)
         .enumerate()
-        .map(|(i, name)| WriteRow {
+        .map(|(i, (name, aseq))| WriteRow {
             name,
             // Easel: an unset accession/description is NULL, not "".
             acc: msa
@@ -4014,7 +4201,7 @@ pub fn write_msa(
                 .get(i)
                 .map(String::as_str)
                 .filter(|s| !s.is_empty()),
-            aseq: &aseq[i],
+            aseq,
         })
         .collect();
     let rf = msa.rf.as_deref().map(text).transpose()?;

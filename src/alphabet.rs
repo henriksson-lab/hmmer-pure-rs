@@ -424,15 +424,17 @@ impl Alphabet {
 
     /// Convert a 1-based digital sequence back to ASCII text.
     /// Counterpart to Easel's `esl_abc_Textize()`.
-    #[allow(clippy::needless_range_loop)]
     ///
     /// `l` is the residue count, excluding sentinels; `dsq[1..=l]` is read.
     /// The output has no sentinels. Codes outside the alphabet become `?`.
-    /// Panics if `dsq` is shorter than `l + 1` elements.
+    /// If `dsq` is shorter than `l + 1` elements, only the residues present
+    /// are converted.
     pub fn textize(&self, dsq: &[Dsq], l: usize) -> String {
-        let mut s = String::with_capacity(l);
-        for i in 1..=l {
-            let code = dsq[i] as usize;
+        let residues = dsq.get(1..).unwrap_or(&[]);
+        let residues = &residues[..l.min(residues.len())];
+        let mut s = String::with_capacity(residues.len());
+        for &x in residues {
+            let code = x as usize;
             if code < self.kp {
                 s.push(self.sym[code] as char);
             } else {
@@ -448,14 +450,26 @@ impl Alphabet {
     /// `n` is the residue count, excluding sentinels. Only indices `1..=n`
     /// are modified; sentinel bytes stay in place. Returns
     /// [`HmmerError::Alphabet`] (leaving `dsq` unchanged) if this alphabet has
-    /// no complement table (amino). Panics if the buffer is too short or a
-    /// residue code has no table entry.
+    /// no complement table (amino), and [`HmmerError::InvalidArg`] (also
+    /// leaving `dsq` unchanged) if the buffer holds fewer than `n + 1`
+    /// elements or a residue code has no complement.
     pub fn revcomp(&self, dsq: &mut [Dsq], n: usize) -> HmmerResult<()> {
         let Some(comp) = self.complement.as_ref() else {
             return Err(HmmerError::Alphabet(
                 "can't reverse complement a sequence in a non-nucleic alphabet".to_string(),
             ));
         };
+        let residues = dsq.get(1..).and_then(|r| r.get(..n)).ok_or_else(|| {
+            HmmerError::InvalidArg(format!(
+                "can't reverse complement {n} residues of a {}-element digital sequence",
+                dsq.len()
+            ))
+        })?;
+        if let Some(&x) = residues.iter().find(|&&x| x as usize >= comp.len()) {
+            return Err(HmmerError::InvalidArg(format!(
+                "can't reverse complement digital code {x}"
+            )));
+        }
         // Reverse the sequence portion [1..=n]
         let mut i = 1;
         let mut j = n;

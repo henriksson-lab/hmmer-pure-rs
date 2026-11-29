@@ -410,7 +410,9 @@ impl<R: Read> SeqFile<R> {
                         sq.desc.push_str(de);
                     }
                 } else if trimmed.starts_with("AC ") && sq.acc.is_empty() {
-                    let acc = trimmed[5..].trim().trim_end_matches(';');
+                    // C reads from `buf + 5`; a shorter line, or one whose
+                    // fifth byte splits a multibyte character, has no accession.
+                    let acc = trimmed.get(5..).unwrap_or("").trim().trim_end_matches(';');
                     sq.acc = acc.split(';').next().unwrap_or("").trim().to_string();
                 } else if trimmed.starts_with("SQ ") {
                     in_seq = true;

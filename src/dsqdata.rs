@@ -660,7 +660,7 @@ pub fn read_dsqdata(basename: &Path) -> HmmerResult<Vec<Sequence>> {
 
     for raw in rx {
         let chunk = raw.map_err(HmmerError::Format)?;
-        unpack_chunk(&chunk, do_pack5, &mut sequences)?;
+        unpack_chunk(&chunk, do_pack5, alphabet.kp, &mut sequences)?;
     }
 
     // Join the loader thread to propagate any panics.
@@ -676,7 +676,16 @@ pub fn read_dsqdata(basename: &Path) -> HmmerResult<Vec<Sequence>> {
 /// This is the "unpacker" side of the two-thread pipeline. It mirrors
 /// `dsqdata_unpack_chunk()` in the C implementation but operates on
 /// chunk-relative offsets pre-computed by the loader thread.
-fn unpack_chunk(chunk: &RawChunk, do_pack5: bool, out: &mut Vec<Sequence>) -> HmmerResult<()> {
+///
+/// Residue codes are checked against the alphabet size `kp`: a corrupt 5-bit
+/// packet can hold codes 29..=31 (or 18..=31 for nucleic data) that index
+/// past every per-residue table downstream.
+fn unpack_chunk(
+    chunk: &RawChunk,
+    do_pack5: bool,
+    kp: usize,
+    out: &mut Vec<Sequence>,
+) -> HmmerResult<()> {
     let psq = &chunk.packed;
     let metadata = &chunk.metadata;
 
@@ -705,6 +714,11 @@ fn unpack_chunk(chunk: &RawChunk, do_pack5: bool, out: &mut Vec<Sequence>) -> Hm
             return Err(HmmerError::Format(format!(
                 "dsqdata: packet count mismatch (index says {}, unpacked {})",
                 pn, consumed
+            )));
+        }
+        if let Some(&x) = residues.iter().find(|&&x| x as usize >= kp) {
+            return Err(HmmerError::Format(format!(
+                "dsqdata: invalid residue code {x} in packed sequence"
             )));
         }
         psq_last = rec.psq_end;
@@ -1139,10 +1153,32 @@ mod tests {
             }],
         };
         let mut out = Vec::new();
-        let err = unpack_chunk(&chunk, true, &mut out).unwrap_err();
+        let err = unpack_chunk(&chunk, true, 29, &mut out).unwrap_err();
         assert!(err
             .to_string()
             .contains("metadata record must end with exactly one taxid"));
+    }
+
+    #[test]
+    fn rejects_dsqdata_residue_codes_outside_alphabet() {
+        // One EOD 5-bit packet holding code 30 then the 31 terminator: 30 is
+        // not an amino code (Kp = 29), and 20 is not a DNA code (Kp = 18).
+        for (code, kp) in [(30u32, 29usize), (20, 18)] {
+            let packet = EOD_BIT | FIVEBIT_BIT | (code << 25) | ((1 << 25) - 1);
+            let metadata = b"s\0\0\0\xff\xff\xff\xff".to_vec();
+            let metadata_end = metadata.len() as i64 - 1;
+            let chunk = RawChunk {
+                packed: vec![packet],
+                metadata,
+                records: vec![IndexRecord {
+                    metadata_end,
+                    psq_end: 0,
+                }],
+            };
+            let mut out = Vec::new();
+            let err = unpack_chunk(&chunk, true, kp, &mut out).unwrap_err();
+            assert!(err.to_string().contains("invalid residue code"), "{err}");
+        }
     }
 
     #[test]
