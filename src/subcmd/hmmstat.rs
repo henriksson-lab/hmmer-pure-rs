@@ -5,12 +5,8 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
-use hmmer_pure_rs::hmm::{DM, IM, MI, MM};
+use hmmer_pure_rs::hmm_stats::hmm_stats;
 use hmmer_pure_rs::hmmfile;
-use hmmer_pure_rs::profile;
-use hmmer_pure_rs::util::cmath::{c_log_f64, ESL_CONST_LOG2, ESL_CONST_LOG2R};
 
 #[derive(Parser)]
 #[command(name = "hmmstat", about = "Display summary statistics for each HMM")]
@@ -73,27 +69,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     .unwrap();
 
     for (idx, h) in hmms.iter().enumerate() {
-        let abc = Alphabet::new(h.abc_type);
-        let bg = Bg::new(&abc);
-
-        // Compute relative entropy and information content
-        let relent = mean_match_relative_entropy(h, &bg);
-        let info = mean_match_info(h, &bg);
-        let p_rele = mean_position_relative_entropy(h, &bg);
-        let comp_kl = composition_kld(h, &bg);
-
+        let st = hmm_stats(h).unwrap_or_else(|e| {
+            eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+            std::process::exit(1);
+        });
         write_stat_row(
             &mut out,
             idx + 1,
             &h.name,
             h.acc.as_deref().unwrap_or("-"),
-            h.nseq,
-            h.eff_nseq,
-            h.m,
-            relent,
-            info,
-            p_rele,
-            comp_kl,
+            st.nseq,
+            st.eff_nseq,
+            st.m,
+            st.relative_entropy,
+            st.information,
+            st.position_relative_entropy,
+            st.composition_kl,
         );
     }
 
@@ -142,217 +133,9 @@ fn write_stat_row<W: Write>(
     .unwrap();
 }
 
-/// Mean relative entropy per match emission.
-fn mean_match_relative_entropy(h: &hmmer_pure_rs::Hmm, bg: &Bg) -> f32 {
-    let k = h.abc_k;
-    let mut sum = 0.0_f32;
-    for node in 1..=h.m {
-        for x in 0..k {
-            let p = h.mat[node][x];
-            if p > 0.0 && bg.f[x] > 0.0 {
-                sum += p * c_log_f64((p / bg.f[x]) as f64) as f32 * (ESL_CONST_LOG2R as f32);
-            }
-        }
-    }
-    sum / h.m as f32
-}
-
-/// Mean information content per match emission.
-fn mean_match_info(h: &hmmer_pure_rs::Hmm, bg: &Bg) -> f32 {
-    let k = h.abc_k;
-    let mut sum = 0.0_f32;
-    for node in 1..=h.m {
-        let mut node_entropy = 0.0_f32;
-        for x in 0..k {
-            let p = h.mat[node][x];
-            if p > 0.0 {
-                node_entropy -= p * c_log_f64(p as f64) as f32 * (ESL_CONST_LOG2R as f32);
-            }
-        }
-        let mut bg_entropy = 0.0_f32;
-        for x in 0..k {
-            if bg.f[x] > 0.0 {
-                bg_entropy -= bg.f[x] * c_log_f64(bg.f[x] as f64) as f32 * (ESL_CONST_LOG2R as f32);
-            }
-        }
-        sum += bg_entropy - node_entropy;
-    }
-    sum / h.m as f32
-}
-
-/// Mean position-wise relative entropy.
-fn mean_position_relative_entropy(h: &hmmer_pure_rs::Hmm, bg: &Bg) -> f32 {
-    let mocc = profile::hmm_calculate_occupancy(h);
-    let occ_sum: f32 = mocc[1..=h.m].iter().sum();
-    if occ_sum <= 0.0 {
-        return 0.0;
-    }
-
-    let mut mre = 0.0_f64;
-    for (node, &occ) in mocc.iter().enumerate().take(h.m + 1).skip(1) {
-        mre += (occ as f64) * f_rel_entropy_c(&h.mat[node][..h.abc_k], &bg.f[..h.abc_k]) as f64;
-    }
-    mre /= fsum_c(&mocc[1..=h.m]) as f64;
-
-    if h.m < 2 {
-        return mre as f32;
-    }
-
-    let trans_occ_sum = fsum_c(&mocc[2..=h.m]);
-    if trans_occ_sum <= 0.0 {
-        return mre as f32;
-    }
-
-    let mut tre = 0.0_f64;
-    for node in 2..=h.m {
-        let prev_occ = mocc[node - 1] as f64;
-        let p1 = bg.p1 as f64;
-        let mm = h.t[node - 1][MM] as f64;
-        let mi = h.t[node - 1][MI] as f64;
-        let im = h.t[node - 1][IM] as f64;
-        let dm = h.t[node - 1][DM] as f64;
-
-        let xm = prev_occ * log_ratio_term(mm, p1);
-        let xi = prev_occ * mi * (safe_ln_ratio(mm, p1) + safe_ln_ratio(im, p1));
-        let xd = (1.0 - prev_occ) * log_ratio_term(dm, p1);
-        tre += (xm + xi + xd) / ESL_CONST_LOG2;
-    }
-    tre /= trans_occ_sum as f64;
-
-    (mre + tre) as f32
-}
-
-/// KL divergence between model composition and background.
-fn composition_kld(h: &hmmer_pure_rs::Hmm, bg: &Bg) -> f32 {
-    let mocc = profile::hmm_calculate_occupancy(h);
-    let mut avg = vec![0.0_f32; h.abc_k];
-    for (node, &occ) in mocc.iter().enumerate().take(h.m + 1).skip(1) {
-        for (x, value) in avg.iter_mut().enumerate().take(h.abc_k) {
-            *value += h.mat[node][x] * occ;
-        }
-    }
-
-    let sum: f32 = avg.iter().sum();
-    if sum <= 0.0 {
-        return 0.0;
-    }
-    for p in &mut avg {
-        *p /= sum;
-    }
-
-    rel_entropy(&avg, &bg.f[..h.abc_k]) as f32
-}
-
-fn fsum_c(values: &[f32]) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut c = 0.0_f32;
-    for &value in values {
-        let y = value - c;
-        let t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    sum
-}
-
-fn f_rel_entropy_c(p: &[f32], q: &[f32]) -> f32 {
-    let mut kl = 0.0_f32;
-    for (&px, &qx) in p.iter().zip(q.iter()) {
-        if px > 0.0 {
-            if qx == 0.0 {
-                return f32::INFINITY;
-            }
-            kl = (kl as f64 + (px as f64) * (c_log_f64((px / qx) as f64) / ESL_CONST_LOG2)) as f32;
-        }
-    }
-    kl
-}
-
-fn rel_entropy(p: &[f32], q: &[f32]) -> f64 {
-    p.iter()
-        .zip(q.iter())
-        .filter_map(|(&px, &qx)| {
-            if px > 0.0 && qx > 0.0 {
-                Some((px as f64) * c_log_f64((px as f64) / (qx as f64)) * ESL_CONST_LOG2R)
-            } else {
-                None
-            }
-        })
-        .sum()
-}
-
-fn log_ratio_term(p: f64, q: f64) -> f64 {
-    if p > 0.0 && q > 0.0 {
-        p * c_log_f64(p / q)
-    } else {
-        0.0
-    }
-}
-
-fn safe_ln_ratio(p: f64, q: f64) -> f64 {
-    if p > 0.0 && q > 0.0 {
-        c_log_f64(p / q)
-    } else {
-        0.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hmmer_pure_rs::alphabet::AlphabetType;
-    use hmmer_pure_rs::hmm::{DD, II, MD};
-    use hmmer_pure_rs::Hmm;
-
-    fn two_node_hmm() -> Hmm {
-        let mut h = Hmm::new(2, AlphabetType::Amino, 20);
-        h.name = "toy".to_string();
-        h.nseq = 2;
-        h.eff_nseq = 2.0;
-        h.t[0][MM] = 0.8;
-        h.t[0][MI] = 0.0;
-        h.t[0][MD] = 0.2;
-        h.t[1][MM] = 0.7;
-        h.t[1][MI] = 0.1;
-        h.t[1][MD] = 0.2;
-        h.t[1][IM] = 0.6;
-        h.t[1][II] = 0.4;
-        h.t[1][DM] = 0.5;
-        h.t[1][DD] = 0.5;
-
-        for node in 1..=2 {
-            for x in 0..20 {
-                h.mat[node][x] = 0.01;
-                h.ins[node][x] = 0.05;
-            }
-        }
-        h.mat[1][0] = 0.81;
-        h.mat[2][1] = 0.81;
-        h
-    }
-
-    #[test]
-    fn position_relative_entropy_is_not_plain_match_average_when_transitions_matter() {
-        let abc = Alphabet::new(AlphabetType::Amino);
-        let bg = Bg::new(&abc);
-        let h = two_node_hmm();
-
-        let match_re = mean_match_relative_entropy(&h, &bg);
-        let pos_re = mean_position_relative_entropy(&h, &bg);
-
-        assert!((pos_re - match_re).abs() > 0.001);
-    }
-
-    #[test]
-    fn composition_kld_recomputes_occupancy_weighted_match_composition() {
-        let abc = Alphabet::new(AlphabetType::Amino);
-        let bg = Bg::new(&abc);
-        let h = two_node_hmm();
-
-        let kld = composition_kld(&h, &bg);
-
-        assert!(kld > 0.0);
-    }
 
     #[test]
     fn stat_row_uses_c_hmmstat_spacing_and_precision() {

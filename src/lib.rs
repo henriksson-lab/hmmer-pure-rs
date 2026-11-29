@@ -86,6 +86,7 @@ pub mod fm_build;
 pub mod fm_index;
 pub(crate) mod fm_search;
 pub mod hmm;
+pub mod hmm_stats;
 pub mod hmmdb;
 pub mod hmmfile;
 pub mod hmmfile_binary;

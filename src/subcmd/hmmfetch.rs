@@ -160,16 +160,19 @@ where
             eprintln!("Error reading HMM file: {}", e);
             std::process::exit(1);
         });
-        let key_set: HashSet<&str> = keys.iter().map(String::as_str).collect();
+        // read_keys already rejected repeated keys.
+        let found = hmmer_pure_rs::hmmdb::find_hmms(&hmms, &keys).unwrap_or_else(|e| {
+            eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+            std::process::exit(1);
+        });
         let mut out = open_output(args.output.as_ref());
         let mut fetched = 0usize;
-        for hmm in &hmms {
-            let name_match = key_set.contains(hmm.name.as_str());
-            let acc_match = hmm.acc.as_deref().is_some_and(|acc| key_set.contains(acc));
-            if name_match || acc_match {
-                hmmfile::write_hmm(&mut out, hmm).unwrap();
-                fetched += 1;
-            }
+        for hmm in found {
+            hmmfile::write_hmm(&mut out, hmm).unwrap_or_else(|e| {
+                eprintln!("Error writing HMM: {e}");
+                std::process::exit(1);
+            });
+            fetched += 1;
         }
         if args.output.is_some() {
             println!("\nRetrieved {} HMMs.", fetched);
@@ -237,10 +240,7 @@ where
 }
 
 fn fetch_one(args: &Args, key: &str, hmms: &[hmmer_pure_rs::Hmm]) {
-    let found = hmms
-        .iter()
-        .find(|h| h.name == key || h.acc.as_deref() == Some(key));
-    match found {
+    match hmmer_pure_rs::hmmdb::find_hmm(hmms, key) {
         Some(hmm) => write_one(args, key, hmm),
         None => {
             eprintln!(

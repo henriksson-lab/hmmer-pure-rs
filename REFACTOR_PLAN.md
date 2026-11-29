@@ -467,6 +467,15 @@ Progress:
   instructions. `tests/makehmmerdb_api.rs`, `examples/makehmmerdb.rs`.
   Follow-up: fm_build.rs has its own `Mt19937`; check it against
   `util::random::Mt19937` and keep one.
+- [x] Rows 14-17 hmmfetch, hmmconvert, hmmstat, hmmlogo (2026-11-29).
+  `hmmdb::{find_hmm, find_hmms, HmmIndex}` (name-or-accession lookup; the
+  CLI keeps SSI-file handling); `hmmfile::{write_hmms, HmmOutputFormat}`;
+  `hmm_stats.rs`: `hmm_stats(&Hmm) -> HmmStats` and `logo_data(&Hmm,
+  LogoHeight) -> LogoData` (moved from the CLIs with their unit tests;
+  hmmstat's copy of the mean match relative entropy merged with
+  `model_build`'s; an unknown alphabet is an error, not a panic). Output
+  identical to the baseline for every case tested. `tests/utilities_api.rs`;
+  `examples/{hmmfetch,hmmconvert,hmmstat,hmmlogo}.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

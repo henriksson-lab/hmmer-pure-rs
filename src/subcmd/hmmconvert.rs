@@ -5,8 +5,7 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
 
-use hmmer_pure_rs::hmmfile::{self, HmmAsciiFormat};
-use hmmer_pure_rs::hmmfile_binary;
+use hmmer_pure_rs::hmmfile::{self, HmmAsciiFormat, HmmOutputFormat};
 
 #[derive(Parser)]
 #[command(
@@ -68,25 +67,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
-    for hmm in &hmms {
-        if args.hmmer2 {
-            hmmfile::write_hmm_h2_ascii(&mut out, hmm).unwrap_or_else(|e| {
-                eprintln!("Error writing HMMER2 HMM: {}", e);
-                std::process::exit(1);
-            });
-        } else if args.binary {
-            hmmfile_binary::write_binary_hmm_with_format(&mut out, hmm, ascii_format)
-                .unwrap_or_else(|e| {
-                    eprintln!("Error writing binary HMM: {}", e);
-                    std::process::exit(1);
-                });
-        } else {
-            hmmfile::write_hmm_with_format(&mut out, hmm, ascii_format).unwrap_or_else(|e| {
-                eprintln!("Error writing HMM: {}", e);
-                std::process::exit(1);
-            });
-        }
-    }
+    let format = if args.hmmer2 {
+        HmmOutputFormat::Hmmer2
+    } else if args.binary {
+        HmmOutputFormat::Binary(ascii_format)
+    } else {
+        HmmOutputFormat::Ascii(ascii_format)
+    };
+    hmmfile::write_hmms(&mut out, &hmms, format).unwrap_or_else(|e| {
+        let what = match format {
+            HmmOutputFormat::Hmmer2 => "HMMER2 HMM",
+            HmmOutputFormat::Binary(_) => "binary HMM",
+            HmmOutputFormat::Ascii(_) => "HMM",
+        };
+        eprintln!("Error writing {what}: {e}");
+        std::process::exit(1);
+    });
     out.flush().unwrap_or_else(|e| {
         eprintln!("Error writing HMM: {}", e);
         std::process::exit(1);

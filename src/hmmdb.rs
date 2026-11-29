@@ -247,3 +247,63 @@ impl<W: Write> Write for Counting<'_, W> {
         self.inner.flush()
     }
 }
+
+/// The first model named or accessioned `key` (`hmmfetch <hmmfile> <key>`
+/// without an index).
+///
+/// C: onefetch (hmmer/src/hmmfetch.c)
+pub fn find_hmm<'a>(hmms: &'a [Hmm], key: &str) -> Option<&'a Hmm> {
+    hmms.iter()
+        .find(|h| h.name == key || h.acc.as_deref() == Some(key))
+}
+
+/// Every model named or accessioned by one of `keys`, in database order
+/// (`hmmfetch -f` without an index). Keys may not repeat
+/// ([`HmmerError::InvalidArg`]); keys that match nothing are skipped.
+///
+/// C: multifetch (hmmer/src/hmmfetch.c), the no-SSI branch.
+pub fn find_hmms<'a, K: AsRef<str>>(hmms: &'a [Hmm], keys: &[K]) -> HmmerResult<Vec<&'a Hmm>> {
+    let mut set = HashSet::new();
+    for key in keys {
+        if !set.insert(key.as_ref()) {
+            return Err(HmmerError::InvalidArg(format!(
+                "key {} occurs more than once",
+                key.as_ref()
+            )));
+        }
+    }
+    Ok(hmms
+        .iter()
+        .filter(|h| {
+            set.contains(h.name.as_str()) || h.acc.as_deref().is_some_and(|a| set.contains(a))
+        })
+        .collect())
+}
+
+/// Lookup of models by name or accession, the in-memory counterpart of an
+/// `hmmfetch --index` SSI file.
+#[derive(Debug, Clone, Default)]
+pub struct HmmIndex {
+    keys: std::collections::HashMap<String, usize>,
+}
+
+impl HmmIndex {
+    /// Index `hmms`. Names and accessions must be unique across the set, as
+    /// for an SSI index ([`HmmerError::Format`] otherwise).
+    pub fn new(hmms: &[Hmm]) -> HmmerResult<Self> {
+        prevalidate_index_keys(hmms)?;
+        let mut keys = std::collections::HashMap::new();
+        for (i, h) in hmms.iter().enumerate() {
+            keys.insert(h.name.clone(), i);
+            if let Some(acc) = h.acc.as_ref().filter(|a| !a.is_empty()) {
+                keys.insert(acc.clone(), i);
+            }
+        }
+        Ok(Self { keys })
+    }
+
+    /// Position of the model named or accessioned `key`.
+    pub fn get(&self, key: &str) -> Option<usize> {
+        self.keys.get(key).copied()
+    }
+}

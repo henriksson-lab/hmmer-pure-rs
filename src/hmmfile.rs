@@ -1252,6 +1252,45 @@ impl HmmAsciiFormat {
     }
 }
 
+/// Output format for [`write_hmms`] (`hmmconvert` options).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HmmOutputFormat {
+    /// HMMER3 text in the given version (`-a`; `--outfmt 3/a` .. `3/f`).
+    Ascii(HmmAsciiFormat),
+    /// HMMER3 binary (`-b`), tagged with the given version.
+    Binary(HmmAsciiFormat),
+    /// HMMER2 text (`-2`).
+    Hmmer2,
+}
+
+impl Default for HmmOutputFormat {
+    fn default() -> Self {
+        Self::Ascii(HmmAsciiFormat::Hmmer3f)
+    }
+}
+
+/// Write `hmms` in `format` (what `hmmconvert` does). The writer is not
+/// flushed.
+///
+/// C: hmmconvert.c `main` (`p7_hmmfile_WriteASCII`, `p7_hmmfile_WriteBinary`,
+/// `p7_h2io_WriteASCII`).
+pub fn write_hmms<W: std::io::Write>(
+    out: &mut W,
+    hmms: &[Hmm],
+    format: HmmOutputFormat,
+) -> HmmerResult<()> {
+    for hmm in hmms {
+        match format {
+            HmmOutputFormat::Ascii(f) => write_hmm_with_format(out, hmm, f)?,
+            HmmOutputFormat::Binary(f) => {
+                crate::hmmfile_binary::write_binary_hmm_with_format(out, hmm, f)?
+            }
+            HmmOutputFormat::Hmmer2 => write_hmm_h2_ascii(out, hmm)?,
+        }
+    }
+    Ok(())
+}
+
 /// Write one core HMM as a HMMER3/f ASCII record to `w`.
 ///
 /// Probabilities are serialized as `-ln(p)`, with `*` for zero; records end
