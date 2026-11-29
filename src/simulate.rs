@@ -379,7 +379,7 @@ pub(crate) fn fallback_gumbel(scores: &[f64]) -> (f64, f64) {
     let mean = scores.iter().sum::<f64>() / scores.len() as f64;
     let var = sample_variance(scores, mean).max(1e-6);
     let lambda = std::f64::consts::PI / c_sqrt_f64(6.0 * var);
-    let euler_gamma = 0.5772156649015329_f64;
+    let euler_gamma = std::f64::consts::EULER_GAMMA;
     (mean - euler_gamma / lambda, lambda)
 }
 
