@@ -138,6 +138,34 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
     let abc = Alphabet::new(hmm.abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
 
+    // C: map_alignment (hmmalign.c), before the sequence file is opened:
+    // open with the model's alphabet and the format guessed, read one MSA.
+    let mapped = args.mapali.as_ref().map(|mapali_path| {
+        let mut afp = msa::MsaFile::open(mapali_path, None, Some(hmm.abc_type))
+            .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e));
+        let m = match afp.read() {
+            Ok(Some(m)) => m,
+            Ok(None) => crate::subcmd::exit_on_msa_error(afp.empty_error()),
+            Err(e) => crate::subcmd::exit_on_msa_error(e),
+        };
+        if hmm.flags & hmmer_pure_rs::hmm::P7H_CHKSUM == 0 {
+            eprintln!("HMM has no checksum. --mapali unreliable without it.");
+            std::process::exit(1);
+        }
+        if hmm.flags & hmmer_pure_rs::hmm::P7H_MAP == 0 || hmm.map.is_none() {
+            eprintln!("HMM has no map. --mapali can't work without it.");
+            std::process::exit(1);
+        }
+        if msa::checksum(&m, &abc) != hmm.checksum {
+            eprintln!(
+                "--mapali MSA {} isn't same as the one HMM came from (checksum mismatch)",
+                mapali_path.display()
+            );
+            std::process::exit(1);
+        }
+        m
+    });
+
     let mut sequences = Vec::new();
     let mut sqf = open_seq_file_maybe_stdin(&args.seqfile, &abc, informat).unwrap_or_else(|e| {
         eprintln!("Error opening sequence file: {}", e);
@@ -155,22 +183,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         trim: args.trim,
         ..AlignOptions::default()
     };
-    let aligned = if let Some(mapali_path) = &args.mapali {
-        let mapped_msas = msa::read_stockholm(mapali_path).unwrap_or_else(|e| {
-            eprintln!(
-                "Error reading mapped alignment {}: {}",
-                mapali_path.display(),
-                e
-            );
-            std::process::exit(1);
-        });
-        let Some(mapped) = mapped_msas.first() else {
-            eprintln!(
-                "Mapped alignment {} contained no alignment blocks",
-                mapali_path.display()
-            );
-            std::process::exit(1);
-        };
+    let aligned = if let Some(mapped) = &mapped {
         align_sequences_with_mapali(hmm, &sequences, mapped, &options)
     } else {
         align_sequences(hmm, &sequences, &options)

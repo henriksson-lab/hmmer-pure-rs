@@ -126,6 +126,13 @@ Also new:
 - **Examples.** There is one runnable example per command in `examples/`.
 - **Threads.** Searchers and scanners take a `threads` option. Results do
   not depend on the thread count.
+- **`msa::MsaFile`** opens an alignment file as Easel's `esl_msafile_Open`
+  does: it guesses the format (`esl_msafile_GuessFileFormat`) and the
+  alphabet when they are not given, and reads one alignment at a time with
+  C's readers' validation. Failures are the new `HmmerError::MsaFile`
+  variant, an `MsaFileError` with C's message, file, format and line, its
+  report text and Easel's exit status. `MsaFormat::description` gives
+  Easel's format names.
 
 ### Behaviour changes (C-parity fixes)
 
@@ -179,6 +186,27 @@ Also new:
 - **No consensus columns.** An alignment without consensus columns fails
   with C's "has no consensus columns ... can't build a model" error instead
   of producing an empty one-node model.
+- **Alignment input as in Easel.** hmmbuild, alimask and `hmmalign --mapali`
+  read alignments through `msa::MsaFile`:
+  - Without `--informat` the format is guessed, so aligned FASTA, Clustal,
+    SELEX, PHYLIP and other files work as in C (they failed with "Expected
+    Stockholm header"). alimask accepts every input format.
+  - Malformed input fails with C's "Alignment input parse error" report
+    (message, format, file, line) and Easel's exit status: 7 for a parse
+    error, 25 when the format can't be guessed, 6 for a missing file, 3 for
+    an empty alignment file (alimask, `--mapali`).
+  - The checks are C's: hmmbuild now rejects a `#=GR` line of the wrong
+    length, alimask an invalid residue and an empty file.
+  - hmmbuild reads, builds and reports one alignment at a time, so a bad
+    later alignment fails after the earlier models are written, as in C's
+    serial loop; a file with no alignment ends normally. An unnamed
+    non-Stockholm alignment from stdin fails with C's "Failed to set model
+    name" (it was named `alignment`).
+  - The hmmbuild table shows the alignment's description as C does; a
+    one-value `#=GF GA/TC/NC` leaves the second model cutoff unset
+    (`-99999.00`) instead of copying the first; `#=GF NC undefined` is
+    ignored.
+  - alimask's missing-range message is C's.
 - **Reversed ranges.** `mask::range_mask` and
   `mask::model_ranges_to_alignment` reject a range whose start is after its
   end with alimask's message instead of panicking.
@@ -186,6 +214,8 @@ Also new:
 **hmmalign**
 
 - An asserted alphabet that differs from the model's is an error, as in C.
+- `--mapali` reads the alignment before the sequence file, guessing its
+  format, and reports a checksum mismatch with the file name, as C does.
 - An empty sequence aligns as an all-gap row, as in C, instead of crashing.
 
 **makehmmerdb databases**

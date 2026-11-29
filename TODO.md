@@ -50,6 +50,15 @@ Fixed:
 
 Resolved 2026-11-29:
 
+- **Alignment input (hmmbuild, alimask, `hmmalign --mapali`)** goes through
+  `msa::MsaFile`, a port of esl_msafile_Open/Read: format guessing, C's
+  per-format checks, and C's error report and exit status
+  (tests/msafile_parity.rs runs ~160 inputs, one per reader error path,
+  against the C binaries). An unnamed non-Stockholm alignment from stdin now
+  fails with "Failed to set model name" as in C. Still open: nhmmer's MSA
+  query reading does not use `MsaFile` yet; `.gz` alignments are not
+  decompressed.
+
 - **nhmmer long-genome filter residue counts differed from C.** Rust now
   reads targets in C's windows (esl_sqio_ReadBlock packing with threads,
   serial_loop windows with `--cpu 0`); reports match C exactly in both modes.
@@ -65,9 +74,6 @@ Fixed: hmmbuild `--singlemx` COMPO differed from C in the last printed digit;
 reciprocal.
 
 Open:
-
-- **hmmbuild reading an unnamed non-Stockholm alignment from stdin** names
-  it `alignment`; C (no file name) fails with "Failed to set model name".
 
 ## Post-merge parity pass after PR #2 - 2026-09-19 (release 0.8.0)
 

@@ -331,7 +331,7 @@ impl ModelBuilder {
             hmm.flags |= P7H_ACC;
         }
         if let Some(desc) = &msa.desc {
-            hmm.desc = Some(desc.clone());
+            hmm.desc = Some(desc.trim_end().to_string()); // p7_hmm_SetDescription chops
             hmm.flags |= P7H_DESC;
         }
         Ok(hmm)

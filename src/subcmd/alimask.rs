@@ -173,8 +173,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     .filter(|enabled| *enabled)
     .count();
     if mode_count == 0 && args.modelmask.is_none() {
+        // alimask.c: esl_fatal (this port's --modelmask also suffices).
         eprintln!(
-            "Must specify one of --modelrange, --alirange, --model2ali, --ali2model, or --modelmask"
+            "Must specify mask range with --modelrange, --alirange, --model2ali, or --ali2model"
         );
         std::process::exit(1);
     }
@@ -198,12 +199,19 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         crate::subcmd::outln!("Must specify --informat to read <alifile> from stdin ('-')");
         std::process::exit(1);
     }
-    if let Some(ref informat) = args.informat {
-        if !is_stockholm_format(informat) {
-            eprintln!("{informat} is not a recognized input sequence file format");
-            std::process::exit(1);
-        }
-    }
+    let informat = args.informat.as_ref().map(|informat| {
+        // Easel's names, plus this port's long-standing `sto` alias.
+        msa::MsaFormat::from_name(informat)
+            .or_else(|| {
+                informat
+                    .eq_ignore_ascii_case("sto")
+                    .then_some(msa::MsaFormat::Stockholm)
+            })
+            .unwrap_or_else(|| {
+                eprintln!("{informat} is not a recognized input sequence file format");
+                std::process::exit(1);
+            })
+    });
     if !is_stockholm_format(&args.outformat) {
         eprintln!(
             "{} is not a recognized output MSA file format",
@@ -211,42 +219,36 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     }
+    // C parses the ranges before opening the alignment.
+    let coordinate_ranges = args
+        .alirange
+        .as_deref()
+        .or(args.modelrange.as_deref())
+        .or(args.model2ali.as_deref())
+        .or(args.ali2model.as_deref())
+        .map(parse_ranges)
+        .transpose();
+    let coordinate_ranges = coordinate_ranges.unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
 
-    let input_text = read_input_text(&args.msafile).unwrap_or_else(|e| {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    });
-    // C opens the file with esl_msafile_Open, which guesses the alphabet
-    // unless one is asserted, before reading any alignment.
-    let format = if args.informat.as_deref().is_some_and(is_pfam_format) {
-        msa::MsaFormat::Pfam
-    } else {
-        msa::MsaFormat::Stockholm
-    };
-    let file_abc = if args.dna {
-        Alphabet::dna()
+    // C: esl_msafile_Open with an asserted or guessed alphabet and an
+    // asserted or guessed format.
+    let asserted = if args.dna {
+        Some(AlphabetType::Dna)
     } else if args.rna {
-        Alphabet::rna()
+        Some(AlphabetType::Rna)
     } else if args.amino {
-        Alphabet::amino()
+        Some(AlphabetType::Amino)
     } else {
-        match msa::guess_alignment_file_alphabet(&input_text, format) {
-            Some(t) => Alphabet::new(t).unwrap_or_else(|_| {
-                crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format)
-            }),
-            None => crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format),
-        }
+        None
     };
-    let (msas, full_msas) = parse_stockholm(&input_text).unwrap_or_else(|e| {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    });
+    let mut afp = msa::MsaFile::open(&args.msafile, informat, asserted)
+        .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e));
+    let file_abc = afp.alphabet().clone();
     let needs_model_map = args.modelrange.is_some() || mapping_mode;
     let inferred_abc = if needs_model_map && !args.hand {
-        if msas.is_empty() {
-            eprintln!("Error: no alignments found in {}", args.msafile.display());
-            std::process::exit(1);
-        }
         Some(file_abc.clone())
     } else {
         None
@@ -264,26 +266,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     } else {
         RelativeWeighting::PositionBased
     };
-    let coordinate_ranges = args
-        .alirange
-        .as_deref()
-        .or(args.modelrange.as_deref())
-        .or(args.model2ali.as_deref())
-        .or(args.ali2model.as_deref())
-        .map(parse_ranges)
-        .transpose();
-    let coordinate_ranges = coordinate_ranges.unwrap_or_else(|e| {
-        eprintln!("{e}");
-        std::process::exit(1);
-    });
 
     if mapping_mode {
         write_summary_report(&args, seed_was_requested, wid_was_requested).unwrap_or_else(|e| {
             eprintln!("Error writing summary output: {}", e);
             std::process::exit(1);
         });
-        for stockholm in &msas {
-            let alignment = &stockholm.msa;
+        {
+            let (alignment, _full) = read_one(&mut afp);
+            let alignment = &alignment;
             let model_to_ali = make_model_to_alignment_map(
                 alignment,
                 inferred_abc.as_ref(),
@@ -324,8 +315,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     });
 
-    for (stockholm, full) in msas.iter().zip(full_msas.iter()) {
-        let alignment = &stockholm.msa;
+    {
+        let (alignment, full) = read_one(&mut afp);
+        let (alignment, full) = (&alignment, &full);
         if let Some(ref mask) = args.modelmask {
             if mask.len() != alignment.alen {
                 eprintln!(
@@ -759,28 +751,26 @@ fn compute_output_weights(
     }
 }
 
-/// The whole input, from the file or stdin (`-`). C reads it through a
-/// rewindable buffer, guessing the alphabet before parsing.
-fn read_input_text(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    if path == std::path::Path::new("-") {
-        let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut bytes)?;
-        Ok(bytes)
-    } else {
-        std::fs::read(path)
+/// C: the esl_msafile_Read call in alimask.c: read the one alignment
+/// alimask masks, exiting as esl_msafile_ReadFailure does when it is
+/// malformed or missing. Returns it in the model the mask computations use
+/// and in the full-fidelity model the Stockholm writer uses.
+fn read_one(afp: &mut msa::MsaFile) -> (msa::Msa, msa::FullStockholm) {
+    let alignment = match afp.read() {
+        Ok(Some(m)) => m,
+        Ok(None) => crate::subcmd::exit_on_msa_error(afp.empty_error()),
+        Err(e) => crate::subcmd::exit_on_msa_error(e),
+    };
+    let full = match afp.format() {
+        msa::MsaFormat::Stockholm | msa::MsaFormat::Pfam => {
+            msa::read_stockholm_full_from_reader(BufReader::new(afp.last_record_text()))
+                .ok()
+                .and_then(|v| v.into_iter().next())
+        }
+        _ => None,
     }
-}
-
-/// Parse the input twice: into the simplified `StockholmMsa` model (used for
-/// the coordinate/weighting/masking math) and into the full-fidelity
-/// `FullStockholm` model (used to re-serialize the masked MSA byte-for-byte
-/// like C's `esl_msafile_Write`).
-fn parse_stockholm(
-    text: &[u8],
-) -> hmmer_pure_rs::errors::HmmerResult<(Vec<msa::StockholmMsa>, Vec<msa::FullStockholm>)> {
-    let preserved = msa::read_stockholm_preserved_from_reader(BufReader::new(text))?;
-    let full = msa::read_stockholm_full_from_reader(BufReader::new(text))?;
-    Ok((preserved, full))
+    .unwrap_or_else(|| msa::FullStockholm::from_msa(&alignment));
+    (alignment, full)
 }
 
 fn is_stockholm_format(format: &str) -> bool {

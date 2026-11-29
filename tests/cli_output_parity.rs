@@ -7924,7 +7924,8 @@ fn hmmbuild_builds_from_interleaved_phylip_informat() {
     let dir = tempfile::tempdir().unwrap();
     let phylip = dir.path().join("toy.phy");
     let hmm_out = dir.path().join("toy.hmm");
-    std::fs::write(&phylip, "2 6\ntoy1 GAA\ntoy2 GA-\nTTC\nTTC\n").unwrap();
+    // Strict PHYLIP: 10-character name fields (C rejects shorter ones).
+    std::fs::write(&phylip, "2 6\ntoy1      GAA\ntoy2      GA-\nTTC\nTTC\n").unwrap();
 
     let output = Command::new(hmmer())
         .args([
@@ -7956,7 +7957,8 @@ fn hmmbuild_builds_from_sequential_phylips_informat() {
     let dir = tempfile::tempdir().unwrap();
     let phylips = dir.path().join("toy.phys");
     let hmm_out = dir.path().join("toy.hmm");
-    std::fs::write(&phylips, "2 6\ntoy1 GAA\nTTC\ntoy2 GA-\nTTC\n").unwrap();
+    // Strict PHYLIP: 10-character name fields (C rejects shorter ones).
+    std::fs::write(&phylips, "2 6\ntoy1      GAA\nTTC\ntoy2      GA-\nTTC\n").unwrap();
 
     let output = Command::new(hmmer())
         .args([

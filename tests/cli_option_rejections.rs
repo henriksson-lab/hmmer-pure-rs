@@ -1898,7 +1898,9 @@ fn alimask_rejects_missing_or_unsupported_modes_before_io() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Must specify one of"));
+    assert!(stderr.contains(
+        "Must specify mask range with --modelrange, --alirange, --model2ali, or --ali2model"
+    ));
 
     let output = Command::new(hmmer())
         .args(["alimask", "--alirange", "1..3", "hmmer/testsuite/20aa.sto"])
@@ -2398,10 +2400,15 @@ fn hmmbuild_rejects_illegal_stockholm_alignment_symbols() {
         .output()
         .unwrap();
 
-    assert!(!output.status.success());
+    // C: esl_msafile_ReadFailure, eslEFORMAT (7). The model file was
+    // already opened, so it exists but is empty.
+    assert_eq!(output.status.code(), Some(7));
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Stockholm sequence s1 contains illegal symbol '#'"));
-    assert!(!hmm.exists());
+    assert!(
+        stderr.contains("Alignment input parse error:\n   invalid sequence character(s) on line\n")
+    );
+    assert!(stderr.contains("   at or near line 2\n"));
+    assert_eq!(std::fs::read(&hmm).map(|b| b.len()).unwrap_or(0), 0);
 }
 
 /// Easel accepts any unambiguous prefix of a long option and rejects an

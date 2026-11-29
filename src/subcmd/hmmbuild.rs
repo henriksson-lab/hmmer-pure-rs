@@ -1,11 +1,11 @@
 //! hmmbuild — build profile HMM(s) from multiple sequence alignment(s).
 
-use std::io::{BufReader, Read, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
 
-use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
+use hmmer_pure_rs::alphabet::AlphabetType;
 use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::builder;
 use hmmer_pure_rs::calibrate::CalibrationConfig;
@@ -438,44 +438,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     // C opens the file (guessing its alphabet unless one is asserted) before
     // reading any alignment.
-    let input_text = read_input_text(&args.msafile).unwrap_or_else(|e| {
-        eprintln!("Error reading MSA file: {}", e);
-        std::process::exit(1);
-    });
-    let format = msa_format(args.informat.as_deref());
-    let abc = if args.dna {
-        Alphabet::dna()
+    let asserted = if args.dna {
+        Some(AlphabetType::Dna)
     } else if args.rna {
-        Alphabet::rna()
+        Some(AlphabetType::Rna)
     } else if args.amino {
-        Alphabet::amino()
+        Some(AlphabetType::Amino)
     } else {
-        match msa::guess_alignment_file_alphabet(&input_text, format) {
-            Some(t) => Alphabet::new(t).unwrap_or_else(|_| {
-                crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format)
-            }),
-            None => crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format),
-        }
+        None
     };
-    let mut alignments =
-        parse_build_alignments(&input_text, &args.msafile, format).unwrap_or_else(|e| {
-            eprintln!("Error reading MSA file: {}", e);
-            std::process::exit(1);
-        });
-    if args.name.is_some() && alignments.len() > 1 {
-        eprintln!("Error: You can't use -n with an alignment database");
-        std::process::exit(1);
-    }
-    if alignments.is_empty() {
-        eprintln!("Error: no alignments found in {}", args.msafile.display());
-        std::process::exit(1);
-    }
-    for alignment in &alignments {
-        if let Err(e) = alignment.validate_digitizable(&abc) {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-    }
+    let mut afp = msa::MsaFile::open(
+        &args.msafile,
+        args.informat.as_deref().map(msa_format),
+        asserted,
+    )
+    .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e));
+    let abc = afp.alphabet().clone();
     let bg = Bg::new(&abc);
     let nucleotide_singlemx =
         args.singlemx && matches!(abc.abc_type, AlphabetType::Dna | AlphabetType::Rna);
@@ -907,7 +885,19 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     });
 
     let mut nnamed = 0usize;
-    for (idx, alignment) in alignments.iter_mut().enumerate() {
+    let mut idx = 0usize;
+    // C: hmmbuild.c serial_loop: read, name and build one alignment at a
+    // time, so a malformed later alignment fails after the earlier ones
+    // were built and reported.
+    while let Some(mut alignment) = afp
+        .read()
+        .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e))
+    {
+        let alignment = &mut alignment;
+        if let Err(e) = alignment.validate_digitizable(&abc) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
         if let Err(msg) = set_msa_name(
             alignment,
             idx + 1,
@@ -946,11 +936,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         });
 
         let rel_entropy = mean_match_relative_entropy(&hmm, &bg);
-        let description = hmm.desc.as_deref().unwrap_or("");
-        // hmmbuild.c:1291-1311 prints msa->name here, not hmm->name. The two
-        // differ under --singlemx, where p7_SingleBuilder names the model after
-        // the sequence (seqmodel.c:88) while the table still shows the
-        // alignment's name (set by set_msa_name, including -n).
+        let description = alignment.desc.as_deref().unwrap_or(""); // C prints msa->desc
+                                                                   // hmmbuild.c:1291-1311 prints msa->name here, not hmm->name. The two
+                                                                   // differ under --singlemx, where p7_SingleBuilder names the model after
+                                                                   // the sequence (seqmodel.c:88) while the table still shows the
+                                                                   // alignment's name (set by set_msa_name, including -n).
         let table_name: &str = &alignment.name;
         if abc.abc_type == AlphabetType::Amino {
             writeln!(
@@ -987,68 +977,36 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             eprintln!("Error writing HMM: {}", e);
             std::process::exit(1);
         });
+        idx += 1;
     }
     writeln!(summary).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     std::process::ExitCode::SUCCESS
 }
 
-/// The whole alignment input, from the file or stdin (`-`). C reads it
-/// through a rewindable buffer, guessing the alphabet before parsing.
-fn read_input_text(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    if path == std::path::Path::new("-") {
-        let mut bytes = Vec::new();
-        std::io::stdin().lock().read_to_end(&mut bytes)?;
-        Ok(bytes)
+/// The alignment format named by `--informat` (C: esl_msafile_EncodeFormat,
+/// plus this port's aliases).
+fn msa_format(f: &str) -> msa::MsaFormat {
+    if is_a2m_msa_format(f) {
+        msa::MsaFormat::A2m
+    } else if is_afa_msa_format(f) {
+        msa::MsaFormat::Afa
+    } else if is_psiblast_msa_format(f) {
+        msa::MsaFormat::Psiblast
+    } else if f.eq_ignore_ascii_case("clustallike") {
+        msa::MsaFormat::ClustalLike
+    } else if is_clustal_msa_format(f) {
+        msa::MsaFormat::Clustal
+    } else if is_selex_msa_format(f) {
+        msa::MsaFormat::Selex
+    } else if is_phylip_msa_format(f) {
+        msa::MsaFormat::Phylip
+    } else if is_phylips_msa_format(f) {
+        msa::MsaFormat::Phylips
+    } else if f.eq_ignore_ascii_case("pfam") {
+        msa::MsaFormat::Pfam
     } else {
-        std::fs::read(path)
-    }
-}
-
-/// The alignments in `text`, read from `path` in `format`.
-fn parse_build_alignments(
-    text: &[u8],
-    path: &std::path::Path,
-    format: msa::MsaFormat,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<msa::Msa>> {
-    let name = if path == std::path::Path::new("-") {
-        "alignment".to_string()
-    } else {
-        msa::alignment_name_from_path(path)
-    };
-    // Easel's A2M reader sets an implied RF line (x for consensus columns,
-    // . for inserts; esl_msafile_a2m.c:522-528), but C hmmbuild only consults
-    // RF under --hand; the RF line is carried into the model either way.
-    let mut reader = text;
-    Ok(match format {
-        msa::MsaFormat::A2m => msa::read_a2m_from_reader(&mut reader, name)?,
-        msa::MsaFormat::Afa => msa::read_afa_from_reader(&mut reader, name)?,
-        msa::MsaFormat::Psiblast => msa::read_psiblast_from_reader(&mut reader, name)?,
-        msa::MsaFormat::Clustal => msa::read_clustal_from_reader(&mut reader, name)?,
-        msa::MsaFormat::ClustalLike => msa::read_clustal_like_from_reader(&mut reader, name)?,
-        msa::MsaFormat::Selex => msa::read_selex_from_reader(&mut reader, name)?,
-        msa::MsaFormat::Phylip => msa::read_phylip_from_reader(&mut reader, name)?,
-        msa::MsaFormat::Phylips => msa::read_phylips_from_reader(&mut reader, name)?,
-        _ => msa::read_stockholm_preserved_from_reader(BufReader::new(reader))?
-            .into_iter()
-            .map(|record| record.msa)
-            .collect(),
-    })
-}
-
-/// The alignment format named by `--informat` (Stockholm without one).
-fn msa_format(format: Option<&str>) -> msa::MsaFormat {
-    match format {
-        Some(f) if is_a2m_msa_format(f) => msa::MsaFormat::A2m,
-        Some(f) if is_afa_msa_format(f) => msa::MsaFormat::Afa,
-        Some(f) if is_psiblast_msa_format(f) => msa::MsaFormat::Psiblast,
-        Some(f) if f.eq_ignore_ascii_case("clustallike") => msa::MsaFormat::ClustalLike,
-        Some(f) if is_clustal_msa_format(f) => msa::MsaFormat::Clustal,
-        Some(f) if is_selex_msa_format(f) => msa::MsaFormat::Selex,
-        Some(f) if is_phylip_msa_format(f) => msa::MsaFormat::Phylip,
-        Some(f) if is_phylips_msa_format(f) => msa::MsaFormat::Phylips,
-        Some(f) if f.eq_ignore_ascii_case("pfam") => msa::MsaFormat::Pfam,
-        _ => msa::MsaFormat::Stockholm,
+        msa::MsaFormat::Stockholm
     }
 }
 

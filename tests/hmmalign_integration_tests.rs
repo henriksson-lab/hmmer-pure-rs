@@ -518,7 +518,11 @@ fn hmmalign_mapali_legacy_20aa_rejects_checksum_mismatch() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "--mapali MSA isn't same as the one HMM came from (checksum mismatch)\n"
+        // C names the file: esl_fatal("--mapali MSA %s isn't same ...", msafile).
+        format!(
+            "--mapali MSA {} isn't same as the one HMM came from (checksum mismatch)\n",
+            msafile.display()
+        )
     );
 }
 
@@ -547,7 +551,11 @@ fn hmmalign_mapali_legacy_20aa_a2m_rejects_checksum_mismatch() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "--mapali MSA isn't same as the one HMM came from (checksum mismatch)\n"
+        // C names the file: esl_fatal("--mapali MSA %s isn't same ...", msafile).
+        format!(
+            "--mapali MSA {} isn't same as the one HMM came from (checksum mismatch)\n",
+            msafile.display()
+        )
     );
 }
 
@@ -840,7 +848,11 @@ fn hmmalign_mapali_legacy_caudal_act_rejects_checksum_mismatch() {
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
     assert_eq!(
         String::from_utf8(output.stderr).unwrap(),
-        "--mapali MSA isn't same as the one HMM came from (checksum mismatch)\n"
+        // C names the file: esl_fatal("--mapali MSA %s isn't same ...", msafile).
+        format!(
+            "--mapali MSA {} isn't same as the one HMM came from (checksum mismatch)\n",
+            msafile.display()
+        )
     );
 }
 

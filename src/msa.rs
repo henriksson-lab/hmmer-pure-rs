@@ -9,6 +9,9 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
+mod msafile;
+pub use msafile::{MsaFile, MsaFileError, MsaFileErrorKind};
+
 const MAX_TEXT_MSA_BYTES: usize = 512 * 1024 * 1024;
 
 fn read_text_msa_to_string<R: Read>(reader: &mut R) -> HmmerResult<String> {
@@ -2401,6 +2404,43 @@ pub struct FullStockholm {
 }
 
 impl FullStockholm {
+    /// C: none (Rust-only)
+    ///
+    /// The full-fidelity model of an alignment read from another format,
+    /// holding what [`Msa`] carries, so it can be written as Stockholm.
+    pub fn from_msa(msa: &Msa) -> FullStockholm {
+        let opt = |s: &String| (!s.is_empty()).then(|| s.clone());
+        let cut = |c: Option<[f32; 2]>| c.map(|[a, b]| (a, Some(b)));
+        FullStockholm {
+            name: (!msa.name.is_empty()).then(|| msa.name.clone()),
+            acc: msa.acc.clone(),
+            desc: msa.desc.clone(),
+            au: msa.author.clone(),
+            ga: cut(msa.cutoffs.ga),
+            tc: cut(msa.cutoffs.tc),
+            nc: cut(msa.cutoffs.nc),
+            sqname: msa.sqname.clone(),
+            aseq: msa.aseq.clone(),
+            has_wgts: msa.weights.is_some(),
+            wgt: msa
+                .weights
+                .clone()
+                .unwrap_or_else(|| vec![1.0; msa.sqname.len()]),
+            sqacc: msa.sqacc.iter().map(opt).collect(),
+            sqdesc: msa.sqdesc.iter().map(opt).collect(),
+            ss: vec![None; msa.sqname.len()],
+            sa: vec![None; msa.sqname.len()],
+            pp: msa.pp.clone(),
+            ss_cons: msa.ss_cons.clone(),
+            sa_cons: msa.sa_cons.clone(),
+            pp_cons: msa.pp_cons.clone(),
+            rf: msa.rf.clone(),
+            mm: msa.mm.clone(),
+            alen: msa.alen,
+            ..FullStockholm::default()
+        }
+    }
+
     fn seqidx(&mut self, name: &str) -> usize {
         if let Some(i) = self.sqname.iter().position(|n| n == name) {
             return i;
@@ -2590,6 +2630,9 @@ fn parse_full_gf(msa: &mut FullStockholm, body: &str) -> HmmerResult<()> {
         "DE" => msa.desc = Some(value.to_string()),
         "AU" => msa.au = Some(value.to_string()),
         "GA" => msa.ga = Some(parse_cutoffs(value)?),
+        // C ignores an NC of "undefined" (an Rfam 10 workaround); with NC1
+        // unset the NC line is not written back.
+        "NC" if split_tok(value).0 == "undefined" => {}
         "NC" => msa.nc = Some(parse_cutoffs(value)?),
         "TC" => msa.tc = Some(parse_cutoffs(value)?),
         _ => msa.gf.push((tag.to_string(), value.to_string())),
@@ -2970,7 +3013,7 @@ pub fn write_stockholm_full(
         let gslen = tag.len();
         for (i, v) in vals.iter().enumerate() {
             if let Some(v) = v {
-                for tok in v.split('\n') {
+                for tok in v.split('\n').filter(|t| !t.is_empty()) {
                     write!(out, "#=GS ")?;
                     write_name(out, i, maxname)?;
                     writeln!(out, " {} {}", pad_right(tag, gslen), tok)?;
@@ -4057,6 +4100,23 @@ impl MsaFormat {
             _ => return None,
         })
     }
+
+    /// The format's name in messages, e.g. `"aligned FASTA"`
+    /// (C: esl_msafile_DecodeFormat).
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Stockholm => "Stockholm",
+            Self::Pfam => "Pfam",
+            Self::A2m => "UCSC A2M",
+            Self::Psiblast => "PSI-BLAST",
+            Self::Selex => "SELEX",
+            Self::Afa => "aligned FASTA",
+            Self::Clustal => "Clustal",
+            Self::ClustalLike => "Clustal-like",
+            Self::Phylip => "PHYLIP (interleaved)",
+            Self::Phylips => "PHYLIP (sequential)",
+        }
+    }
 }
 
 /// C: esl_msafile_GuessAlphabet (hmmer/easel/esl_msafile.c), dispatching to
@@ -4071,6 +4131,16 @@ impl MsaFormat {
 /// the first confident guess; otherwise it guesses from all of them.
 /// `None` means the alphabet cannot be guessed.
 pub fn guess_alignment_file_alphabet(text: &[u8], format: MsaFormat) -> Option<AlphabetType> {
+    guess_alignment_file_alphabet_namewidth(text, format, 10)
+}
+
+/// C: esl_msafile_GuessAlphabet (hmmer/easel/esl_msafile.c), with the
+/// PHYLIP name width that format guessing found (C: `afp->fmtd.namewidth`).
+pub(crate) fn guess_alignment_file_alphabet_namewidth(
+    text: &[u8],
+    format: MsaFormat,
+    phylip_namewidth: usize,
+) -> Option<AlphabetType> {
     let mut lines = text
         .split(|&c| c == b'\n')
         .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
@@ -4092,8 +4162,6 @@ pub fn guess_alignment_file_alphabet(text: &[u8], format: MsaFormat) -> Option<A
         // " <nseq> <alen>" header; with none, there is no alignment data.
         lines.by_ref().find(|l| !is_blank(l))?;
     }
-    // C: fmtd.namewidth, 0 (strict PHYLIP, 10) unless format detection set it.
-    const PHYLIP_NAMEWIDTH: usize = 10;
     let thresholds = [500usize, 5_000, 50_000];
     let mut step = 0;
     let mut ct = [0i64; 26];
@@ -4120,10 +4188,10 @@ pub fn guess_alignment_file_alphabet(text: &[u8], format: MsaFormat) -> Option<A
                 trimmed
             }
             MsaFormat::Phylip | MsaFormat::Phylips => {
-                if is_blank(line) || line.len() < PHYLIP_NAMEWIDTH {
+                if is_blank(line) || line.len() < phylip_namewidth {
                     continue;
                 }
-                &line[PHYLIP_NAMEWIDTH..]
+                &line[phylip_namewidth..]
             }
         };
         for &c in seq {

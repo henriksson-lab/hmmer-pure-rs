@@ -1304,7 +1304,7 @@ pub fn build_hmm_from_msa_with_prior_and_max_insert(
         hmm.flags |= P7H_ACC;
     }
     if let Some(ref desc) = msa.desc {
-        hmm.desc = Some(desc.clone());
+        hmm.desc = Some(desc.trim_end().to_string()); // p7_hmm_SetDescription chops
         hmm.flags |= P7H_DESC;
     }
     hmm.nseq = nseq as i32;

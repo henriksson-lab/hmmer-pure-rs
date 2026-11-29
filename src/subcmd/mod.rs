@@ -111,35 +111,27 @@ pub(crate) fn table_tail(
     }
 }
 
-/// C: esl_msafile_DecodeFormat (hmmer/easel/esl_msafile.c)
-pub(crate) fn decode_msa_format(format: hmmer_pure_rs::msa::MsaFormat) -> &'static str {
-    use hmmer_pure_rs::msa::MsaFormat;
-    match format {
-        MsaFormat::Stockholm => "Stockholm",
-        MsaFormat::Pfam => "Pfam",
-        MsaFormat::A2m => "UCSC A2M",
-        MsaFormat::Psiblast => "PSI-BLAST",
-        MsaFormat::Selex => "SELEX",
-        MsaFormat::Afa => "aligned FASTA",
-        MsaFormat::Clustal => "Clustal",
-        MsaFormat::ClustalLike => "Clustal-like",
-        MsaFormat::Phylip => "PHYLIP (interleaved)",
-        MsaFormat::Phylips => "PHYLIP (sequential)",
-    }
+/// C: esl_msafile_OpenFailure, esl_msafile_ReadFailure
+/// (hmmer/easel/esl_msafile.c)
+///
+/// Report a failure to open or read an alignment file as C does and exit
+/// with Easel's status: 6 (file not found), 25 (format not guessed), 26
+/// (alphabet not guessed), 7 (parse error) or 3 (no alignment).
+pub(crate) fn exit_msafile_error(e: &hmmer_pure_rs::msa::MsaFileError) -> ! {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    eprint!("{}", e.report());
+    std::process::exit(e.exit_status())
 }
 
-/// C: esl_msafile_OpenFailure for eslENOALPHABET (hmmer/easel/esl_msafile.c):
-/// the alignment file's alphabet could not be guessed. Exits with Easel's
-/// status code 26.
-pub(crate) fn exit_alphabet_guess_failure(
-    file: &std::path::Path,
-    format: hmmer_pure_rs::msa::MsaFormat,
-) -> ! {
-    eprintln!("Alignment input open failed.");
-    eprintln!("   couldn't guess alphabet (maybe try --dna/--rna/--amino if available)");
-    eprintln!("   while reading file {}", file.display());
-    eprintln!("   while parsing for {} format", decode_msa_format(format));
-    std::process::exit(26)
+/// Report an error from opening or reading an alignment file: an
+/// [`HmmerError::MsaFile`](hmmer_pure_rs::errors::HmmerError::MsaFile) as C
+/// does ([`exit_msafile_error`]), anything else as [`exit_on_error`] does.
+pub(crate) fn exit_on_msa_error(e: hmmer_pure_rs::errors::HmmerError) -> ! {
+    match e {
+        hmmer_pure_rs::errors::HmmerError::MsaFile(m) => exit_msafile_error(&m),
+        other => exit_on_error(other),
+    }
 }
 
 /// An option as given on the command line.

@@ -93,6 +93,11 @@ pub enum HmmerError {
     #[error("Unsupported: {0}")]
     Unsupported(String),
 
+    /// An alignment file could not be opened or read: Easel's message, the
+    /// file, the format and the line (see [`crate::msa::MsaFile`]).
+    #[error("{0}")]
+    MsaFile(Box<crate::msa::MsaFileError>),
+
     /// An internal invariant was violated. This indicates a bug in the
     /// library and is reported instead of panicking.
     #[error("Internal error (please report): {0}")]

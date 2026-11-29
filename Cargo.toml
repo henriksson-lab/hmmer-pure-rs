@@ -145,6 +145,10 @@ name = "nhmmscan_api"
 required-features = ["cli"]
 
 [[test]]
+name = "msafile_parity"
+required-features = ["cli"]
+
+[[test]]
 name = "pfam_equivalence_tests"
 required-features = ["cli"]
 
