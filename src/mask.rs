@@ -95,6 +95,8 @@ pub fn model_columns(
     Ok(columns)
 }
 
+/// C: none (Rust-only)
+///
 /// Translate 1-based inclusive model ranges into alignment ranges
 /// (`alimask --modelrange`), using `columns` from [`model_columns`].
 pub fn model_ranges_to_alignment(
@@ -121,6 +123,8 @@ pub fn model_ranges_to_alignment(
         .collect()
 }
 
+/// C: none (Rust-only)
+///
 /// The model states whose columns fall in the 1-based inclusive alignment
 /// range (`alimask --ali2model`): `Some(((first column, last column),
 /// (first state, last state)))`, or `None` when no state maps there.

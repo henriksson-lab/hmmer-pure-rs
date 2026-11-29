@@ -51,6 +51,8 @@ pub struct Emitter<'h> {
 }
 
 impl<'h> Emitter<'h> {
+    /// C: none (Rust-only)
+    ///
     /// Prepare to sample from `hmm`.
     pub fn new(hmm: &'h Hmm, source: EmitSource) -> HmmerResult<Self> {
         if hmm.abc_type == AlphabetType::Unknown {
@@ -79,11 +81,15 @@ impl<'h> Emitter<'h> {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The alphabet of emitted sequences.
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: p7_CoreEmit / p7_ProfileEmit (hmmer/src/emit.c), per EmitSource
+    ///
     /// Sample one sequence (digital, unnamed).
     pub fn emit(&self, rng: &mut MersenneTwister) -> HmmerResult<Sequence> {
         let (sq, _) = match &self.profile {

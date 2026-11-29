@@ -59,6 +59,8 @@ impl Default for SearchOptions {
 }
 
 impl SearchOptions {
+    /// C: none (Rust-only)
+    ///
     /// `phmmer` defaults (the same pipeline defaults as `hmmsearch`).
     pub fn phmmer() -> Self {
         Self {
@@ -67,6 +69,8 @@ impl SearchOptions {
         }
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> HmmerResult<()> {
         self.pipeline.validate()?;
@@ -152,11 +156,15 @@ pub struct Searcher {
 }
 
 impl Searcher {
+    /// C: none (Rust-only)
+    ///
     /// Prepare a search with `hmmsearch` defaults.
     pub fn new(hmm: &Hmm) -> HmmerResult<Self> {
         Self::with_options(hmm, SearchOptions::default())
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Prepare a search with explicit options.
     ///
     /// The model must be calibrated (it carries E-value parameters, as models
@@ -171,6 +179,8 @@ impl Searcher {
         Self::prepare(hmm.clone(), QueryInfo::from_hmm(hmm), options, true)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Prepare a search with a protein sequence as the query, as `phmmer`
     /// does: `models` builds and calibrates a model from `query`, which is
     /// then searched like any other. Reports name the query sequence.
@@ -280,6 +290,8 @@ impl Searcher {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Alphabet used to digitize every target for this query.
     ///
     /// Digital [`Sequence`] values do not retain their source alphabet. Use
@@ -289,11 +301,15 @@ impl Searcher {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The query model (for a sequence query, the model built from it).
     pub fn hmm(&self) -> &Hmm {
         &self.hmm
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Search borrowed targets, returning sorted hits with final thresholds.
     ///
     /// Each target is validated as in [`SearchSession::add`]. An error
@@ -309,6 +325,8 @@ impl Searcher {
         session.finish()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Begin an independent streaming search.
     ///
     /// Only one session can borrow a searcher at a time. Call
@@ -439,17 +457,23 @@ pub struct ShardHits<S> {
 }
 
 impl<S> ShardHits<S> {
+    /// C: none (Rust-only)
+    ///
     /// The hits, in database order; `seqidx` is the target's (search) or
     /// model's (scan) position.
     pub fn hits(&self) -> &TopHits {
         &self.hits
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Take the hits.
     pub fn into_hits(self) -> TopHits {
         self.hits
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The shard's counts.
     pub fn stats(&self) -> &S {
         &self.stats
@@ -479,11 +503,15 @@ pub struct SearchSession<'s> {
 }
 
 impl SearchSession<'_> {
+    /// C: none (Rust-only)
+    ///
     /// Alphabet required by targets added to this session.
     pub fn alphabet(&self) -> &Alphabet {
         self.searcher.alphabet()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Validate and score (or buffer) one complete target.
     ///
     /// Requires `n` residues at `dsq[1..=n]` and boundary sentinels, with no
@@ -676,6 +704,8 @@ impl std::fmt::Debug for SearchResults {
 }
 
 impl SearchResults {
+    /// C: none (Rust-only)
+    ///
     /// Ranked sequences passing the final reporting thresholds.
     pub fn reported_hits(&self) -> impl Iterator<Item = &Hit> {
         self.hits
@@ -684,6 +714,8 @@ impl SearchResults {
             .filter(|h| h.flags & P7_IS_REPORTED != 0)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Ranked sequences passing the final inclusion and reporting thresholds.
     pub fn included_hits(&self) -> impl Iterator<Item = &Hit> {
         self.hits
@@ -692,6 +724,8 @@ impl SearchResults {
             .filter(|h| h.flags & P7_IS_INCLUDED != 0)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Borrow the complete candidate collection, including unreported hits.
     pub fn top_hits(&self) -> &TopHits {
         &self.hits
@@ -706,42 +740,58 @@ impl SearchResults {
         self.hit_status = on;
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Consume the results to recover the underlying hit collection.
     /// Retain the search-space sizes separately if computing E-values later.
     pub fn into_top_hits(self) -> TopHits {
         self.hits
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Final sequence E-value for a hit from these results (`Z * P`).
     pub fn sequence_evalue(&self, hit: &Hit) -> f64 {
         self.database_size * c_exp_f64(hit.lnp)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Conditional domain E-value (`domZ * P`) for a domain from these results.
     pub fn conditional_domain_evalue(&self, domain: &Domain) -> f64 {
         self.domain_database_size * c_exp_f64(domain.lnp)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Independent domain E-value (`Z * P`) for a domain from these results.
     pub fn independent_domain_evalue(&self, domain: &Domain) -> f64 {
         self.database_size * c_exp_f64(domain.lnp)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Effective sequence count used for final E-values.
     pub fn database_size(&self) -> f64 {
         self.database_size
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Effective conditional-domain search space used for final E-values.
     pub fn domain_database_size(&self) -> f64 {
         self.domain_database_size
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Target, residue, and filter counts for this search only.
     pub fn stats(&self) -> &SearchStats {
         &self.stats
     }
 
+    /// C: p7_tophits_Targets and p7_tophits_Domains (hmmer/src/p7_tophits.c), between the query header and `//`
+    ///
     /// Write this query's complete `hmmsearch` text report: the `Query:`
     /// header, the hit and domain tables with alignments, the pipeline
     /// statistics, and the closing `//`. The program banner and option
@@ -827,6 +877,8 @@ impl SearchResults {
         }
     }
 
+    /// C: p7_tophits_TabularTargets (hmmer/src/p7_tophits.c)
+    ///
     /// Write the per-sequence table (`--tblout`) rows for this query, with
     /// the column headings when `header` is true (the CLI writes them before
     /// the first query only). End the file with [`report::write_table_footer`].
@@ -835,6 +887,8 @@ impl SearchResults {
         report::write_tblout(out, name, acc, &self.hits, self.database_size, header)
     }
 
+    /// C: p7_tophits_TabularDomains (hmmer/src/p7_tophits.c)
+    ///
     /// Write the per-domain table (`--domtblout`) rows for this query; see
     /// [`Self::write_tblout`] for `header`.
     pub fn write_domtblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
@@ -851,6 +905,8 @@ impl SearchResults {
         )
     }
 
+    /// C: p7_tophits_TabularXfam (hmmer/src/p7_tophits.c)
+    ///
     /// Write the Pfam-style table (`--pfamtblout`) for this query.
     pub fn write_pfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
         let (name, acc) = self.query.table_name_acc();

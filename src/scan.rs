@@ -60,11 +60,15 @@ pub struct Scanner {
 }
 
 impl Scanner {
+    /// C: none (Rust-only)
+    ///
     /// Prepare a scan with `hmmscan` defaults.
     pub fn new(db: HmmDatabase) -> HmmerResult<Self> {
         Self::with_options(db, ScanOptions::default())
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Prepare a scan with explicit options.
     ///
     /// Errors: invalid options ([`HmmerError::InvalidArg`]), an empty
@@ -112,16 +116,22 @@ impl Scanner {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Alphabet query sequences must be digitized with.
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The database being scanned.
     pub fn database(&self) -> &HmmDatabase {
         &self.db
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Give the database back.
     pub fn into_database(self) -> HmmDatabase {
         self.db
@@ -412,6 +422,8 @@ impl std::fmt::Debug for ScanResults {
 }
 
 impl ScanResults {
+    /// C: none (Rust-only)
+    ///
     /// Ranked models passing the final reporting thresholds.
     pub fn reported_hits(&self) -> impl Iterator<Item = &Hit> {
         self.hits
@@ -420,6 +432,8 @@ impl ScanResults {
             .filter(|h| h.flags & P7_IS_REPORTED != 0)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Ranked models passing the final inclusion thresholds.
     pub fn included_hits(&self) -> impl Iterator<Item = &Hit> {
         self.hits
@@ -428,40 +442,55 @@ impl ScanResults {
             .filter(|h| h.flags & P7_IS_INCLUDED != 0)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Every candidate, including unreported ones.
     pub fn top_hits(&self) -> &TopHits {
         &self.hits
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Full-sequence E-value of a hit (`Z * P`).
     pub fn evalue(&self, hit: &Hit) -> f64 {
         self.database_size * c_exp_f64(hit.lnp)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Conditional domain E-value (`domZ * P`).
     pub fn conditional_domain_evalue(&self, domain: &Domain) -> f64 {
         self.domain_database_size * c_exp_f64(domain.lnp)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Independent domain E-value (`Z * P`).
     pub fn independent_domain_evalue(&self, domain: &Domain) -> f64 {
         self.database_size * c_exp_f64(domain.lnp)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Effective number of models for E-values.
     pub fn database_size(&self) -> f64 {
         self.database_size
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Effective domain search space.
     pub fn domain_database_size(&self) -> f64 {
         self.domain_database_size
     }
 
+    /// C: none (Rust-only)
     pub fn stats(&self) -> &ScanStats {
         &self.stats
     }
 
+    /// C: p7_tophits_Targets and p7_tophits_Domains (hmmer/src/p7_tophits.c), between the query header and `//`
+    ///
     /// Write this query's complete `hmmscan` text report: the `Query:`
     /// header, the model and domain tables with alignments, the pipeline
     /// statistics and the closing `//`.
@@ -539,6 +568,8 @@ impl ScanResults {
         )
     }
 
+    /// C: p7_tophits_TabularTargets (hmmer/src/p7_tophits.c)
+    ///
     /// Write the per-model table (`--tblout`) rows for this query, with
     /// column headings when `header` is true (the CLI writes them before the
     /// first query only). End the file with [`report::write_table_footer`].
@@ -553,6 +584,8 @@ impl ScanResults {
         )
     }
 
+    /// C: p7_tophits_TabularDomains (hmmer/src/p7_tophits.c)
+    ///
     /// Write the per-domain table (`--domtblout`) rows; see
     /// [`Self::write_tblout`] for `header`.
     pub fn write_domtblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
@@ -568,6 +601,8 @@ impl ScanResults {
         )
     }
 
+    /// C: p7_tophits_TabularXfam (hmmer/src/p7_tophits.c)
+    ///
     /// Write the Pfam-style table (`--pfamtblout`).
     pub fn write_pfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
         report::write_pfamtblout_with_pipeline(
@@ -626,11 +661,15 @@ pub struct NucleotideScanner {
 }
 
 impl NucleotideScanner {
+    /// C: none (Rust-only)
+    ///
     /// Prepare a scan with `nhmmscan` defaults.
     pub fn new(db: HmmDatabase) -> HmmerResult<Self> {
         Self::with_options(db, NucleotideScanOptions::default())
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Prepare a scan with explicit options.
     ///
     /// Errors as [`Scanner::with_options`], plus a protein database
@@ -708,16 +747,22 @@ impl NucleotideScanner {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Alphabet query sequences must be digitized with.
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The database being scanned.
     pub fn database(&self) -> &HmmDatabase {
         &self.db
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Give the database back.
     pub fn into_database(self) -> HmmDatabase {
         self.db
@@ -902,7 +947,7 @@ impl NucleotideScanner {
 
 /// The model hits on one query sequence, and the writers for nhmmscan's
 /// reports. E-values already include the search space (number of models
-/// and query length), so [`Self::evalue`] is `exp(lnP)`.
+/// and query length), so a hit's E-value is `exp(lnP)`.
 pub struct NucleotideScanResults {
     hits: TopHits,
     stats: ScanStats,
@@ -921,6 +966,8 @@ impl std::fmt::Debug for NucleotideScanResults {
 }
 
 impl NucleotideScanResults {
+    /// C: none (Rust-only)
+    ///
     /// Hits (one aligned region of one model each) passing the reporting
     /// threshold, best first. Coordinates are on the query's forward strand;
     /// minus-strand hits have start > end.
@@ -932,6 +979,8 @@ impl NucleotideScanResults {
             .filter_map(crate::nucleotide_search::NucleotideHit::from_hit)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Hits passing the inclusion threshold, best first.
     pub fn included_hits(&self) -> impl Iterator<Item = crate::NucleotideHit<'_>> {
         self.hits
@@ -941,14 +990,18 @@ impl NucleotideScanResults {
             .filter_map(crate::nucleotide_search::NucleotideHit::from_hit)
     }
 
+    /// C: none (Rust-only)
     pub fn top_hits(&self) -> &TopHits {
         &self.hits
     }
 
+    /// C: none (Rust-only)
     pub fn stats(&self) -> &ScanStats {
         &self.stats
     }
 
+    /// C: p7_tophits_Targets and p7_tophits_Domains (hmmer/src/p7_tophits.c), between the query header and `//`
+    ///
     /// Write this query's complete `nhmmscan` text report: the `Query:`
     /// line, hits with alignments, the pipeline statistics and `//`.
     pub fn write_report<W: Write + ?Sized>(
@@ -1009,6 +1062,8 @@ impl NucleotideScanResults {
         )
     }
 
+    /// C: p7_tophits_TabularTargets (hmmer/src/p7_tophits.c)
+    ///
     /// Write the hit table (`--tblout`) rows, with column headings when
     /// `header` is true. End the file with [`report::write_table_footer`].
     pub fn write_tblout<W: Write>(&self, out: &mut W, header: bool) -> io::Result<()> {
@@ -1024,6 +1079,8 @@ impl NucleotideScanResults {
         )
     }
 
+    /// C: p7_tophits_TabularXfam (hmmer/src/p7_tophits.c), nhmmer form
+    ///
     /// Write the Dfam-format hit table (`--dfamtblout`).
     pub fn write_dfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
         report::write_nhmmer_dfamtblout(out, &self.query.name, None, "modlen", &self.hits, 1.0)

@@ -182,6 +182,8 @@ impl Default for NucleotideSearchOptions {
 }
 
 impl NucleotideSearchOptions {
+    /// C: none (Rust-only)
+    ///
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> HmmerResult<()> {
         self.pipeline.validate()?;
@@ -236,6 +238,8 @@ pub struct FmDatabase {
 }
 
 impl FmDatabase {
+    /// C: none (Rust-only)
+    ///
     /// Open a database file. Large files are memory-mapped.
     pub fn open(path: &Path) -> HmmerResult<Self> {
         crate::fm_search::read_makehmmerdb_target_database(path, &Alphabet::dna())
@@ -243,6 +247,8 @@ impl FmDatabase {
             .map_err(HmmerError::Format)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Parse a database from memory (the bytes `makehmmerdb` writes).
     pub fn from_bytes(bytes: &[u8]) -> HmmerResult<Self> {
         crate::fm_search::parse_makehmmerdb_target_database(bytes, &Alphabet::dna(), None)
@@ -250,6 +256,8 @@ impl FmDatabase {
             .map_err(HmmerError::Format)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Whether a file starting with `prefix` (its first 8 bytes or more)
     /// looks like a `makehmmerdb` database: the `HMMERDB` container or C's
     /// raw stream. nhmmer uses the same test to pick the target type.
@@ -258,11 +266,15 @@ impl FmDatabase {
             || crate::fm_search::is_likely_raw_makehmmerdb_c_stream(prefix)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Number of target sequences.
     pub fn sequence_count(&self) -> usize {
         self.db.sequences.len()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Total residues of all targets (one strand).
     pub fn residues(&self) -> u64 {
         self.db.sequences.iter().map(|s| s.n as u64).sum()
@@ -290,6 +302,8 @@ pub struct NucleotideSearcher {
 }
 
 impl NucleotideSearcher {
+    /// C: none (Rust-only)
+    ///
     /// Prepare a search with `nhmmer` defaults.
     ///
     /// The model must be a calibrated DNA or RNA HMM. Protein models are
@@ -298,6 +312,8 @@ impl NucleotideSearcher {
         Self::with_options(hmm, NucleotideSearchOptions::default())
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Prepare a search with explicit options.
     ///
     /// Errors: invalid options ([`HmmerError::InvalidArg`]), a protein model
@@ -394,16 +410,22 @@ impl NucleotideSearcher {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Alphabet used to digitize every target for this query.
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Window length (residues) used for windowing and E-values.
     pub fn window_length(&self) -> i32 {
         self.hmm.max_length
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The query model with its window length (`MAXL`) set, as
     /// `nhmmer --hmmout` saves it.
     pub fn hmm(&self) -> &Hmm {
@@ -437,6 +459,8 @@ impl NucleotideSearcher {
         }
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Search a slice of targets and return final results.
     pub fn search<'t>(
         &self,
@@ -449,6 +473,8 @@ impl NucleotideSearcher {
         session.finish()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Begin a streaming search. Add targets, then call
     /// [`NucleotideSearchSession::finish`].
     pub fn begin_search(&self) -> NucleotideSearchSession<'_> {
@@ -759,11 +785,15 @@ pub struct NucleotideSearchSession<'s> {
 }
 
 impl NucleotideSearchSession<'_> {
+    /// C: none (Rust-only)
+    ///
     /// Alphabet required by targets added to this session.
     pub fn alphabet(&self) -> &Alphabet {
         self.searcher.alphabet()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Validate one complete target and queue it for searching.
     ///
     /// Invalid targets are rejected immediately and leave the session
@@ -806,6 +836,8 @@ impl NucleotideSearchSession<'_> {
         Ok(())
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Search any queued targets, compute E-values, remove duplicate hits
     /// from overlapping windows, apply thresholds, and sort.
     pub fn finish(mut self) -> HmmerResult<NucleotideSearchResults> {
@@ -869,6 +901,8 @@ impl std::fmt::Debug for NucleotideSearchResults {
 }
 
 impl NucleotideSearchResults {
+    /// C: none (Rust-only)
+    ///
     /// Hits passing the reporting threshold, best first.
     pub fn reported_hits(&self) -> impl Iterator<Item = NucleotideHit<'_>> {
         self.hits
@@ -878,6 +912,8 @@ impl NucleotideSearchResults {
             .filter_map(NucleotideHit::new)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Hits passing the inclusion threshold, best first.
     pub fn included_hits(&self) -> impl Iterator<Item = NucleotideHit<'_>> {
         self.hits
@@ -887,21 +923,28 @@ impl NucleotideSearchResults {
             .filter_map(NucleotideHit::new)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Residues searched, over all searched strands (the statistics'
     /// "residues searched"; E-values use this unless a database size is set).
     pub fn residues_searched(&self) -> f64 {
         self.residues_searched
     }
 
+    /// C: none (Rust-only)
     pub fn stats(&self) -> NucleotideSearchStats {
         self.stats
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The underlying hit list, for callers that need every field.
     pub fn top_hits(&self) -> &TopHits {
         &self.hits
     }
 
+    /// C: p7_tophits_Targets and p7_tophits_Domains (hmmer/src/p7_tophits.c), between the query header and `//`
+    ///
     /// Write this query's complete `nhmmer` text report: the `Query:` header,
     /// the hit list and annotation with alignments, the pipeline statistics,
     /// and the closing `//`. The banner `nhmmer` prints once is not included.
@@ -965,6 +1008,8 @@ impl NucleotideSearchResults {
         )
     }
 
+    /// C: p7_tophits_TabularTargets (hmmer/src/p7_tophits.c)
+    ///
     /// Write the hit table (`--tblout`) rows, with column headings when
     /// `header` is true (the CLI writes them before the first query only).
     /// End the file with [`report::write_table_footer`].
@@ -981,6 +1026,8 @@ impl NucleotideSearchResults {
         )
     }
 
+    /// C: p7_tophits_TabularXfam (hmmer/src/p7_tophits.c), nhmmer form
+    ///
     /// Write the Dfam-format hit table (`--dfamtblout`).
     pub fn write_dfamtblout<W: Write>(&self, out: &mut W) -> io::Result<()> {
         let qacc = report::search_dfam_query_accession(self.query.acc.as_deref());
@@ -994,6 +1041,8 @@ impl NucleotideSearchResults {
         )
     }
 
+    /// C: p7_tophits_AliScores (hmmer/src/p7_tophits.c)
+    ///
     /// Write per-position alignment scores (`--aliscoresout`).
     pub fn write_aliscoresout<W: Write>(&self, out: &mut W) -> io::Result<()> {
         report::write_nhmmer_aliscoresout(
@@ -1005,6 +1054,8 @@ impl NucleotideSearchResults {
         )
     }
 
+    /// C: p7_tophits_Alignment (hmmer/src/p7_tophits.c)
+    ///
     /// The alignment of every included hit to the model, as `nhmmer -A`
     /// saves it (consensus columns no hit uses are dropped; author
     /// `nhmmer (HMMER 3.4)`), or `None` when no hit is included. Write it
@@ -1053,18 +1104,23 @@ impl<'a> NucleotideHit<'a> {
         Self::new(hit)
     }
 
+    /// C: none (Rust-only)
     pub fn target_name(&self) -> &'a str {
         &self.hit.name
     }
+    /// C: none (Rust-only)
     pub fn target_accession(&self) -> &'a str {
         &self.hit.acc
     }
+    /// C: none (Rust-only)
     pub fn target_description(&self) -> &'a str {
         &self.hit.desc
     }
+    /// C: none (Rust-only)
     pub fn target_length(&self) -> usize {
         self.hit.n
     }
+    /// C: none (Rust-only)
     pub fn strand(&self) -> Strand {
         if self.domain.iali <= self.domain.jali {
             Strand::Plus
@@ -1072,37 +1128,52 @@ impl<'a> NucleotideHit<'a> {
             Strand::Minus
         }
     }
+    /// C: none (Rust-only)
+    ///
     /// Bit score.
     pub fn score(&self) -> f32 {
         self.hit.score
     }
+    /// C: none (Rust-only)
+    ///
     /// Composition bias correction, bits.
     pub fn bias(&self) -> f32 {
         self.domain.dombias
     }
+    /// C: none (Rust-only)
+    ///
     /// E-value over all residues searched.
     pub fn evalue(&self) -> f64 {
         c_exp_f64(self.hit.lnp)
     }
+    /// C: none (Rust-only)
     pub fn ali_from(&self) -> i64 {
         self.domain.iali
     }
+    /// C: none (Rust-only)
     pub fn ali_to(&self) -> i64 {
         self.domain.jali
     }
+    /// C: none (Rust-only)
     pub fn env_from(&self) -> i64 {
         self.domain.ienv
     }
+    /// C: none (Rust-only)
     pub fn env_to(&self) -> i64 {
         self.domain.jenv
     }
+    /// C: none (Rust-only)
+    ///
     /// Model coordinates of the alignment, if alignment data is present.
     pub fn hmm_from(&self) -> Option<usize> {
         self.domain.ad.as_ref().map(|ad| ad.hmmfrom)
     }
+    /// C: none (Rust-only)
     pub fn hmm_to(&self) -> Option<usize> {
         self.domain.ad.as_ref().map(|ad| ad.hmmto)
     }
+    /// C: none (Rust-only)
+    ///
     /// The underlying hit record.
     pub fn raw(&self) -> &'a Hit {
         self.hit

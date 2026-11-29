@@ -88,6 +88,8 @@ impl HmmDatabase {
         Ok(Self { hmms, profiles })
     }
 
+    /// C: p7_hmmfile_OpenE, then p7_oprofile_ReadMSV/p7_oprofile_ReadRest (hmmer/src/p7_hmmfile.c, impl_sse/io.c)
+    ///
     /// Read the pressed database `hmm_path.h3m/.h3f/.h3p` (the files
     /// `hmmpress hmm_path` wrote), checking that they agree.
     pub fn read_pressed(hmm_path: &Path) -> HmmerResult<Self> {
@@ -108,6 +110,8 @@ impl HmmDatabase {
         Ok(Self { hmms, profiles })
     }
 
+    /// C: p7_oprofile_ReadMSV/p7_oprofile_ReadRest (hmmer/src/impl_sse/io.c) on in-memory files
+    ///
     /// Read a pressed database from the contents of its `.h3m`, `.h3f` and
     /// `.h3p` files (for bytes in memory, wrap each in `std::io::Cursor`).
     /// The `.h3i` index is not needed.
@@ -164,20 +168,27 @@ impl HmmDatabase {
         Ok(PressedIndexCounts { names, accessions })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Number of models.
     pub fn len(&self) -> usize {
         self.hmms.len()
     }
 
+    /// C: none (Rust-only)
     pub fn is_empty(&self) -> bool {
         self.hmms.is_empty()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The models, in database order.
     pub fn hmms(&self) -> &[Hmm] {
         &self.hmms
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The optimized profiles, in the same order as [`Self::hmms`].
     pub fn profiles(&self) -> &[OProfile] {
         &self.profiles
@@ -189,6 +200,8 @@ impl HmmDatabase {
         (&self.hmms, &mut self.profiles)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The models, consuming the database.
     pub fn into_hmms(self) -> Vec<Hmm> {
         self.hmms
@@ -293,6 +306,8 @@ pub struct HmmIndex {
 }
 
 impl HmmIndex {
+    /// C: none (Rust-only)
+    ///
     /// Index `hmms`. Names and accessions must be unique across the set, as
     /// for an SSI index ([`HmmerError::Format`] otherwise).
     pub fn new(hmms: &[Hmm]) -> HmmerResult<Self> {
@@ -307,6 +322,8 @@ impl HmmIndex {
         Ok(Self { keys })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Position of the model named or accessioned `key`.
     pub fn get(&self, key: &str) -> Option<usize> {
         self.keys.get(key).copied()

@@ -51,6 +51,8 @@ impl Default for FmBuildOptions {
     }
 }
 
+/// C: makehmmerdb.c main, to memory
+///
 /// Build an FM-index database from FASTA text, returning the bytes
 /// `makehmmerdb` would write.
 ///

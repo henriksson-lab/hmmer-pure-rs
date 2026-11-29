@@ -104,6 +104,8 @@ impl Default for BuildOptions {
 }
 
 impl BuildOptions {
+    /// C: none (Rust-only)
+    ///
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> HmmerResult<()> {
         let unit = |label: &str, v: f32| {
@@ -215,10 +217,12 @@ impl ModelBuilder {
         })
     }
 
+    /// C: none (Rust-only)
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
     pub fn options(&self) -> &BuildOptions {
         &self.options
     }

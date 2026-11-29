@@ -52,6 +52,8 @@ impl Default for SequenceScoring {
 }
 
 impl SequenceScoring {
+    /// C: none (Rust-only)
+    ///
     /// Protein defaults (`phmmer`, `jackhmmer`): BLOSUM62, 0.02, 0.4.
     pub fn protein() -> Self {
         let (popen, pextend) = Builder::default_gap_probs(AlphabetType::Amino);
@@ -64,6 +66,8 @@ impl SequenceScoring {
         }
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Nucleotide defaults (`nhmmer` with a sequence query): DNA1, 0.03125,
     /// 0.75.
     pub fn nucleotide() -> Self {
@@ -77,6 +81,8 @@ impl SequenceScoring {
         }
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> HmmerResult<()> {
         if !(0.0..0.5).contains(&self.popen) {
@@ -106,6 +112,8 @@ pub struct SequenceModelBuilder {
 }
 
 impl SequenceModelBuilder {
+    /// C: none (Rust-only)
+    ///
     /// Prepare the score system. `seed` seeds calibration (0 = arbitrary);
     /// the search commands pass their `--seed`.
     ///
@@ -154,11 +162,15 @@ impl SequenceModelBuilder {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The alphabet queries must be digitized with.
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Set nucleotide window settings (`--w_length`, `--w_beta`); see
     /// [`Builder::with_window`]. No effect on protein models.
     pub fn with_window(mut self, w_len: Option<i32>, w_beta: Option<f64>) -> Self {

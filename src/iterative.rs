@@ -114,6 +114,8 @@ pub struct IterativeSearch {
 }
 
 impl IterativeSearch {
+    /// C: none (Rust-only)
+    ///
     /// Prepare an iterative search for a protein `query`.
     ///
     /// Errors: invalid options or score system ([`HmmerError::InvalidArg`]),
@@ -127,6 +129,8 @@ impl IterativeSearch {
         Self::with_models(query, &models, options)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// As [`Self::new`], with round 1's score system already prepared
     /// (`options.scoring` is then used only for calibration settings).
     /// Reuse one `models` for many queries.
@@ -169,11 +173,14 @@ impl IterativeSearch {
         })
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The alphabet targets must be digitized with.
     pub fn alphabet(&self) -> &Alphabet {
         &self.alphabet
     }
 
+    /// C: none (Rust-only)
     pub fn state(&self) -> IterationState {
         self.state
     }
@@ -233,6 +240,8 @@ impl IterativeSearch {
         }))
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Run the next round over `targets`; `None` when no round is left.
     pub fn run_round<'t>(
         &mut self,
@@ -259,16 +268,22 @@ pub struct Round<'a> {
 }
 
 impl Round<'_> {
+    /// C: none (Rust-only)
+    ///
     /// Round number, from 1.
     pub fn number(&self) -> usize {
         self.number
     }
 
+    /// C: none (Rust-only)
+    ///
     /// This round's model.
     pub fn hmm(&self) -> &Hmm {
         self.searcher.hmm()
     }
 
+    /// C: the round banner in jackhmmer.c serial_master
+    ///
     /// Write the `@@ Round:` banner jackhmmer prints before each round
     /// after the first (nothing for round 1).
     pub fn write_banner<W: Write + ?Sized>(&self, out: &mut W) -> io::Result<()> {
@@ -289,12 +304,16 @@ impl Round<'_> {
         writeln!(out)
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Stream this round's targets: add each, then `finish` the session and
     /// pass its results to [`Self::complete`].
     pub fn begin_search(&mut self) -> SearchSession<'_> {
         self.searcher.begin_search()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Search `targets` and complete the round.
     pub fn search<'t>(
         mut self,
@@ -385,15 +404,20 @@ pub struct RoundResults {
 }
 
 impl RoundResults {
+    /// C: none (Rust-only)
     pub fn number(&self) -> usize {
         self.number
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The model searched with in this round.
     pub fn hmm(&self) -> &Hmm {
         &self.hmm
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The hits; included hits not included in the previous round carry
     /// [`P7_IS_NEW`]. Tables (`write_tblout` ...) describe the query
     /// sequence.
@@ -401,21 +425,28 @@ impl RoundResults {
         &self.results
     }
 
+    /// C: none (Rust-only)
+    ///
     /// The query plus every included domain, aligned to the model; the
     /// next round's model is built from it.
     pub fn alignment(&self) -> Option<&Msa> {
         self.msa.as_ref()
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Included targets not included in the previous round.
     pub fn new_targets(&self) -> usize {
         self.new_targets
     }
 
+    /// C: none (Rust-only)
     pub fn converged(&self) -> bool {
         self.converged
     }
 
+    /// C: p7_tophits_Targets and p7_tophits_Domains (hmmer/src/p7_tophits.c), between the query header and `//`
+    ///
     /// Write the round's report as jackhmmer does: hit and domain tables
     /// (with new-hit markers), statistics, and the `@@` round summary.
     /// The `Query:` lines, which jackhmmer prints once per query, and the
@@ -445,6 +476,8 @@ impl RoundResults {
         Ok(())
     }
 
+    /// C: none (Rust-only)
+    ///
     /// Write [`Self::alignment`] as `jackhmmer -A` does (Stockholm with
     /// inserts folded; Pfam format when `line_width` is `None`). Writes
     /// nothing when there is no alignment.
