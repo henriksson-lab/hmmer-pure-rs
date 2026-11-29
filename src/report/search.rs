@@ -820,9 +820,7 @@ pub(crate) fn compare_pfamtblout_domain_pseudo_hits(
     };
     let a_key = pfam_key(a.3.bitscore, a.3.lnp);
     let b_key = pfam_key(b.3.bitscore, b.3.lnp);
-    a_key
-        .partial_cmp(&b_key)
-        .unwrap_or(std::cmp::Ordering::Equal)
+    crate::tophits::cmp_sortkeys(a_key, b_key)
         .then_with(|| a.2.name.cmp(&b.2.name))
         .then_with(|| {
             let a_dir = if a.3.iali < a.3.jali { 1 } else { -1 };

@@ -85,15 +85,25 @@ impl Scanner {
         let alphabet = Alphabet::new(first.abc_type)?;
         let pipeline = scan_pipeline(&db, &options.pipeline)?;
         let background = Bg::new(&alphabet);
+        // A database from pressed files carries profiles read from them; check
+        // once here what the scoring kernels assume (lengths and alphabets
+        // agree, tables fit), so `scan` can skip it per model.
         let profiles = db
             .hmms()
             .iter()
-            .map(|hmm| {
+            .zip(db.profiles())
+            .map(|(hmm, om)| {
                 let mut gm = Profile::new(hmm.m, &alphabet);
                 profile::profile_config(hmm, &background, &mut gm, 100, P7_LOCAL)?;
+                crate::pipeline::check_model_inputs(&gm, om, &background, hmm)?;
                 Ok(gm)
             })
-            .collect::<HmmerResult<_>>()?;
+            .collect::<HmmerResult<Vec<_>>>()?;
+        if profiles.len() != db.len() || db.profiles().len() != db.len() {
+            return Err(HmmerError::Internal(
+                "pressed database has unequal model and profile counts".into(),
+            ));
+        }
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
@@ -348,7 +358,7 @@ fn score_model(
     pli.n_targets = model_idx as u64;
 
     let mut th = TopHits::new();
-    let hit = if pli.run(gm, om, &local_bg, hmm, sq, &mut th)? {
+    let hit = if pli.run_prechecked(gm, om, &local_bg, hmm, sq, &mut th)? {
         th.hits.into_iter().next().map(|mut hit| {
             hit.name = hmm.name.clone();
             hit.acc = hmm.acc.clone().unwrap_or_default();
@@ -712,8 +722,31 @@ impl NucleotideScanner {
                     })?;
             }
         }
+        // Pressed profiles feed the SIMD kernels unchecked: check them once.
+        for (hmm, om) in db.hmms().iter().zip(db.profiles()) {
+            if hmm.abc_type != first.abc_type
+                || om.m != hmm.m
+                || om.abc_kp != alphabet.kp
+                || om.abc_k != alphabet.k
+            {
+                return Err(HmmerError::Alphabet(format!(
+                    "model {} does not match the database's alphabet or its pressed profile",
+                    hmm.name
+                )));
+            }
+            om.check_shape()?;
+        }
+        if db.profiles().len() != db.len() {
+            return Err(HmmerError::Internal(
+                "pressed database has unequal model and profile counts".into(),
+            ));
+        }
         let background = match &options.background {
-            Some(bg) if bg.f.len() < alphabet.k => {
+            Some(bg)
+                if bg.f.len() != alphabet.k
+                    || bg.k != alphabet.k
+                    || bg.abc_type != alphabet.abc_type =>
+            {
                 return Err(HmmerError::Alphabet(
                     "background does not match the database alphabet".into(),
                 ))

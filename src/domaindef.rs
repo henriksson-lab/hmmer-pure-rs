@@ -2559,13 +2559,15 @@ fn score_domain_envelope(
         // Mirror C p7_pli_postViterbi_LongTarget (hmmer/src/p7_pipeline.c:1382-1416)
         // exactly. Keep the inner ratios in f32 where C uses `(float)` casts,
         // then promote to f64 for log and the running bitscore accumulator.
-        let env_len_i = env_len as i32;
+        // C's ints, held in i64 so `+ 2` cannot overflow for a target or
+        // a model MAXL near i32::MAX; every value is the same for others.
+        let env_len_i = env_len as i32 as i64;
         // C uses the raw `dom->jali - dom->iali + 1` (p7_pipeline.c:1383), with
         // no clamp; its `if (ali_len < 8) continue` guard (p7_pipeline.c:1387)
         // ensures ali_len >= 8 by the time it reaches this rescaling.
-        let ali_len_i = (jali - iali + 1) as i32;
+        let ali_len_i = (jali - iali + 1) as i32 as i64;
         let max_length_i = if hmm.max_length > 0 {
-            hmm.max_length
+            hmm.max_length as i64
         } else {
             env_len_i
         };

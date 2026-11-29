@@ -420,7 +420,7 @@ impl Searcher {
             pli.reset_counts();
             bg.set_length(sq.n);
             let mut th = TopHits::new();
-            pli.run(gm, om, bg, &self.hmm, sq, &mut th)?;
+            pli.run_prechecked(gm, om, bg, &self.hmm, sq, &mut th)?;
             for hit in &mut th.hits {
                 hit.seqidx = index as i64;
             }
@@ -542,7 +542,7 @@ impl SearchSession<'_> {
             self.pipeline.n_targets = index - 1;
             s.background.set_length(target.n);
             let before = self.hits.hits.len();
-            self.pipeline.run(
+            self.pipeline.run_prechecked(
                 &mut s.profile,
                 &mut s.optimized,
                 &s.background,

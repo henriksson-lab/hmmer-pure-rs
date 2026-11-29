@@ -247,9 +247,12 @@ pub unsafe fn p7_viterbi_filter_longtarget(
     );
     let inv_p_f32 = inv_p as f32;
     let raw = (filtersc as f64 + ESL_CONST_LOG2 * inv_p_f32 as f64 + 3.0) * om.scale_w as f64;
+    // In i64: `raw` saturates at the i32 bounds for an extreme calibration,
+    // and the i16 terms must not overflow the sum.
     let sc_thresh: i32 =
-        raw.ceil() as i32 - om.xw[P7O_E][P7O_MOVE] as i32 - om.xw[P7O_C][P7O_MOVE] as i32
-            + om.base_w as i32;
+        (raw.ceil() as i32 as i64 - om.xw[P7O_E][P7O_MOVE] as i64 - om.xw[P7O_C][P7O_MOVE] as i64
+            + om.base_w as i64)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
 
     let neg_inf_v = {
         let v = _mm_set1_epi16(-32768);

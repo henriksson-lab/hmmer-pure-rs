@@ -75,7 +75,7 @@ impl Bg {
         let k = abc.k;
         let mut f = vec![1.0 / k as f32; k]; // uniform default
 
-        if abc.abc_type == AlphabetType::Amino {
+        if abc.abc_type == AlphabetType::Amino && k == AMINO_FREQUENCIES.len() {
             f.copy_from_slice(&AMINO_FREQUENCIES);
         }
 
@@ -300,10 +300,10 @@ impl Bg {
     /// `set_length()` call adjusts it to the target sequence length.
     /// Counterpart to C's `p7_bg_SetFilter()`.
     ///
-    /// `compo` must provide at least `self.k` canonical residue probabilities
-    /// in alphabet order; shorter slices may panic when ambiguity emissions
-    /// are computed. Call [`Self::set_length`] after this method to select the
-    /// target length before calling [`Self::filter_score`].
+    /// `compo` should provide `self.k` canonical residue probabilities in
+    /// alphabet order; missing values count as zero. Call
+    /// [`Self::set_length`] after this method to select the target length
+    /// before calling [`Self::filter_score`].
     pub fn set_filter(&mut self, m: usize, compo: &[f32]) {
         let l1 = m as f32 / 8.0; // expected length in biased state
 
@@ -327,8 +327,8 @@ impl Bg {
         };
         self.fhmm_e0 = vec![1.0_f32; kp]; // bg/bg = 1.0, including gap/nonres/missing
         self.fhmm_e1 = vec![1.0_f32; kp];
-        for (x, &c) in compo.iter().enumerate().take(self.k) {
-            self.fhmm_e1[x] = if self.f[x] > 0.0 { c / self.f[x] } else { 0.0 };
+        for ((e1, &c), &f) in self.fhmm_e1.iter_mut().zip(compo).zip(&self.f).take(self.k) {
+            *e1 = if f > 0.0 { c / f } else { 0.0 };
         }
 
         match self.abc_type {
@@ -378,7 +378,12 @@ impl Bg {
             return c_log_to_f32(term as f64) + c_logf_to_f32(1.0 - self.p1);
         }
 
-        let (e0, e1) = self.filter_emissions(dsq[1] as usize);
+        let l = l.min(dsq.len().saturating_sub(1));
+        let Some(&first) = dsq.get(1).filter(|_| l > 0) else {
+            let term = self.fhmm_pi[0] * self.fhmm_t[0][2] + self.fhmm_pi[1] * self.fhmm_t[1][2];
+            return c_log_to_f32(term as f64) + c_logf_to_f32(1.0 - self.p1);
+        };
+        let (e0, e1) = self.filter_emissions(first as usize);
         let mut dp = [e0 * self.fhmm_pi[0], e1 * self.fhmm_pi[1]];
         let mut max = dp[0].max(dp[1]);
         dp[0] /= max;
@@ -422,8 +427,8 @@ impl Bg {
         let mut numer = 0.0_f32;
         let mut denom = 0.0_f32;
         for &y in members {
-            numer += compo[y];
-            denom += self.f[y];
+            numer += compo.get(y).copied().unwrap_or(0.0);
+            denom += self.f.get(y).copied().unwrap_or(0.0);
         }
         self.fhmm_e1[x] = if denom > 0.0 { numer / denom } else { 0.0 };
     }

@@ -114,7 +114,7 @@ pub fn print_alidisplay_blocks_acc(
             if model_chars[z] != '.' {
                 nk += 1;
             }
-            if aseq_chars[z] != '-' {
+            if aseq_chars.get(z).is_some_and(|&c| c != '-') {
                 ni += 1;
             }
         }
@@ -122,15 +122,15 @@ pub fn print_alidisplay_blocks_acc(
         let i2 = if reverse { i1 - ni + 1 } else { i1 + ni - 1 };
 
         if let Some(ref cs) = cs_chars {
-            let chunk: String = cs[pos..end.min(cs.len())].iter().collect();
+            let chunk = columns(cs, pos, end);
             writeln!(out, "  {:>indent_w$} {} CS", "", chunk, indent_w = indent_w)?;
         }
         if !rf_chars.is_empty() {
-            let chunk: String = rf_chars[pos..end.min(rf_chars.len())].iter().collect();
+            let chunk = columns(&rf_chars, pos, end);
             writeln!(out, "  {:>indent_w$} {} RF", "", chunk, indent_w = indent_w)?;
         }
         {
-            let chunk: String = model_chars[pos..end].iter().collect();
+            let chunk = columns(&model_chars, pos, end);
             writeln!(
                 out,
                 "  {:>nw$} {:>cw$} {} {:<cw$}",
@@ -143,13 +143,11 @@ pub fn print_alidisplay_blocks_acc(
             )?;
         }
         {
-            let chunk: String = mline_chars[pos..end.min(mline_chars.len())]
-                .iter()
-                .collect();
+            let chunk = columns(&mline_chars, pos, end);
             writeln!(out, "  {:>indent_w$} {}", "", chunk, indent_w = indent_w)?;
         }
         if ni > 0 {
-            let chunk: String = aseq_chars[pos..end].iter().collect();
+            let chunk = columns(&aseq_chars, pos, end);
             writeln!(
                 out,
                 "  {:>nw$} {:>cw$} {} {:<cw$}",
@@ -161,7 +159,7 @@ pub fn print_alidisplay_blocks_acc(
                 cw = coordwidth
             )?;
         } else {
-            let chunk: String = aseq_chars[pos..end].iter().collect();
+            let chunk = columns(&aseq_chars, pos, end);
             writeln!(
                 out,
                 "  {:>nw$} {:>cw$} {} {:>cw$}",
@@ -174,7 +172,7 @@ pub fn print_alidisplay_blocks_acc(
             )?;
         }
         if !pp_chars.is_empty() {
-            let chunk: String = pp_chars[pos..end.min(pp_chars.len())].iter().collect();
+            let chunk = columns(&pp_chars, pos, end);
             writeln!(out, "  {:>indent_w$} {} PP", "", chunk, indent_w = indent_w)?;
         }
 
@@ -187,6 +185,26 @@ pub fn print_alidisplay_blocks_acc(
         pos = end;
     }
     Ok(())
+}
+
+/// C: none (Rust-only). Ascending order of sort keys as C's `<`/`>` tests
+/// give it, made total for sorting: NaN (from a model with non-finite
+/// scores) sorts after every number, so the comparator stays consistent.
+pub(crate) fn cmp_sortkeys(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (false, false) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+        (a_nan, b_nan) => a_nan.cmp(&b_nan),
+    }
+}
+
+/// Columns `pos..end` of one display row; a row shorter than the model line
+/// (possible only in a hand-built [`AliDisplay`]) gives what it has.
+fn columns(row: &[char], pos: usize, end: usize) -> String {
+    let end = end.min(row.len());
+    row.get(pos.min(end)..end)
+        .unwrap_or_default()
+        .iter()
+        .collect()
 }
 
 /// Alignment display data for one domain.
@@ -458,9 +476,7 @@ impl TopHits {
     /// `sort_by_modelname_and_alipos`.
     pub fn sort_by_sortkey(&mut self) {
         self.hits.sort_by(|a, b| {
-            a.sortkey
-                .partial_cmp(&b.sortkey)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            cmp_sortkeys(a.sortkey, b.sortkey)
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| {
                     let a_dom = a.dcl.first();
@@ -855,7 +871,12 @@ pub fn included_alignment(
 /// with sequence indices. Port of `p7_alidisplay_Backconvert()`
 /// (hmmer/src/p7_alidisplay.c:1233).
 fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequence, Trace) {
-    let sub_l = ad.aseq.bytes().filter(|&c| c != b'.' && c != b'-').count();
+    let sub_l = ad
+        .model
+        .chars()
+        .zip(ad.aseq.chars())
+        .filter(|&(m, c)| c != '.' && c != '-' || m == '.' || m == '-')
+        .count();
 
     let mut sq = Sequence::new();
     // p7_alidisplay.c:1319: "%s/%d-%d" with ad->sqfrom/ad->sqto in alignment
@@ -880,13 +901,13 @@ fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequen
     tr.append(State::N, 0, 0);
     tr.append(State::B, 0, 0);
 
-    let model = ad.model.as_bytes();
-    let aseq = ad.aseq.as_bytes();
+    // Walk columns as chars: a model line built from a consensus annotation
+    // with non-ASCII bytes has multi-byte chars (the sequence line is ASCII).
     let mut k = ad.hmmfrom.saturating_sub(1);
     let mut i = 1usize;
-    for a in 0..ad.model.len() {
-        let model_gap = model[a] == b'.' || model[a] == b'-';
-        let aseq_gap = aseq[a] == b'.' || aseq[a] == b'-';
+    for (a, (model_ch, seq_ch)) in ad.model.chars().zip(ad.aseq.chars()).enumerate() {
+        let model_gap = model_ch == '.' || model_ch == '-';
+        let aseq_gap = seq_ch == '.' || seq_ch == '-';
         // (state, emits a residue)
         let (state, emits) = if !model_gap {
             k += 1;
@@ -907,8 +928,9 @@ fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequen
             .unwrap_or(0.0);
         tr.append_with_pp(state, k, i, pp);
         if emits {
+            let symbol = u8::try_from(seq_ch).unwrap_or(b'?');
             sq.dsq
-                .push(abc.digitize_symbol(aseq[a].to_ascii_uppercase()));
+                .push(abc.digitize_symbol(symbol.to_ascii_uppercase()));
             i += 1;
         }
     }
@@ -985,6 +1007,17 @@ fn map_new_msa(m: usize, traces: &[Trace], all_consensus_cols: bool) -> HmmerRes
     for tr in traces {
         insnum.fill(0);
         for z in 1..tr.n {
+            let node_ok = match tr.st[z] {
+                State::M | State::D => (1..=m).contains(&tr.k[z]),
+                State::I => tr.k[z] <= m,
+                _ => true,
+            };
+            if !node_ok {
+                return Err(HmmerError::InvalidArg(format!(
+                    "trace node {} outside a model of {m} nodes",
+                    tr.k[z]
+                )));
+            }
             match tr.st[z] {
                 State::I => insnum[tr.k[z]] += 1,
                 State::N if tr.st[z - 1] == State::N => insnum[0] += 1,
@@ -1018,6 +1051,17 @@ fn map_new_msa(m: usize, traces: &[Trace], all_consensus_cols: bool) -> HmmerRes
     Ok((inscount, matuse, matmap, alen))
 }
 
+/// The text symbol of residue `i` of `sq`; `?` for a position or code
+/// outside the sequence or alphabet (an alignment display from a hand-built
+/// hit can hold symbols the alphabet does not know).
+fn residue_symbol(abc: &Alphabet, sq: &Sequence, i: usize) -> u8 {
+    sq.dsq
+        .get(i)
+        .and_then(|&code| abc.sym.get(code as usize))
+        .copied()
+        .unwrap_or(b'?')
+}
+
 /// Render one aligned sequence row for `sq`/`tr` into the MSA layout produced
 /// by `map_new_msa`. Match states use uppercase, inserts use lowercase, and
 /// unused match columns get '-' or '.'. Mirrors `make_text_row()` in C.
@@ -1041,7 +1085,7 @@ fn make_text_row(
         match tr.st[z] {
             State::M => {
                 let idx = matmap[tr.k[z]] - 1;
-                aseq[idx] = (abc.sym[sq.dsq[tr.i[z]] as usize] as char).to_ascii_uppercase() as u8;
+                aseq[idx] = (residue_symbol(abc, sq, tr.i[z]) as char).to_ascii_uppercase() as u8;
                 apos = matmap[tr.k[z]];
             }
             State::D => {
@@ -1053,14 +1097,14 @@ fn make_text_row(
             State::I => {
                 if apos < alen {
                     aseq[apos] =
-                        (abc.sym[sq.dsq[tr.i[z]] as usize] as char).to_ascii_lowercase() as u8;
+                        (residue_symbol(abc, sq, tr.i[z]) as char).to_ascii_lowercase() as u8;
                     apos += 1;
                 }
             }
             State::N | State::C => {
                 if tr.i[z] > 0 && apos < alen {
                     aseq[apos] =
-                        (abc.sym[sq.dsq[tr.i[z]] as usize] as char).to_ascii_lowercase() as u8;
+                        (residue_symbol(abc, sq, tr.i[z]) as char).to_ascii_lowercase() as u8;
                     apos += 1;
                 }
             }

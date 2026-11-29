@@ -224,14 +224,18 @@ pub fn fmt_width11_0(val: f64) -> String {
 /// Format a `SystemTime` as HMMER's ctime-style footer date.
 /// Uses UTC calendar fields without a timezone suffix, not the local
 /// machine timezone. Times before the Unix epoch are formatted as the
-/// Unix epoch. The returned string has no trailing newline.
+/// Unix epoch, and times after the year 9999 as its last second. The
+/// returned string has no trailing newline.
 pub fn format_hmmer_date(t: std::time::SystemTime) -> String {
     use std::time::UNIX_EPOCH;
 
     let secs = t
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .unwrap_or(0)
+        // Times after 9999-12-31 23:59:59 print as that time: the calendar
+        // walk below counts years one at a time.
+        .min(253_402_300_799);
 
     let (sec, min, hour, day, month, year) = broken_down_time(secs);
     let months = [

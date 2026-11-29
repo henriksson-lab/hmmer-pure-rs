@@ -74,6 +74,13 @@ pub(crate) fn write_tophits_alignment_msa_stockholm(
     write_stockholm_msa_inner(out, msa, false, stockholm_cpl_for_textw(textw, msa.alen))
 }
 
+/// Columns `pos..end` of an alignment row, clipped to the row: rows of an
+/// `Msa` built by hand need not all be `alen` long.
+fn columns(row: &[u8], pos: usize, end: usize) -> &[u8] {
+    let end = end.min(row.len());
+    row.get(pos.min(end)..end).unwrap_or_default()
+}
+
 pub(crate) fn write_stockholm_msa_inner(
     out: &mut dyn Write,
     msa: &Msa,
@@ -162,7 +169,7 @@ pub(crate) fn write_stockholm_msa_inner(
             // uppercase and fold '.'->'-' to match its C rendering.
             let rendered: std::borrow::Cow<'_, [u8]> = if fold_inserts_to_match {
                 std::borrow::Cow::Owned(
-                    row[pos..end]
+                    columns(row, pos, end)
                         .iter()
                         .map(|&ch| match ch {
                             b'.' => b'-',
@@ -172,7 +179,7 @@ pub(crate) fn write_stockholm_msa_inner(
                         .collect(),
                 )
             } else {
-                std::borrow::Cow::Borrowed(&row[pos..end])
+                std::borrow::Cow::Borrowed(columns(row, pos, end))
             };
             // Alignment text is written as bytes: Easel writes it unchanged.
             write!(out, "{:<width$} ", name, width = margin - 1)?;
@@ -180,18 +187,18 @@ pub(crate) fn write_stockholm_msa_inner(
             out.write_all(b"\n")?;
             if let Some(pp) = pp {
                 write!(out, "#=GR {:<maxname$} {:<gr_tag_width$} ", name, "PP")?;
-                out.write_all(&pp[pos..end])?;
+                out.write_all(columns(pp, pos, end))?;
                 out.write_all(b"\n")?;
             }
         }
         if let Some(pp_cons) = &msa.pp_cons {
             write!(out, "#=GC {:<width$} ", "PP_cons", width = margin - 6)?;
-            out.write_all(&pp_cons[pos..end])?;
+            out.write_all(columns(pp_cons, pos, end))?;
             out.write_all(b"\n")?;
         }
         if let Some(rf) = &msa.rf {
             write!(out, "#=GC {:<width$} ", "RF", width = margin - 6)?;
-            out.write_all(&rf[pos..end])?;
+            out.write_all(columns(rf, pos, end))?;
             out.write_all(b"\n")?;
         }
         pos = end;

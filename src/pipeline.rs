@@ -834,9 +834,31 @@ impl Pipeline {
     /// target, a filtered target, or a comparison that did not produce a
     /// stored hit. Final reporting/inclusion flags and counts can be
     /// applied with [`TopHits::threshold`].
-    /// Returns an error only if a DP matrix for this target cannot be sized
-    /// (size overflow) or the model alphabet is unknown.
+    /// Returns [`crate::errors::HmmerError::InvalidArg`] or
+    /// [`crate::errors::HmmerError::Alphabet`] if `gm`, `om`, `hmm` and `bg`
+    /// disagree on model length or alphabet, or their tables do not fit them,
+    /// or if `sq` is shorter than `sq.n + 2` codes, longer than `i32::MAX`
+    /// residues, or holds a code outside the model's alphabet; and an
+    /// error if a DP matrix for this target cannot be sized (size overflow)
+    /// or the model alphabet is unknown.
     pub fn run(
+        &mut self,
+        gm: &mut Profile,
+        om: &mut OProfile,
+        bg: &Bg,
+        hmm: &crate::hmm::Hmm,
+        sq: &Sequence,
+        th: &mut TopHits,
+    ) -> HmmerResult<bool> {
+        check_model_inputs(gm, om, bg, hmm)?;
+        check_target_codes(sq, gm.abc_kp)?;
+        self.run_prechecked(gm, om, bg, hmm, sq, th)
+    }
+
+    /// [`Self::run`] for inputs already known to pass its checks: profiles
+    /// the caller built for one model, and a target checked against them
+    /// (Searcher and Scanner check each once, at their entry points).
+    pub(crate) fn run_prechecked(
         &mut self,
         gm: &mut Profile,
         om: &mut OProfile,
@@ -1381,6 +1403,64 @@ impl Default for Pipeline {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// C: none (Rust-only). Check what [`Pipeline::run`]'s kernels assume
+/// without bounds checks: `gm`, `om` and `hmm` have the same nonzero length
+/// and alphabet, `bg` has that alphabet, and the score tables fit them.
+pub(crate) fn check_model_inputs(
+    gm: &Profile,
+    om: &OProfile,
+    bg: &Bg,
+    hmm: &crate::hmm::Hmm,
+) -> HmmerResult<()> {
+    use crate::errors::HmmerError;
+    let abc = crate::alphabet::Alphabet::new(hmm.abc_type)?;
+    if gm.m == 0 || gm.m > i32::MAX as usize || om.m != gm.m || hmm.m != gm.m {
+        return Err(HmmerError::InvalidArg(
+            "profile, optimized profile and model must have the same nonzero length".into(),
+        ));
+    }
+    if gm.abc_kp != abc.kp
+        || gm.abc_k != abc.k
+        || om.abc_kp != abc.kp
+        || om.abc_k != abc.k
+        || bg.abc_type != abc.abc_type
+        || bg.k != abc.k
+        || bg.f.len() < abc.k
+    {
+        return Err(HmmerError::Alphabet(
+            "profile, optimized profile, model and background alphabets must match".into(),
+        ));
+    }
+    gm.check_capacity(gm.m)?;
+    om.check_shape()
+}
+
+/// C: none (Rust-only). Check that `sq` holds `sq.n` residues at
+/// `dsq[1..=n]` (at most `i32::MAX`) and that each is a code of an alphabet
+/// of `kp` codes, so it indexes the profiles' per-residue tables.
+pub(crate) fn check_target_codes(sq: &Sequence, kp: usize) -> HmmerResult<()> {
+    use crate::errors::HmmerError;
+    if sq.n > i32::MAX as usize {
+        return Err(HmmerError::Range(
+            "target length exceeds i32::MAX residues".into(),
+        ));
+    }
+    let Some(residues) = sq.n.checked_add(2).and_then(|end| sq.dsq.get(1..end - 1)) else {
+        return Err(HmmerError::InvalidArg(
+            "target has fewer residue codes than its length".into(),
+        ));
+    };
+    if residues
+        .iter()
+        .fold(false, |bad, &code| bad | (code as usize >= kp))
+    {
+        return Err(HmmerError::Alphabet(
+            "target contains a residue code outside the model's alphabet".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Calculate MSV p-value from raw score.

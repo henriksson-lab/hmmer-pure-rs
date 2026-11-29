@@ -264,6 +264,28 @@ impl Profile {
         }
     }
 
+    /// C: none (Rust-only)
+    ///
+    /// Check that the score tables have room for an `m`-node model, as
+    /// [`Self::new`] allocates them, for this profile's alphabet.
+    pub(crate) fn check_capacity(&self, m: usize) -> HmmerResult<()> {
+        let rows = m
+            .checked_add(2)
+            .and_then(|r| r.checked_mul(P7P_NR))
+            .ok_or_else(|| HmmerError::Range("model length overflows".into()))?;
+        if self.abc_kp < 4
+            || self.abc_k + 3 > self.abc_kp
+            || self.rsc.len() != self.abc_kp
+            || self.rsc.iter().any(|row| row.len() < rows)
+            || self.tsc.len() < (m + 1) * P7P_NTRANS
+        {
+            return Err(HmmerError::InvalidArg(
+                "profile score tables do not fit the model size and alphabet".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Read transition score `tsc[k * P7P_NTRANS + s]` for node `k`,
     /// transition class `s` (e.g. `P7P_MM`, `P7P_BM`).
     #[inline]
@@ -334,10 +356,13 @@ impl Profile {
 /// entry distribution (B→Mk) so that match states are entered in proportion
 /// to their occupancy.
 ///
-/// Returns `hmm.m + 1` probabilities, with index 0 unused. Requires a
-/// nonempty core HMM with probability tables; a zero-node model panics.
+/// Returns `hmm.m + 1` probabilities, with index 0 unused. A model with no
+/// nodes, or with a transition table shorter than `M`, gives all zeros.
 pub fn hmm_calculate_occupancy(hmm: &Hmm) -> Vec<f32> {
     let mut mocc = vec![0.0_f32; hmm.m + 1];
+    if hmm.m == 0 || hmm.t.len() < hmm.m {
+        return mocc;
+    }
     mocc[0] = 0.0;
     mocc[1] = hmm.t[0][MI] + hmm.t[0][MM]; // 1 - B->D_1
     for k in 2..=hmm.m {
@@ -356,13 +381,13 @@ pub fn hmm_calculate_occupancy(hmm: &Hmm) -> Vec<f32> {
 /// emissions only, not insert emissions.
 ///
 /// Returns `hmm.abc_k` values in canonical alphabet order, normalized when
-/// the total match occupancy is positive. Requires a nonempty core HMM.
+/// the total match occupancy is positive (all zeros for an empty model).
 pub fn hmm_average_match_composition(hmm: &Hmm) -> Vec<f32> {
     let occ = hmm_calculate_occupancy(hmm);
     let mut avg = vec![0.0_f32; hmm.abc_k];
-    for k in 1..=hmm.m {
-        for x in 0..hmm.abc_k {
-            avg[x] += hmm.mat[k][x] * occ[k];
+    for (row, o) in hmm.mat.iter().zip(&occ).skip(1) {
+        for (a, p) in avg.iter_mut().zip(row) {
+            *a += p * o;
         }
     }
 
@@ -405,6 +430,47 @@ fn f_expect_sc_vec(abc: &Alphabet, sc: &mut [f32], p: &[f32]) {
     }
 }
 
+/// C: none (Rust-only). The table sizes [`profile_config`] indexes: a model
+/// of `1..=i32::MAX` nodes with `t[0..M]`, `mat[1..=M][0..K]`, a background
+/// and an output profile for its alphabet with room for `M` nodes.
+fn check_config_shapes(
+    hmm: &Hmm,
+    bg: &Bg,
+    gm: &Profile,
+    abc: &Alphabet,
+    l: i32,
+) -> HmmerResult<()> {
+    let m = hmm.m;
+    if m == 0 || m > i32::MAX as usize {
+        return Err(HmmerError::Range(
+            "model length must be in 1..=i32::MAX match states".into(),
+        ));
+    }
+    if l < 0 {
+        return Err(HmmerError::Range(
+            "target length must be nonnegative".into(),
+        ));
+    }
+    if hmm.abc_k != abc.k
+        || bg.k != abc.k
+        || bg.abc_type != abc.abc_type
+        || bg.f.len() < abc.k
+        || gm.abc_k != abc.k
+        || gm.abc_kp != abc.kp
+    {
+        return Err(HmmerError::InvalidArg(
+            "model, background and profile alphabets must match".into(),
+        ));
+    }
+    if hmm.t.len() <= m || hmm.mat.len() <= m || hmm.mat[1..=m].iter().any(|row| row.len() < abc.k)
+    {
+        return Err(HmmerError::InvalidArg(
+            "model probability tables are too short".into(),
+        ));
+    }
+    gm.check_capacity(m)
+}
+
 /// Configure a search profile from an HMM, background, mode and target
 /// length (port of `p7_ProfileConfig`).
 ///
@@ -434,15 +500,14 @@ fn f_expect_sc_vec(abc: &Alphabet, sc: &mut [f32], p: &[f32]) {
 /// not change `bg` or an already converted optimized profile.
 ///
 /// Returns [`HmmerError::Alphabet`], leaving `gm` unchanged, if the HMM's
-/// alphabet type is unknown.
-///
-/// # Panics
-///
-/// Panics if the output score buffers are too small or the HMM has no nodes.
-/// Alphabet compatibility and valid mode/length values are caller prerequisites
-/// and are not checked.
+/// alphabet type is unknown, and [`HmmerError::InvalidArg`] or
+/// [`HmmerError::Range`], also leaving `gm` unchanged, if the model has no
+/// nodes, its tables, `bg` or `gm` do not fit its size and alphabet, or `l`
+/// is negative. Probability values are not checked here
+/// ([`Profile::from_hmm`] checks them).
 pub fn profile_config(hmm: &Hmm, bg: &Bg, gm: &mut Profile, l: i32, mode: i32) -> HmmerResult<()> {
     let abc = Alphabet::new(hmm.abc_type)?;
+    check_config_shapes(hmm, bg, gm, &abc, l)?;
 
     gm.m = hmm.m;
     gm.max_length = hmm.max_length;

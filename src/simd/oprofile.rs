@@ -655,6 +655,42 @@ fn fb_conversion(gm: &Profile) -> FbConversion {
 }
 
 impl OProfile {
+    /// C: none (Rust-only)
+    ///
+    /// Check that the striped tables have the sizes [`Self::convert`] gives
+    /// an `M`-node model in an alphabet of `Kp` codes (`self.m`,
+    /// `self.abc_kp`), which the SIMD kernels index without bounds checks.
+    pub(crate) fn check_shape(&self) -> crate::errors::HmmerResult<()> {
+        let (m, kp) = (self.m, self.abc_kp);
+        let (qb, qw, qf) = (nqb(m), nqw(m), nqf(m));
+        let rows_ok = |rows: usize, q: usize| rows == kp && q > 0;
+        let ok = m > 0
+            && kp >= 4
+            && self.abc_k + 3 <= kp
+            && rows_ok(self.rbv.len(), qb)
+            && self.rbv.iter().all(|r| r.len() == qb)
+            && rows_ok(self.sbv.len(), qb)
+            && self.sbv.iter().all(|r| r.len() == qb + 17)
+            && rows_ok(self.rwv.len(), qw)
+            && self.rwv.iter().all(|r| r.len() == qw)
+            && self.twv.len() == 8 * qw
+            && rows_ok(self.rfv.len(), qf)
+            && self.rfv.iter().all(|r| r.len() == qf)
+            && self.tfv.len() == 8 * qf;
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let ok = ok
+            && self.rfv_a.len() == kp
+            && self.rfv_a.iter().all(|r| r.len() == qf)
+            && self.tfv_a.len() == 8 * qf;
+        if ok {
+            Ok(())
+        } else {
+            Err(crate::errors::HmmerError::InvalidArg(
+                "optimized profile tables do not fit its model size and alphabet".into(),
+            ))
+        }
+    }
+
     /// Convert a standard `Profile` into the SSE-striped optimized profile.
     ///
     /// Ports C `p7_oprofile_Convert()`: runs the MSV (byte), Viterbi (word),
