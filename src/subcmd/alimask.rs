@@ -499,11 +499,14 @@ fn write_summary_report_to<W: Write + ?Sized>(
         "# input alignment file:             {}",
         args.msafile.display()
     )?;
-    if (args.alirange.is_some() || args.modelrange.is_some()) && args.outfile.is_some() {
+    if let (true, Some(outfile)) = (
+        args.alirange.is_some() || args.modelrange.is_some(),
+        args.outfile.as_ref(),
+    ) {
         writeln!(
             out,
             "# output alignment file:            {}",
-            args.outfile.as_ref().unwrap().display()
+            outfile.display()
         )?;
     }
     if let Some(ref range) = args.alirange {

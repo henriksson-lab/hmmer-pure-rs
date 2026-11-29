@@ -7,6 +7,9 @@
 // CLI code: these modules are rewritten as thin wrappers during the refactor
 // (REFACTOR_PLAN.md); until then they are exempt from the library no-panic lints.
 #![allow(
+    // Options structs are #[non_exhaustive]: the CLI sets fields on a default
+    // value, as library users must.
+    clippy::field_reassign_with_default,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,

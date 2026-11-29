@@ -267,7 +267,7 @@ struct SearchHit {
 }
 
 enum ServerState {
-    Hmm(HmmDbState),
+    Hmm(Box<HmmDbState>),
     Seq(SeqDbState),
 }
 
@@ -416,12 +416,12 @@ fn load_hmmdb(hmmdb: &Path) -> ServerState {
         });
     eprintln!("Profiles built");
 
-    ServerState::Hmm(HmmDbState {
+    ServerState::Hmm(Box::new(HmmDbState {
         path: hmmdb.to_path_buf(),
         scanner: std::sync::Mutex::new(scanner),
         models,
         serial_pool: serial_pool(),
-    })
+    }))
 }
 
 fn load_seqdb(seqdb: &PathBuf) -> ServerState {
