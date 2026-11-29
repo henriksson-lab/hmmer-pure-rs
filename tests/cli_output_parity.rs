@@ -14306,3 +14306,285 @@ fn hmmbuild_without_consensus_columns_fails_like_c() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// hmmpgmd master: one thread per client (C hmmdmstr.c `client_comm_thread`),
+// so an idle, stalled or vanished client never blocks the others.
+// ---------------------------------------------------------------------------
+
+/// A master serving three tutorial models (globins4, fn3, Pkinase).
+struct ConcurrentHmmpgmdMaster {
+    child: std::process::Child,
+    cport: u16,
+    wport: u16,
+    _dir: tempfile::TempDir,
+}
+
+impl ConcurrentHmmpgmdMaster {
+    fn start_hmmdb() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let hmmdb = dir.path().join("three.hmm");
+        let mut models = String::new();
+        for name in ["globins4.hmm", "fn3.hmm", "Pkinase.hmm"] {
+            models.push_str(&std::fs::read_to_string(format!("hmmer/tutorial/{name}")).unwrap());
+        }
+        std::fs::write(&hmmdb, models).unwrap();
+        Self::start(&["--hmmdb", hmmdb.to_str().unwrap()], dir)
+    }
+
+    fn start(db_args: &[&str], dir: tempfile::TempDir) -> Self {
+        let client_listener = bind_hmmpgmd_listener();
+        let cport = client_listener.local_addr().unwrap().port();
+        let worker_listener = bind_hmmpgmd_listener();
+        let wport = worker_listener.local_addr().unwrap().port();
+        drop(client_listener);
+        drop(worker_listener);
+
+        let mut args = vec!["pgmd".to_string(), "--master".to_string()];
+        args.extend(db_args.iter().map(|arg| arg.to_string()));
+        args.extend([
+            "--cport".to_string(),
+            cport.to_string(),
+            "--wport".to_string(),
+            wport.to_string(),
+        ]);
+        let child = Command::new(hmmer())
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut master = Self {
+            child,
+            cport,
+            wport,
+            _dir: dir,
+        };
+        // Wait until the client port is up. The probe connection closes at
+        // once; the master answers it on its own thread.
+        if let Err(err) = connect_with_deadline(cport, Duration::from_secs(10)) {
+            let _ = master.child.kill();
+            panic!("hmmpgmd master did not start: {err}");
+        }
+        master
+    }
+
+    fn connect(&self) -> TcpStream {
+        let stream = connect_with_deadline(self.cport, Duration::from_secs(5)).unwrap();
+        // A bound on failure only: a correct server answers well within it.
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .unwrap();
+        stream
+    }
+
+    /// Send `!shutdown` and require a clean exit.
+    fn shutdown(mut self) {
+        let mut stream = self.connect();
+        stream.write_all(b"!shutdown\n//\n").unwrap();
+        let (code, payload) = read_hmmpgmd_framed_reply(&mut stream).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(payload.len(), 122);
+        let status = wait_for_child(&mut self.child, Duration::from_secs(10));
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        assert!(
+            status.map(|status| status.success()).unwrap_or(false),
+            "master did not exit cleanly: {stderr}"
+        );
+        assert!(!stderr.contains("panicked"), "{stderr}");
+    }
+}
+
+impl Drop for ConcurrentHmmpgmdMaster {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read_hmmpgmd_framed_reply(stream: &mut TcpStream) -> std::io::Result<(u32, Vec<u8>)> {
+    let mut status = [0u8; 12];
+    stream.read_exact(&mut status)?;
+    let code = u32::from_be_bytes(status[0..4].try_into().unwrap());
+    let msg_size = u64::from_be_bytes(status[4..12].try_into().unwrap());
+    let mut payload = vec![0u8; msg_size as usize];
+    stream.read_exact(&mut payload)?;
+    Ok((code, payload))
+}
+
+fn hmmpgmd_hmmdb_request(fasta: &str) -> String {
+    format!("@--hmmdb 1\n{}//\n", fasta)
+}
+
+fn hbb_human_request() -> String {
+    hmmpgmd_hmmdb_request(&std::fs::read_to_string("hmmer/tutorial/HBB_HUMAN").unwrap())
+}
+
+/// 7LESS_DROME (Swiss-Prot text in the tutorial) as a FASTA query: it carries
+/// fn3 and Pkinase domains.
+fn sevenless_request() -> String {
+    let text = std::fs::read_to_string("hmmer/tutorial/7LESS_DROME").unwrap();
+    let seq: String = text
+        .lines()
+        .skip_while(|line| !line.starts_with("SQ "))
+        .skip(1)
+        .take_while(|line| !line.starts_with("//"))
+        .flat_map(|line| line.chars().filter(|c| c.is_ascii_alphabetic()))
+        .collect();
+    assert!(seq.len() > 2000);
+    hmmpgmd_hmmdb_request(&format!(">7LESS_DROME\n{seq}\n"))
+}
+
+fn hmmpgmd_search(master: &ConcurrentHmmpgmdMaster, request: &str) -> Vec<u8> {
+    let mut stream = master.connect();
+    stream.write_all(request.as_bytes()).unwrap();
+    let (code, payload) = read_hmmpgmd_framed_reply(&mut stream).unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&payload));
+    payload
+}
+
+#[test]
+fn hmmpgmd_master_serves_a_client_while_another_is_silent() {
+    let _guard = hmmpgmd_test_guard();
+    let master = ConcurrentHmmpgmdMaster::start_hmmdb();
+
+    // Client A connects first and says nothing; client A2 sends half a
+    // request and stalls. A one-client-at-a-time server would block on A.
+    let silent = master.connect();
+    let mut stalled = master.connect();
+    stalled.write_all(b"@--hmmdb 1\n>stalled\nACDEF").unwrap();
+
+    let payload = hmmpgmd_search(&master, &hbb_human_request());
+    assert_eq!(hmmpgmd_hit_names(&payload), vec!["globins4".to_string()]);
+
+    // Shutdown also completes while A and A2 are still connected.
+    master.shutdown();
+    drop(silent);
+    drop(stalled);
+}
+
+#[test]
+fn hmmpgmd_master_returns_each_concurrent_client_its_own_result() {
+    let _guard = hmmpgmd_test_guard();
+    let master = ConcurrentHmmpgmdMaster::start_hmmdb();
+    let globin = hbb_human_request();
+    let kinase = sevenless_request();
+
+    let expected_globin = hmmpgmd_search(&master, &globin);
+    let expected_kinase = hmmpgmd_search(&master, &kinase);
+    assert_eq!(
+        hmmpgmd_hit_names(&expected_globin),
+        vec!["globins4".to_string()]
+    );
+    let mut kinase_names = hmmpgmd_hit_names(&expected_kinase);
+    kinase_names.sort();
+    assert_eq!(kinase_names, vec!["Pkinase".to_string(), "fn3".to_string()]);
+
+    // Both clients send their whole request before either reads a reply,
+    // so both requests are outstanding at once.
+    for _ in 0..3 {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [globin.clone(), kinase.clone()]
+            .into_iter()
+            .map(|request| {
+                let mut stream = master.connect();
+                let barrier = std::sync::Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    stream.write_all(request.as_bytes()).unwrap();
+                    barrier.wait();
+                    read_hmmpgmd_framed_reply(&mut stream).unwrap()
+                })
+            })
+            .collect();
+        let replies: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(replies[0], (0, expected_globin.clone()));
+        assert_eq!(replies[1], (0, expected_kinase.clone()));
+    }
+
+    master.shutdown();
+}
+
+#[test]
+fn hmmpgmd_master_survives_clients_that_disconnect_mid_request() {
+    let _guard = hmmpgmd_test_guard();
+    let master = ConcurrentHmmpgmdMaster::start_hmmdb();
+    let globin = hbb_human_request();
+    let expected = hmmpgmd_search(&master, &globin);
+
+    // Client C stops halfway through a request and hangs up.
+    let mut partial = master.connect();
+    partial.write_all(b"@--hmmdb 1\n>partial\nVHLTPEE").unwrap();
+    drop(partial);
+
+    // Client D sends a full search and hangs up before reading the reply,
+    // while client E has a search outstanding at the same time.
+    let mut vanished = master.connect();
+    let mut waiting = master.connect();
+    vanished.write_all(sevenless_request().as_bytes()).unwrap();
+    waiting.write_all(globin.as_bytes()).unwrap();
+    drop(vanished);
+    assert_eq!(
+        read_hmmpgmd_framed_reply(&mut waiting).unwrap(),
+        (0, expected.clone())
+    );
+
+    // A later client still gets the right answer.
+    assert_eq!(hmmpgmd_search(&master, &globin), expected);
+    master.shutdown();
+}
+
+#[test]
+fn hmmpgmd_master_registers_a_worker_while_a_client_is_silent() {
+    let _guard = hmmpgmd_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let master_seqdb = dir.path().join("master-targets.fa");
+    let worker_seqdb = dir.path().join("worker-targets.fa");
+    std::fs::write(&master_seqdb, ">master_only\nYYYYYYYYYYYYYYYYYYYY\n").unwrap();
+    std::fs::write(&worker_seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    let mut master =
+        ConcurrentHmmpgmdMaster::start(&["--seqdb", master_seqdb.to_str().unwrap()], dir);
+    let silent = master.connect();
+
+    // Follow the master's stderr until it reports the worker registered.
+    let stderr = master.child.stderr.take().unwrap();
+    let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("Worker initialized") {
+                let _ = registered_tx.send(());
+            }
+        }
+    });
+    let mut worker = Command::new(hmmer())
+        .args([
+            "pgmd",
+            "--worker",
+            "127.0.0.1",
+            "--wport",
+            &master.wport.to_string(),
+            "--seqdb",
+            worker_seqdb.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    registered_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("worker never registered with the master");
+
+    // Only the worker's database holds target1.
+    let hmm = std::fs::read_to_string("hmmer/testsuite/20aa.hmm").unwrap();
+    let payload = hmmpgmd_search(&master, &format!("@--seqdb 1\n{hmm}"));
+    assert_eq!(hmmpgmd_hit_names(&payload), vec!["target1".to_string()]);
+
+    master.shutdown();
+    let worker_status = wait_for_child(&mut worker, Duration::from_secs(10));
+    assert!(worker_status.map(|s| s.success()).unwrap_or(false));
+    drop(silent);
+}

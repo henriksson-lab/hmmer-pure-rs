@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -493,6 +493,28 @@ fn seqdb_cache_id(seqdb: &PathBuf) -> String {
     fields.collect::<Vec<_>>().join(" ")
 }
 
+/// One unit of work for the search dispatcher. The job carries its own
+/// reply channel, so its result goes back to the client thread that queued it.
+type DispatchJob = Box<dyn FnOnce(&ServerState, &WorkerPool) + Send>;
+
+/// C: none (Rust-only). Lock the worker pool, recovering it if a thread
+/// panicked while holding the lock: the pool is a plain `Vec` of connections
+/// and stays consistent, so a poisoned lock must not stop the server.
+fn lock_worker_pool(worker_pool: &WorkerPool) -> std::sync::MutexGuard<'_, Vec<WorkerConnection>> {
+    worker_pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// C: master_process (hmmer/src/hmmdmstr.c): start the worker listener, the
+/// client listener (`client_comm_thread`), and the search loop that pops
+/// queued commands (`workerside_loop`).
+///
+/// Like C, each client connection gets its own thread and there is no limit
+/// on how many connections may be open at once (`--ccncts` is only the
+/// listen backlog). Searches are serialized through one dispatcher thread,
+/// as C serializes them through its command queue, so a client that is
+/// idle or mid-request blocks nobody.
 fn run_master(
     state: ServerState,
     cport: u16,
@@ -503,31 +525,126 @@ fn run_master(
     let worker_listener = bind_listener("0.0.0.0", wport, "worker", wcncts);
     let worker_pool = Arc::new(Mutex::new(Vec::new()));
     let worker_init_body = Arc::new(master_init_body(&state));
-    thread::spawn({
-        let worker_pool = Arc::clone(&worker_pool);
-        let worker_init_body = Arc::clone(&worker_init_body);
-        move || accept_workers(worker_listener, worker_pool, worker_init_body)
-    });
+    let spawned = thread::Builder::new()
+        .name("hmmpgmd-workerside".to_string())
+        .spawn({
+            let worker_pool = Arc::clone(&worker_pool);
+            let worker_init_body = Arc::clone(&worker_init_body);
+            move || accept_workers(worker_listener, worker_pool, worker_init_body)
+        });
+    if let Err(e) = spawned {
+        eprintln!("Error starting the worker listener thread: {e}");
+        return ExitCode::FAILURE;
+    }
 
     let listener = bind_listener("0.0.0.0", cport, "client", ccncts);
+    let state = Arc::new(state);
 
+    let (job_tx, job_rx) = mpsc::channel::<DispatchJob>();
+    let spawned = thread::Builder::new()
+        .name("hmmpgmd-dispatcher".to_string())
+        .spawn({
+            let state = Arc::clone(&state);
+            let worker_pool = Arc::clone(&worker_pool);
+            move || dispatch_loop(job_rx, &state, &worker_pool)
+        });
+    if let Err(e) = spawned {
+        eprintln!("Error starting the search dispatcher thread: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>();
+    let spawned = thread::Builder::new()
+        .name("hmmpgmd-clientside".to_string())
+        .spawn(move || accept_clients(listener, state, job_tx, shutdown_tx));
+    if let Err(e) = spawned {
+        eprintln!("Error starting the client listener thread: {e}");
+        return ExitCode::FAILURE;
+    }
+
+    // Wait for a client's `!shutdown` to finish. The client listener never
+    // returns, so the channel does not close in practice; if it did, stop
+    // rather than hang.
+    let _ = shutdown_rx.recv();
+    ExitCode::SUCCESS
+}
+
+/// C: workerside_loop (hmmer/src/hmmdmstr.c): pop queued commands one at a
+/// time and run them. Each job sends its result back to its own client
+/// thread; a job whose client has gone away just drops its result.
+fn dispatch_loop(jobs: mpsc::Receiver<DispatchJob>, state: &ServerState, worker_pool: &WorkerPool) {
+    for job in jobs {
+        let run = std::panic::AssertUnwindSafe(|| job(state, worker_pool));
+        if std::panic::catch_unwind(run).is_err() {
+            eprintln!("Search request failed unexpectedly; continuing");
+        }
+    }
+}
+
+/// C: none (Rust-only). Queue `work` on the search dispatcher and wait for
+/// its result.
+fn dispatch<T: Send + 'static>(
+    jobs: &mpsc::Sender<DispatchJob>,
+    work: impl FnOnce(&ServerState, &WorkerPool) -> T + Send + 'static,
+) -> std::io::Result<T> {
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    jobs.send(Box::new(move |state, worker_pool| {
+        // The client may have disconnected; then nobody wants the result.
+        let _ = reply_tx.send(work(state, worker_pool));
+    }))
+    .map_err(|_| std::io::Error::other("search dispatcher is not running"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| std::io::Error::other("search request was dropped"))
+}
+
+/// C: client_comm_thread (hmmer/src/hmmdmstr.c): accept clients and give each
+/// connection its own thread. If a thread cannot be started, that one
+/// connection is closed and the server keeps accepting.
+fn accept_clients(
+    listener: TcpListener,
+    state: Arc<ServerState>,
+    jobs: mpsc::Sender<DispatchJob>,
+    shutdown: mpsc::Sender<()>,
+) {
     for stream in listener.incoming() {
         match stream {
-            Ok(mut stream) => match handle_client(&state, &worker_pool, &mut stream) {
-                Ok(true) => {}
-                Ok(false) => break,
-                Err(e) => eprintln!("Connection error: {}", e),
-            },
+            Ok(stream) => {
+                let state = Arc::clone(&state);
+                let jobs = jobs.clone();
+                let shutdown = shutdown.clone();
+                let spawned = thread::Builder::new()
+                    .name("hmmpgmd-client".to_string())
+                    .spawn(move || clientside_thread(stream, &state, &jobs, &shutdown));
+                if let Err(e) = spawned {
+                    eprintln!("Error starting a client thread: {e}");
+                }
+            }
             Err(e) => eprintln!("Connection error: {}", e),
         }
     }
+}
 
-    ExitCode::SUCCESS
+/// C: clientside_thread (hmmer/src/hmmdmstr.c): serve one client connection,
+/// then close it. A `!shutdown` that completes stops the server.
+fn clientside_thread(
+    mut stream: TcpStream,
+    state: &ServerState,
+    jobs: &mpsc::Sender<DispatchJob>,
+    shutdown: &mpsc::Sender<()>,
+) {
+    match handle_client(state, jobs, &mut stream) {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = shutdown.send(());
+        }
+        Err(e) => eprintln!("Connection error: {}", e),
+    }
 }
 
 fn handle_client(
     state: &ServerState,
-    worker_pool: &WorkerPool,
+    jobs: &mpsc::Sender<DispatchJob>,
     stream: &mut TcpStream,
 ) -> std::io::Result<bool> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -547,7 +664,7 @@ fn handle_client(
     }
 
     if request.trim_start().starts_with('!') {
-        return handle_control_client(worker_pool, stream, reader, request);
+        return handle_control_client(jobs, stream, reader, request);
     }
 
     if request.trim_start().starts_with('@') {
@@ -573,25 +690,29 @@ fn handle_client(
                     return Ok(true);
                 }
                 let (nmodels, nseqs) = searched_counts(state, &command.query);
-                let payload =
-                    match run_worker_pool_search(worker_pool, &request, &command, nmodels, nseqs) {
-                        Ok(Some(payload)) => payload,
-                        Ok(None) => match run_query(state, &command, SearchRuntime::default()) {
-                            Ok(mut results) => {
-                                serialize_c_search_payload(nmodels, nseqs, &mut results)
-                            }
-                            Err(e) => {
-                                write_c_error(stream, &e.to_string())?;
-                                stream.flush()?;
-                                return Ok(true);
-                            }
-                        },
-                        Err(e) => {
-                            write_c_error(stream, &e.to_string())?;
-                            stream.flush()?;
-                            return Ok(true);
-                        }
-                    };
+                let search = dispatch(
+                    jobs,
+                    move |state, worker_pool| match run_worker_pool_search(
+                        worker_pool,
+                        &request,
+                        &command,
+                        nmodels,
+                        nseqs,
+                    )? {
+                        Some(payload) => Ok(payload),
+                        None => run_query(state, &command, SearchRuntime::default()).map(
+                            |mut results| serialize_c_search_payload(nmodels, nseqs, &mut results),
+                        ),
+                    },
+                )?;
+                let payload = match search {
+                    Ok(payload) => payload,
+                    Err(e) => {
+                        write_c_error(stream, &e.to_string())?;
+                        stream.flush()?;
+                        return Ok(true);
+                    }
+                };
                 write_c_status(stream, 0, payload.len() as u64)?;
                 stream.write_all(&payload)?;
             }
@@ -613,7 +734,9 @@ fn handle_client(
             seqdb_ranges: None,
             db_slice: None,
         };
-        let mut results = run_query(state, &command, SearchRuntime::default())?;
+        let mut results = dispatch(jobs, move |state, _| {
+            run_query(state, &command, SearchRuntime::default())
+        })??;
         write_hit_response(stream, &mut results);
     }
 
@@ -622,7 +745,7 @@ fn handle_client(
 }
 
 fn handle_control_client(
-    worker_pool: &WorkerPool,
+    jobs: &mpsc::Sender<DispatchJob>,
     stream: &mut TcpStream,
     mut reader: BufReader<TcpStream>,
     first_request: String,
@@ -630,7 +753,7 @@ fn handle_control_client(
     let mut request = first_request;
     loop {
         if request.trim_start().starts_with("!shutdown") {
-            shutdown_worker_pool(worker_pool)?;
+            dispatch(jobs, |_, worker_pool| shutdown_worker_pool(worker_pool))??;
             write_c_status(stream, 0, HMMD_SEARCH_STATS_SIZE as u64)?;
             write_c_stats(stream, 0, 0, 0)?;
             stream.flush()?;
@@ -1010,9 +1133,7 @@ fn run_worker_pool_search(
     total_nseqs: u64,
 ) -> std::io::Result<Option<Vec<u8>>> {
     let active_workers = {
-        let mut workers = worker_pool
-            .lock()
-            .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
+        let mut workers = lock_worker_pool(worker_pool);
         if workers.is_empty() {
             return Ok(None);
         }
@@ -1031,9 +1152,7 @@ fn run_worker_pool_search(
     let complete = partials.len() == sharded_requests.len();
 
     if !surviving_workers.is_empty() {
-        let mut workers = worker_pool
-            .lock()
-            .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
+        let mut workers = lock_worker_pool(worker_pool);
         workers.append(&mut surviving_workers);
     }
     if let Some(message) = search_error {
@@ -1054,9 +1173,7 @@ fn run_worker_pool_search(
 
     {
         let active_workers = {
-            let mut workers = worker_pool
-                .lock()
-                .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
+            let mut workers = lock_worker_pool(worker_pool);
             if workers.is_empty() {
                 return Ok(None);
             }
@@ -1074,9 +1191,7 @@ fn run_worker_pool_search(
             run_worker_connections_search(active_workers, &sharded_requests);
         let complete = partials.len() == sharded_requests.len();
         if !surviving_workers.is_empty() {
-            let mut workers = worker_pool
-                .lock()
-                .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
+            let mut workers = lock_worker_pool(worker_pool);
             workers.append(&mut surviving_workers);
         }
         if let Some(message) = search_error {
@@ -1686,9 +1801,7 @@ fn run_worker_connection_search(
 }
 
 fn shutdown_worker_pool(worker_pool: &WorkerPool) -> std::io::Result<()> {
-    let mut workers = worker_pool
-        .lock()
-        .map_err(|_| std::io::Error::other("worker pool lock poisoned"))?;
+    let mut workers = lock_worker_pool(worker_pool);
     while !workers.is_empty() {
         match shutdown_worker_connection(&mut workers[0].stream) {
             Ok(()) => {
@@ -3259,17 +3372,19 @@ fn accept_workers(listener: TcpListener, worker_pool: WorkerPool, init_body: Arc
             Ok(mut stream) => {
                 let worker_pool = Arc::clone(&worker_pool);
                 let init_body = Arc::clone(&init_body);
-                thread::spawn(move || {
-                    if let Err(e) = initialize_worker(&mut stream, &init_body) {
-                        eprintln!("Worker connection error: {}", e);
-                        return;
-                    }
-                    eprintln!("Worker initialized");
-                    match worker_pool.lock() {
-                        Ok(mut workers) => workers.push(WorkerConnection { stream }),
-                        Err(_) => eprintln!("Worker pool lock poisoned"),
-                    }
-                });
+                let spawned = thread::Builder::new()
+                    .name("hmmpgmd-worker".to_string())
+                    .spawn(move || {
+                        if let Err(e) = initialize_worker(&mut stream, &init_body) {
+                            eprintln!("Worker connection error: {}", e);
+                            return;
+                        }
+                        eprintln!("Worker initialized");
+                        lock_worker_pool(&worker_pool).push(WorkerConnection { stream });
+                    });
+                if let Err(e) = spawned {
+                    eprintln!("Error starting a worker thread: {e}");
+                }
             }
             Err(e) => eprintln!("Worker accept error: {}", e),
         }
