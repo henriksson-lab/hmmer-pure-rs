@@ -41,7 +41,10 @@ pub use crate::util::scorematrix::{is_known_builtin_score_matrix_name, ScoreMatr
 ///
 /// The returned core HMM is not E-value calibrated and has no computed
 /// consensus/composition annotation. Use [`Builder::single_builder`] for
-/// the complete construction workflow. Undersized input arrays may panic.
+/// the complete construction workflow. Nodes past the end of an undersized
+/// `dsq` or `q`, and residues missing from a short `f`, get background (or
+/// zero) probabilities instead of panicking; [`Builder::single_builder`]
+/// rejects such input.
 #[allow(clippy::too_many_arguments)]
 pub fn seqmodel(
     abc: &Alphabet,
@@ -55,26 +58,34 @@ pub fn seqmodel(
 ) -> Hmm {
     let k = abc.k;
     let mut hmm = Hmm::new(m, abc.abc_type, k);
+    // Background over the K canonical residues; a short `f` is padded with
+    // zeros rather than indexed past its end.
+    let bgk: Vec<f32> = (0..k).map(|x| f.get(x).copied().unwrap_or(0.0)).collect();
 
     for node in 0..=m {
         // Use rows of P matrix as source of match emission vectors.
         // C: esl_vec_D2F(Q->mx[(int) dsq[k]], abc->K, hmm->mat[k]).
         if node > 0 {
-            let residue = dsq[node] as usize;
-            if residue < q.len() {
-                for x in 0..k {
-                    hmm.mat[node][x] = q[residue][x] as f32;
+            let row = dsq
+                .get(node)
+                .and_then(|&residue| q.get(residue as usize))
+                .filter(|row| row.len() >= k);
+            match row {
+                Some(row) => {
+                    for x in 0..k {
+                        hmm.mat[node][x] = row[x] as f32;
+                    }
                 }
-            } else {
-                // Not reachable for a validly digitized sequence; every digital
-                // code is < Kp. Kept so a malformed dsq degrades to background
-                // rather than panicking.
-                hmm.mat[node][..k].copy_from_slice(&f[..k]);
+                // Not reachable for a validly digitized sequence; every
+                // digital code is < Kp. Kept so a malformed dsq (or one
+                // shorter than `m`) degrades to background rather than
+                // panicking.
+                None => hmm.mat[node].copy_from_slice(&bgk),
             }
         }
 
         // Set inserts to background for now. This will be improved.
-        hmm.ins[node][..k].copy_from_slice(&f[..k]);
+        hmm.ins[node].copy_from_slice(&bgk);
 
         hmm.t[node][MM] = (1.0 - 2.0 * popen) as f32;
         hmm.t[node][MI] = popen as f32;

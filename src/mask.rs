@@ -73,6 +73,7 @@ pub fn model_columns(
             }
             let abc = Alphabet::new(alphabet)?;
             msa.validate_digitizable(&abc)?;
+            builder::check_msa_shape(msa, &abc)?;
             builder::model_mask_from_msa(
                 msa,
                 &abc,
@@ -111,6 +112,7 @@ pub fn model_ranges_to_alignment(
                     "Mask ranges can not start before position 1; start 0 is invalid".into(),
                 ));
             }
+            check_range_order(start, end)?;
             match (columns.get(start - 1), columns.get(end.wrapping_sub(1))) {
                 (Some(&a), Some(&b)) if end >= 1 => Ok((a, b)),
                 _ => Err(HmmerError::InvalidArg(format!(
@@ -159,6 +161,7 @@ pub fn range_mask(
                 "Mask ranges can not start before position 1; start 0 is invalid".into(),
             ));
         }
+        check_range_order(start, end)?;
         if end > alen {
             return Err(HmmerError::InvalidArg(format!(
                 "Maximum mask range {end} exceeds alignment length {alen}"
@@ -169,4 +172,15 @@ pub fn range_mask(
         }
     }
     Ok(mask)
+}
+
+/// C: the range check in alimask.c `main` ("<from> can not be larger than
+/// <to>").
+fn check_range_order(start: usize, end: usize) -> HmmerResult<()> {
+    if start > end {
+        return Err(HmmerError::InvalidArg(format!(
+            "In range ({start}..{end}) <from> can not be larger than <to>"
+        )));
+    }
+    Ok(())
 }

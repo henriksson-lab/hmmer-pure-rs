@@ -95,7 +95,7 @@ impl SequenceScoring {
                 "pextend must be >= 0 and < 1".into(),
             ));
         }
-        Ok(())
+        self.calibration.validate()
     }
 }
 
@@ -180,10 +180,16 @@ impl SequenceModelBuilder {
 
     /// Build and calibrate the model for `query`, named after it.
     ///
-    /// C: p7_SingleBuilder (hmmer/src/p7_builder.c). Calibration failures
-    /// return [`HmmerError::General`].
+    /// C: p7_SingleBuilder (hmmer/src/p7_builder.c). An empty query returns
+    /// [`HmmerError::InvalidArg`]; calibration failures return
+    /// [`HmmerError::General`].
     pub fn build(&self, query: &Sequence) -> HmmerResult<Hmm> {
         crate::search::validate_target(query, &self.alphabet)?;
+        if query.n == 0 {
+            // phmmer.c/jackhmmer.c skip zero-length queries; a model needs
+            // at least one residue.
+            return Err(HmmerError::InvalidArg("query sequence is empty".into()));
+        }
         self.builder
             .single_builder(
                 &query.name,

@@ -18,8 +18,8 @@ pub enum PriorStrategy {
 /// single Dirichlet component is enough (e.g. transitions).
 /// Supply nonnegative counts and prior parameters in identical category
 /// order, normally with equal lengths and positive total mass.
-/// An `alpha` shorter than `counts` can panic; extra alpha entries affect
-/// the denominator and should not be supplied.
+/// Missing `alpha` entries count as zero; extra alpha entries affect the
+/// denominator and should not be supplied.
 pub fn apply_dirichlet(counts: &[f32], alpha: &[f32]) -> Vec<f32> {
     let alpha_d: Vec<f64> = alpha.iter().map(|&v| v as f64).collect();
     apply_dirichlet_f64(counts, &alpha_d)
@@ -36,7 +36,7 @@ fn apply_dirichlet_f64(counts: &[f32], alpha: &[f64]) -> Vec<f32> {
 
     if total > 0.0 {
         for i in 0..k {
-            result[i] = (counts[i] as f64 + alpha[i]) / total;
+            result[i] = (counts[i] as f64 + alpha.get(i).copied().unwrap_or(0.0)) / total;
         }
     }
 
@@ -364,8 +364,12 @@ pub fn apply_priors(hmm: &mut crate::hmm::Hmm) {
 /// without pseudocounts, and `Laplace` adds uniform pseudocounts. Call this
 /// after counting and effective-sequence weighting, before calibration or
 /// scoring-profile configuration; applying it again treats probabilities
-/// as counts. Terminal transition conventions are enforced.
+/// as counts. Terminal transition conventions are enforced. A model whose
+/// tables do not match its dimensions is left unchanged.
 pub fn apply_priors_with_strategy(hmm: &mut crate::hmm::Hmm, strategy: PriorStrategy) {
+    if hmm.check_shape().is_err() {
+        return;
+    }
     match strategy {
         PriorStrategy::Default => apply_default_priors(hmm),
         PriorStrategy::None => apply_none_priors(hmm),

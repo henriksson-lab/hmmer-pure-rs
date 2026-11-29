@@ -119,6 +119,8 @@ impl BuildOptions {
             unit("symfrac", symfrac)?;
         }
         unit("fragment_threshold", self.fragment_threshold)?;
+        builder::validate_strategies(self.weighting, self.effective_seqs)?;
+        self.calibration.validate()?;
         if self.gap_open.is_some_and(|p| !(0.0..0.5).contains(&p)) {
             return Err(HmmerError::InvalidArg(
                 "gap_open must be >= 0 and < 0.5".into(),
@@ -241,8 +243,10 @@ impl ModelBuilder {
     /// Build and calibrate a model from `msa`, named after it, with the
     /// alignment's accession, description and Stockholm cutoffs.
     ///
-    /// Errors: residues outside the alphabet ([`HmmerError::Format`]),
+    /// Errors: residues outside the alphabet, or rows that do not match
+    /// `nseq`/`alen` ([`HmmerError::Format`]),
     /// `--hand` without reference annotation ([`HmmerError::Format`]),
+    /// no consensus columns ([`HmmerError::General`]),
     /// calibration failure ([`HmmerError::General`]).
     ///
     /// C: one alignment of hmmbuild.c `usual_master`: `p7_SingleBuilder` (one
@@ -250,6 +254,7 @@ impl ModelBuilder {
     /// `apply_fixed_gap_params`.
     pub fn build(&self, msa: &Msa) -> HmmerResult<Hmm> {
         msa.validate_digitizable(&self.alphabet)?;
+        builder::check_msa_shape(msa, &self.alphabet)?;
         let hand = self.hand();
         if hand && msa.rf.is_none() {
             return Err(HmmerError::Format(
@@ -359,6 +364,7 @@ impl ModelBuilder {
     /// `esl_msafile_Write(.., eslMSAFILE_STOCKHOLM)` in hmmbuild.c.
     pub fn write_processed_alignment(&self, out: &mut dyn Write, msa: &Msa) -> HmmerResult<()> {
         msa.validate_digitizable(&self.alphabet)?;
+        builder::check_msa_shape(msa, &self.alphabet)?;
         let abc = &self.alphabet;
         let hand = self.hand();
         let weighting = self.options.weighting;

@@ -93,33 +93,13 @@ pub fn cluster(
             continue;
         }
 
-        let mut imin = usize::MAX;
-        let mut imax = 0usize;
-        let mut jmin = usize::MAX;
-        let mut jmax = 0usize;
-        let mut kmin = usize::MAX;
-        let mut kmax = 0usize;
-        let mut mmin = usize::MAX;
-        let mut mmax = 0usize;
-
-        for &idx in &members {
-            imin = imin.min(segments[idx].i);
-            imax = imax.max(segments[idx].i);
-            jmin = jmin.min(segments[idx].j);
-            jmax = jmax.max(segments[idx].j);
-            kmin = kmin.min(segments[idx].k);
-            kmax = kmax.max(segments[idx].k);
-            mmin = mmin.min(segments[idx].m);
-            mmax = mmax.max(segments[idx].m);
-        }
-
         let epc_threshold = ((trace_count as f32) * params.min_endpointp).ceil() as usize;
         let epc_threshold = epc_threshold.max(1);
 
-        let best_i = left_endpoint(&members, segments, |s| s.i, imin, imax, epc_threshold);
-        let best_k = left_endpoint(&members, segments, |s| s.k, kmin, kmax, epc_threshold);
-        let best_j = right_endpoint(&members, segments, |s| s.j, jmin, jmax, epc_threshold);
-        let best_m = right_endpoint(&members, segments, |s| s.m, mmin, mmax, epc_threshold);
+        let best_i = left_endpoint(&members, segments, |s| s.i, epc_threshold);
+        let best_k = left_endpoint(&members, segments, |s| s.k, epc_threshold);
+        let best_j = right_endpoint(&members, segments, |s| s.j, epc_threshold);
+        let best_m = right_endpoint(&members, segments, |s| s.m, epc_threshold);
 
         #[cfg(feature = "tracehash")]
         trace_cluster_candidate(
@@ -129,14 +109,6 @@ pub fn cluster(
             &members,
             trace_count,
             epc_threshold,
-            imin,
-            imax,
-            jmin,
-            jmax,
-            kmin,
-            kmax,
-            mmin,
-            mmax,
             best_i,
             best_j,
             best_k,
@@ -168,14 +140,16 @@ pub fn cluster(
     let mut dominated = vec![false; envelopes.len()];
     for d in 0..envelopes.len() {
         for d2 in (d + 1)..envelopes.len() {
-            let nov = envelopes[d].jenv.min(envelopes[d2].jenv) as isize
-                - envelopes[d].ienv.max(envelopes[d2].ienv) as isize
+            // i128: coordinates are caller-supplied usizes, so the C int
+            // arithmetic must not wrap or overflow here.
+            let nov = envelopes[d].jenv.min(envelopes[d2].jenv) as i128
+                - envelopes[d].ienv.max(envelopes[d2].ienv) as i128
                 + 1;
             if nov == 0 {
                 break;
             }
-            let n = (envelopes[d].jenv - envelopes[d].ienv + 1)
-                .min(envelopes[d2].jenv - envelopes[d2].ienv + 1);
+            let n = (envelopes[d].jenv as i128 - envelopes[d].ienv as i128 + 1)
+                .min(envelopes[d2].jenv as i128 - envelopes[d2].ienv as i128 + 1);
             if (nov as f32) / (n as f32) >= 0.8 {
                 if envelopes[d].posterior > envelopes[d2].posterior {
                     dominated[d2] = true;
@@ -236,19 +210,21 @@ fn trace_cluster_candidate(
     members: &[usize],
     trace_count: usize,
     endpoint_threshold: usize,
-    imin: usize,
-    imax: usize,
-    jmin: usize,
-    jmax: usize,
-    kmin: usize,
-    kmax: usize,
-    mmin: usize,
-    mmax: usize,
     best_i: usize,
     best_j: usize,
     best_k: usize,
     best_m: usize,
 ) {
+    let span = |coord: fn(&SegmentPair) -> usize| {
+        members.iter().map(|&idx| coord(&segments[idx])).fold(
+            (usize::MAX, 0usize),
+            |(lo, hi), v| (lo.min(v), hi.max(v)),
+        )
+    };
+    let (imin, imax) = span(|s| s.i);
+    let (jmin, jmax) = span(|s| s.j);
+    let (kmin, kmax) = span(|s| s.k);
+    let (mmin, mmax) = span(|s| s.m);
     let mut th = tracehash::th_call!("spensemble_cluster_candidate");
     th.input_usize(ntraces);
     th.input_usize(segments.len());
@@ -295,15 +271,17 @@ fn segments_overlap(a: &SegmentPair, b: &SegmentPair, params: &ClusterParams) ->
     }
 
     // Diagonal proximity
-    let diag_a_start = (a.i as i64) - (a.k as i64);
-    let diag_b_start = (b.i as i64) - (b.k as i64);
-    let diag_a_end = (a.j as i64) - (a.m as i64);
-    let diag_b_end = (b.j as i64) - (b.m as i64);
+    // i128 so that no caller-supplied usize coordinate can overflow.
+    let diag_a_start = (a.i as i128) - (a.k as i128);
+    let diag_b_start = (b.i as i128) - (b.k as i128);
+    let diag_a_end = (a.j as i128) - (a.m as i128);
+    let diag_b_end = (b.j as i128) - (b.m as i128);
 
-    let start_diff = (diag_a_start - diag_b_start).unsigned_abs() as usize;
-    let end_diff = (diag_a_end - diag_b_end).unsigned_abs() as usize;
+    let start_diff = (diag_a_start - diag_b_start).unsigned_abs();
+    let end_diff = (diag_a_end - diag_b_end).unsigned_abs();
+    let max_diagdiff = params.max_diagdiff as u128;
 
-    start_diff <= params.max_diagdiff || end_diff <= params.max_diagdiff
+    start_diff <= max_diagdiff || end_diff <= max_diagdiff
 }
 
 /// Overlap fraction of two closed intervals, normalized by either the smaller
@@ -316,13 +294,14 @@ fn overlap_fraction(
     include_endpoint: bool,
     of_smaller: bool,
 ) -> f32 {
-    let endpoint = if include_endpoint { 1isize } else { 0isize };
-    let overlap_len = a_end.min(b_end) as isize - a_start.max(b_start) as isize + endpoint;
+    // i128 so that no caller-supplied usize coordinate can overflow.
+    let endpoint = if include_endpoint { 1i128 } else { 0i128 };
+    let overlap_len = a_end.min(b_end) as i128 - a_start.max(b_start) as i128 + endpoint;
     if overlap_len <= 0 {
         return 0.0;
     }
-    let a_len = a_end - a_start + 1;
-    let b_len = b_end - b_start + 1;
+    let a_len = a_end as i128 - a_start as i128 + 1;
+    let b_len = b_end as i128 - b_start as i128 + 1;
     let denom = if of_smaller {
         a_len.min(b_len)
     } else {
@@ -333,65 +312,71 @@ fn overlap_fraction(
 
 /// Pick the leftmost coordinate whose member count meets `threshold` (consensus
 /// start endpoint). Falls back to the most-frequent coord if none qualifies.
-fn left_endpoint<F>(
+/// C: the endpoint-count loops of p7_spensemble_Cluster (p7_spensemble.c)
+///
+/// How many cluster members have each value of `coord`, in increasing order
+/// of the value. C counts into an array spanning `min..=max`; a sparse map
+/// gives the same answers without allocating that span, which for
+/// caller-supplied segments can be arbitrarily wide.
+fn endpoint_counts<F>(
     members: &[usize],
     segments: &[SegmentPair],
     coord: F,
-    min_coord: usize,
-    max_coord: usize,
-    threshold: usize,
-) -> usize
+) -> std::collections::BTreeMap<usize, usize>
 where
     F: Fn(&SegmentPair) -> usize,
 {
-    let mut counts = vec![0usize; max_coord - min_coord + 1];
+    let mut counts = std::collections::BTreeMap::new();
     for &idx in members {
-        counts[coord(&segments[idx]) - min_coord] += 1;
+        *counts.entry(coord(&segments[idx])).or_insert(0usize) += 1;
     }
-    for (offset, &count) in counts.iter().enumerate() {
-        if count >= threshold {
-            return min_coord + offset;
-        }
-    }
-    min_coord + argmax_first(&counts)
+    counts
 }
 
-/// Pick the rightmost coordinate whose member count meets `threshold` (consensus
-/// end endpoint). Falls back to the most-frequent coord if none qualifies.
-fn right_endpoint<F>(
-    members: &[usize],
-    segments: &[SegmentPair],
-    coord: F,
-    min_coord: usize,
-    max_coord: usize,
-    threshold: usize,
-) -> usize
+/// C: none (Rust-only)
+///
+/// The smallest value with the largest count: C's `esl_vec_IArgMax` over the
+/// dense `min..=max` count array (absent values count zero, and the maximum
+/// is at least one, so only present values can win).
+fn argmax_first(counts: &std::collections::BTreeMap<usize, usize>) -> usize {
+    let mut best = None;
+    for (&value, &count) in counts {
+        if best.is_none_or(|(_, best_count)| count > best_count) {
+            best = Some((value, count));
+        }
+    }
+    best.map_or(0, |(value, _)| value)
+}
+
+/// C: the left-endpoint choice of p7_spensemble_Cluster (p7_spensemble.c)
+///
+/// The smallest value whose count reaches `threshold`, else the most common
+/// value.
+fn left_endpoint<F>(members: &[usize], segments: &[SegmentPair], coord: F, threshold: usize) -> usize
 where
     F: Fn(&SegmentPair) -> usize,
 {
-    let mut counts = vec![0usize; max_coord - min_coord + 1];
-    for &idx in members {
-        counts[coord(&segments[idx]) - min_coord] += 1;
-    }
-    for offset in (0..counts.len()).rev() {
-        if counts[offset] >= threshold {
-            return min_coord + offset;
-        }
-    }
-    min_coord + argmax_first(&counts)
+    let counts = endpoint_counts(members, segments, coord);
+    counts
+        .iter()
+        .find(|(_, &count)| count >= threshold)
+        .map_or_else(|| argmax_first(&counts), |(&value, _)| value)
 }
 
-/// Index of the maximum element in `values`, breaking ties toward the lowest index.
-fn argmax_first(values: &[usize]) -> usize {
-    let mut best = 0usize;
-    let mut best_val = values[0];
-    for (idx, &val) in values.iter().enumerate().skip(1) {
-        if val > best_val {
-            best = idx;
-            best_val = val;
-        }
-    }
-    best
+/// C: the right-endpoint choice of p7_spensemble_Cluster (p7_spensemble.c)
+///
+/// The largest value whose count reaches `threshold`, else the most common
+/// value.
+fn right_endpoint<F>(members: &[usize], segments: &[SegmentPair], coord: F, threshold: usize) -> usize
+where
+    F: Fn(&SegmentPair) -> usize,
+{
+    let counts = endpoint_counts(members, segments, coord);
+    counts
+        .iter()
+        .rev()
+        .find(|(_, &count)| count >= threshold)
+        .map_or_else(|| argmax_first(&counts), |(&value, _)| value)
 }
 
 #[cfg(test)]

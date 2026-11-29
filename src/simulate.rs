@@ -119,9 +119,9 @@ pub fn simulate(
     options: &SimulateOptions,
     rng: &mut Mt19937,
 ) -> HmmerResult<Simulation> {
-    if options.samples == 0 || options.length == 0 {
+    if options.samples == 0 || options.length == 0 || options.samples > i32::MAX as usize {
         return Err(HmmerError::InvalidArg(
-            "samples and length must be positive".into(),
+            "samples and length must be positive (samples at most i32::MAX)".into(),
         ));
     }
     if !(options.msv_nu > 1.0 && options.msv_nu.is_finite()) {
@@ -129,13 +129,11 @@ pub fn simulate(
             "msv_nu must be finite and > 1.0".into(),
         ));
     }
-    if hmm.abc_type == crate::alphabet::AlphabetType::Unknown {
-        return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
-    }
+    options.calibration.validate()?;
+    let abc = hmm.check_shape()?;
     let l = options.length;
     let l_i32 =
         i32::try_from(l).map_err(|_| HmmerError::InvalidArg("length must fit in i32".into()))?;
-    let abc = Alphabet::new(hmm.abc_type)?;
     let mut bg = match options.background {
         SimBackground::Flat => Bg::new_uniform(&abc),
         _ => Bg::new(&abc),
@@ -153,8 +151,8 @@ pub fn simulate(
     }
     bg.set_length(l);
 
-    let mut scores = Vec::with_capacity(options.samples);
-    let mut alignment_lengths = Vec::with_capacity(options.samples);
+    let mut scores = Vec::with_capacity(options.samples.min(1 << 16));
+    let mut alignment_lengths = Vec::with_capacity(options.samples.min(1 << 16));
     // One DP matrix for every sample (C reuses its matrix the same way).
     let mut gx = Gmx::new(gm.m, l);
     let mut dsq = Vec::with_capacity(l + 2);

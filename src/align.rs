@@ -93,10 +93,7 @@ pub fn align_sequences_with_mapali(
 /// C: none (Rust-only). The model's alphabet, after checking every sequence
 /// is a valid target in it.
 fn model_alphabet(hmm: &Hmm, sequences: &[Sequence]) -> HmmerResult<Alphabet> {
-    if hmm.abc_type == crate::alphabet::AlphabetType::Unknown {
-        return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
-    }
-    let abc = Alphabet::new(hmm.abc_type)?;
+    let abc = hmm.check_shape()?;
     for sq in sequences {
         crate::search::validate_target(sq, &abc)?;
     }
@@ -165,6 +162,10 @@ fn align_traces_optimized(
 
     let mut out = Vec::with_capacity(sequences.len());
     for sq in sequences {
+        if sq.n == 0 {
+            out.push(empty_sequence_trace());
+            continue;
+        }
         om.reconfig_length(sq.n as i32);
         fwd.resize_full(hmm.m, sq.n)?;
         bck.resize_full(hmm.m, sq.n)?;
@@ -211,6 +212,10 @@ fn align_traces_generic(
 
     let mut out = Vec::with_capacity(sequences.len());
     for sq in sequences {
+        if sq.n == 0 {
+            out.push(empty_sequence_trace());
+            continue;
+        }
         profile::reconfig_length(&mut gm, sq.n as i32);
         fwd.grow_to(hmm.m, sq.n);
         bck.grow_to(hmm.m, sq.n);
@@ -226,6 +231,21 @@ fn align_traces_generic(
         out.push((tr, pp_z));
     }
     Ok(out)
+}
+
+/// C: none (Rust-only)
+///
+/// The alignment of a sequence with no residues: S N B E C T, which aligns
+/// nothing and renders as an all-gap row, as hmmalign prints an empty
+/// sequence. The DP kernels need at least one residue, so empty sequences
+/// skip them.
+fn empty_sequence_trace() -> AlignedTrace {
+    let mut tr = crate::trace::Trace::new();
+    for st in [State::S, State::N, State::B, State::E, State::C, State::T] {
+        tr.append(st, 0, 0);
+    }
+    let pp_z = vec![0.0; tr.n];
+    (tr, pp_z)
 }
 
 /// Extract the per-residue posterior probability at each trace position, while
@@ -339,6 +359,7 @@ fn build_text_msa_with_mapali(
             "HMM has no map. --mapali can't work without it.".into(),
         ));
     };
+    check_mapali_shape(mapped, map, hmm.m)?;
     let mapped_pairs = faux_from_mapped_msa(mapped, map, abc, hmm.m);
     let traces = align_traces(hmm, abc, bg, sequences)?;
 
@@ -408,6 +429,33 @@ fn build_text_msa_with_mapali(
         trim_terminal_residueless_columns(&mut msa);
     }
     Ok(msa)
+}
+
+/// C: none (Rust-only)
+///
+/// Check that the `--mapali` alignment's rows and annotation agree with its
+/// `nseq`/`alen`, and that the model's map sends each of its `m` nodes to a
+/// column of the alignment. The checksum alone does not guarantee this: the
+/// map and the alignment's fields can be edited independently.
+fn check_mapali_shape(mapped: &Msa, map: &[i32], m: usize) -> HmmerResult<()> {
+    let n = mapped.nseq;
+    if mapped.aseq.len() != n
+        || mapped.sqname.len() < n
+        || mapped.sqacc.len() < n
+        || mapped.sqdesc.len() < n
+        || mapped.aseq.iter().any(|row| row.len() != mapped.alen)
+    {
+        return Err(HmmerError::Format(
+            "--mapali alignment rows do not match its sequence count and length".into(),
+        ));
+    }
+    let in_range = |&c: &i32| c >= 1 && (c as usize) <= mapped.alen;
+    if map.len() <= m || !map[1..=m].iter().all(in_range) {
+        return Err(HmmerError::Format(
+            "HMM map does not fit the --mapali alignment".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn faux_from_mapped_msa(

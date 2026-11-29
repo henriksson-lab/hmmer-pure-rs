@@ -38,6 +38,88 @@ const PB_MAXFRAG: usize = 5000;
 /// (esl_msaweight.h:37)
 const PB_RNGSEED: u64 = 42;
 
+/// C: none (Rust-only)
+///
+/// Check that an alignment's fields agree with each other: `nseq` rows (and
+/// names), every row exactly `alen` symbols that `abc` digitizes (a gap, or
+/// a code below `Kp`; whitespace and other ignored characters would shift
+/// the columns), and, if present, one supplied weight per sequence. The
+/// builder indexes rows by `nseq` and columns by `alen`.
+pub(crate) fn check_msa_shape(msa: &Msa, abc: &Alphabet) -> HmmerResult<()> {
+    if msa.aseq.len() != msa.nseq || msa.sqname.len() != msa.nseq {
+        return Err(HmmerError::Format(format!(
+            "alignment has {} rows and {} names, but nseq is {}",
+            msa.aseq.len(),
+            msa.sqname.len(),
+            msa.nseq
+        )));
+    }
+    for (name, row) in msa.sqname.iter().zip(&msa.aseq) {
+        if row.len() != msa.alen {
+            return Err(HmmerError::Format(format!(
+                "alignment row {name} has length {}, expected {}",
+                row.len(),
+                msa.alen
+            )));
+        }
+        if let Some(&ch) = row
+            .iter()
+            .find(|&&ch| ch != b'-' && ch != b'.' && abc.digitize_symbol(ch) as usize >= abc.kp)
+        {
+            return Err(HmmerError::Format(format!(
+                "alignment row {name} contains symbol '{}' that is not an aligned residue or gap",
+                ch.escape_ascii()
+            )));
+        }
+    }
+    if let Some(w) = &msa.weights {
+        if w.len() != msa.nseq {
+            return Err(HmmerError::Format(format!(
+                "alignment has {} sequence weights for {} sequences",
+                w.len(),
+                msa.nseq
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// C: none (Rust-only)
+///
+/// Digitize `msa` into exactly `nseq` rows of `alen + 2` codes (sentinels at
+/// both ends), the shape every builder step indexes. For an alignment that
+/// passes [`check_msa_shape`] this equals [`Msa::digitize`]; otherwise
+/// missing rows or columns and symbols that do not digitize to a code below
+/// `Kp` become missing data, so the weighting and architecture helpers that
+/// cannot return an error never index out of bounds.
+fn digitize_aligned(msa: &Msa, abc: &Alphabet) -> Vec<Vec<u8>> {
+    let gap = abc.gap_code();
+    let missing = abc.missing_code();
+    (0..msa.nseq)
+        .map(|idx| {
+            let row = msa.aseq.get(idx).map(Vec::as_slice).unwrap_or(&[]);
+            let mut dsq = Vec::with_capacity(msa.alen + 2);
+            dsq.push(crate::alphabet::DSQ_SENTINEL);
+            for col in 0..msa.alen {
+                dsq.push(match row.get(col) {
+                    Some(b'-' | b'.') => gap,
+                    Some(&ch) => {
+                        let code = abc.digitize_symbol(ch);
+                        if (code as usize) < abc.kp {
+                            code
+                        } else {
+                            missing
+                        }
+                    }
+                    None => missing,
+                });
+            }
+            dsq.push(crate::alphabet::DSQ_SENTINEL);
+            dsq
+        })
+        .collect()
+}
+
 /// Henikoff position-based sequence weights, normalized to sum to `nseq`.
 ///
 /// Faithful port of Easel's `esl_msaweight_PB_adv()` (esl_msaweight.c:182) as
@@ -73,7 +155,7 @@ pub fn pb_weights(msa: &Msa, abc: &Alphabet, ignore_rf: bool) -> Vec<f64> {
         return vec![1.0; nseq];
     }
 
-    let ax = msa.digitize(abc);
+    let ax = digitize_aligned(msa, abc);
 
     // Count matrix ct[apos=0..=alen][a=0..Kp-1]; apos is 1-based, [0][] unused.
     let mut ct = vec![vec![0i32; kp]; alen + 1];
@@ -424,9 +506,12 @@ fn normalize_weights_to_nseq(weights: &mut [f64], nseq: usize) {
 
 /// Use MSA-supplied sequence weights exactly as parsed, or 1.0 defaults.
 /// The returned vector follows MSA row order and is not renormalized.
-/// Supplied weights must have one entry per sequence.
+/// Supplied weights should have one entry per sequence; the result always
+/// has `nseq` entries, missing ones 1.0.
 pub fn given_weights(msa: &Msa) -> Vec<f64> {
-    msa.weights.clone().unwrap_or_else(|| vec![1.0; msa.nseq])
+    let mut weights = msa.weights.clone().unwrap_or_default();
+    weights.resize(msa.nseq, 1.0);
+    weights
 }
 
 /// BLOSUM relative weights: single-linkage cluster at pairwise identity
@@ -439,7 +524,7 @@ pub fn blosum_weights(msa: &Msa, abc: &Alphabet, max_id: f64) -> Vec<f64> {
     if nseq <= 1 {
         return vec![1.0; nseq];
     }
-    let ax = msa.digitize(abc);
+    let ax = digitize_aligned(msa, abc);
     let mut dsu = DisjointSet::new(nseq);
     for i in 0..nseq {
         for j in i + 1..nseq {
@@ -481,7 +566,7 @@ pub fn single_linkage_cluster_count(msa: &Msa, abc: &Alphabet, max_id: f64) -> u
     if nseq <= 1 {
         return nseq;
     }
-    let ax = msa.digitize(abc);
+    let ax = digitize_aligned(msa, abc);
     let mut dsu = DisjointSet::new(nseq);
     for i in 0..nseq {
         for j in i + 1..nseq {
@@ -510,7 +595,7 @@ pub fn gsc_weights(msa: &Msa, abc: &Alphabet) -> Vec<f64> {
     if nseq <= 1 {
         return vec![1.0; nseq];
     }
-    let ax = msa.digitize(abc);
+    let ax = digitize_aligned(msa, abc);
     let mut distances = vec![vec![0.0_f64; nseq]; nseq];
     for i in 0..nseq {
         for j in i + 1..nseq {
@@ -756,6 +841,51 @@ pub enum RelativeWeighting {
     None,
 }
 
+/// C: none (Rust-only; hmmbuild.c's option table enforces these ranges)
+///
+/// Check the parameters of the weighting and effective-sequence-number
+/// strategies: identity cutoffs (`--wid`, `--eid`) in `[0, 1]`, entropy
+/// targets (`--ere`, `--esigma`) positive and finite.
+pub(crate) fn validate_strategies(
+    weighting: RelativeWeighting,
+    effn: EffectiveSeqNumber,
+) -> HmmerResult<()> {
+    let unit = |label: &str, v: f64| {
+        if (0.0..=1.0).contains(&v) {
+            Ok(())
+        } else {
+            Err(HmmerError::InvalidArg(format!("{label} must be in [0, 1]")))
+        }
+    };
+    let positive = |label: &str, v: Option<f64>| match v {
+        Some(v) if !(v > 0.0 && v.is_finite()) => Err(HmmerError::InvalidArg(format!(
+            "{label} must be positive and finite"
+        ))),
+        _ => Ok(()),
+    };
+    if let RelativeWeighting::Blosum { identity_cutoff } = weighting {
+        unit("BLOSUM identity cutoff", identity_cutoff)?;
+    }
+    match effn {
+        EffectiveSeqNumber::Entropy {
+            target_re,
+            target_sigma,
+        }
+        | EffectiveSeqNumber::EntropyExp {
+            target_re,
+            target_sigma,
+        } => {
+            positive("target relative entropy", target_re)?;
+            positive("target sigma", target_sigma)?;
+        }
+        EffectiveSeqNumber::Cluster { identity_cutoff } => {
+            unit("cluster identity cutoff", identity_cutoff)?;
+        }
+        EffectiveSeqNumber::None | EffectiveSeqNumber::Set(_) => {}
+    }
+    Ok(())
+}
+
 /// Derive the builder's alignment-column architecture assignment.
 ///
 /// Returns one byte per alignment column: `x` for match columns and `.` for
@@ -777,7 +907,7 @@ pub fn model_mask_from_msa(
     hand_arch: bool,
     weighting_strategy: RelativeWeighting,
 ) -> Vec<u8> {
-    let mut ax = msa.digitize(abc);
+    let mut ax = digitize_aligned(msa, abc);
     let weights = match weighting_strategy {
         RelativeWeighting::PositionBased => pb_weights(msa, abc, !hand_arch),
         RelativeWeighting::Gsc => gsc_weights(msa, abc),
@@ -795,13 +925,13 @@ pub fn model_mask_from_msa(
 /// `msa.alen`. Returns one zero-based text row per input row, preserving
 /// alignment width. The input MSA is unchanged and `abc` must match it.
 pub fn fragment_marked_msa_rows(msa: &Msa, abc: &Alphabet, fragthresh: f32) -> Vec<Vec<u8>> {
-    let mut ax = msa.digitize(abc);
+    let mut ax = digitize_aligned(msa, abc);
     mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
     let missing = abc.missing_code();
     let mut rows = msa.aseq.clone();
-    for (row_idx, row) in rows.iter_mut().enumerate() {
+    for (row, ax_row) in rows.iter_mut().zip(&ax) {
         for (apos, ch) in row.iter_mut().enumerate().take(msa.alen) {
-            if ax[row_idx][apos + 1] == missing {
+            if ax_row[apos + 1] == missing {
                 *ch = b'~';
             }
         }
@@ -823,7 +953,15 @@ pub fn tracealigned_post_msa_rows(
     model_mask: &[u8],
     fragthresh: f32,
 ) -> HmmerResult<(Vec<u8>, Vec<Vec<u8>>)> {
-    let mut ax = msa.digitize(abc);
+    check_msa_shape(msa, abc)?;
+    if model_mask.len() != msa.alen {
+        return Err(HmmerError::InvalidArg(format!(
+            "model mask has {} columns, alignment has {}",
+            model_mask.len(),
+            msa.alen
+        )));
+    }
+    let mut ax = digitize_aligned(msa, abc);
     mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
     let matassign: Vec<bool> = model_mask.iter().map(|&ch| ch == b'x').collect();
     let traces = faux_trace_from_msa(&ax, &matassign, abc);
@@ -1022,7 +1160,7 @@ fn tracealign_rf(m: usize, alen: usize, matuse: &[bool], matmap: &[usize]) -> Ve
 /// sequence count; `seed` selects the calibration random stream. Returns
 /// an annotated model with default priors and calibration settings, or an
 /// error if calibration fails. If no match columns are selected, returns
-/// a trivial one-node HMM without calibration.
+/// an error, as C's `p7_Builder` does.
 #[allow(clippy::too_many_arguments)]
 pub fn build_hmm_from_msa(
     msa: &Msa,
@@ -1107,13 +1245,17 @@ pub fn build_hmm_from_msa_with_prior_and_max_insert(
     seed: u32,
     max_insert_len: Option<usize>,
 ) -> Result<Hmm, String> {
+    check_msa_shape(msa, abc).map_err(|e| e.to_string())?;
+    if bg.f.len() != abc.k {
+        return Err("background does not match the alphabet".to_string());
+    }
     let k = abc.k;
     let nseq = msa.nseq;
 
     // Digitize the alignment, then mark fragment flanks as missing data
     // before architecture assignment and faux-trace counting, matching
     // esl_msa_MarkFragments_old() in the C builder flow.
-    let mut ax = msa.digitize(abc);
+    let mut ax = digitize_aligned(msa, abc);
     let weights = match weighting_strategy {
         RelativeWeighting::PositionBased => pb_weights(msa, abc, !hand_arch),
         RelativeWeighting::Gsc => gsc_weights(msa, abc),
@@ -1138,18 +1280,21 @@ pub fn build_hmm_from_msa_with_prior_and_max_insert(
 
     let m = matassign.iter().filter(|&&x| x).count();
     if m == 0 {
-        // No match columns — return a trivial HMM
-        let mut hmm = Hmm::new(1, abc.abc_type, k);
-        hmm.name = msa.name.clone();
-        if let Some(ref acc) = msa.acc {
-            hmm.acc = Some(acc.clone());
-            hmm.flags |= P7H_ACC;
-        }
-        if let Some(ref desc) = msa.desc {
-            hmm.desc = Some(desc.clone());
-            hmm.flags |= P7H_DESC;
-        }
-        return Ok(hmm);
+        // p7_builder.c:844/851: matassign2hmm's eslENORESULT. The message
+        // keeps C's trailing newline (hmmbuild prints it after "build
+        // failed: ").
+        return Err(if hand_arch && msa.rf.is_some() {
+            format!(
+                "Alignment {} has no annotated consensus columns - can't build a model.\n",
+                msa.name
+            )
+        } else {
+            format!(
+                "Alignment {} has no consensus columns w/ > {}% residues - can't build a model.\n",
+                msa.name,
+                (100.0 * symfrac) as i32
+            )
+        });
     }
 
     let mut hmm = Hmm::new(m, abc.abc_type, k);
@@ -1321,15 +1466,18 @@ fn clamp_insert_self_transition_counts(hmm: &mut Hmm, max_insert_len: usize) {
 /// `hmm` must contain transition probabilities. `emit_thresh` is a tail
 /// probability (typically `1e-7`), not a sequence length. Returns a residue
 /// count suitable for a nucleotide search window; the bounded computation
-/// may stop before the requested tail probability is reached.
+/// may stop before the requested tail probability is reached. Models with
+/// at most one node, or a transition table shorter than `m + 1`, give 1.
 pub fn max_length_from_beta(hmm: &Hmm, emit_thresh: f64) -> i32 {
     let model_len = hmm.m;
-    if model_len <= 1 {
+    // A model whose transition table is shorter than its length (the fields
+    // are public) is treated like a one-node model rather than indexed past.
+    if model_len <= 1 || hmm.t.len() <= model_len {
         return 1;
     }
 
-    let length_bound = model_len.max((20 * model_len).min(100_000));
-    let mut max_length = length_bound as i32;
+    let length_bound = model_len.max(model_len.saturating_mul(20).min(100_000));
+    let mut max_length = i32::try_from(length_bound).unwrap_or(i32::MAX);
 
     let mut i_dp = vec![[0.0_f64; 2]; model_len + 1];
     let mut m_dp = vec![[0.0_f64; 2]; model_len + 1];
@@ -2066,7 +2214,8 @@ impl Builder {
     /// with codes in `dsq[1..=n]` from `abc` and digital sentinels outside
     /// that range. `abc` and `bg` must match the builder's alphabet.
     /// Returns an annotated, E-value-calibrated HMM, or an error if no score
-    /// system is installed or calibration fails. An undersized `dsq` can panic.
+    /// system is installed, the query is empty or does not fit `dsq`, the
+    /// alphabets disagree, or calibration fails.
     pub fn single_builder(
         &self,
         name: &str,
@@ -2079,6 +2228,26 @@ impl Builder {
             .q
             .as_ref()
             .ok_or_else(|| "score system not initialized".to_string())?;
+        // Rust-only checks: p7_Seqmodel indexes dsq[1..=n], Q by residue
+        // code and bg by K; C trusts its callers (which skip empty queries).
+        if n == 0 {
+            return Err("query sequence has no residues".to_string());
+        }
+        if abc.abc_type != self.abc_type
+            || q.len() != abc.kp
+            || q.iter().any(|row| row.len() < abc.k)
+            || bg.f.len() != abc.k
+        {
+            return Err("alphabet, background and score system do not match".to_string());
+        }
+        match dsq.get(1..=n) {
+            Some(residues) if residues.iter().all(|&x| (x as usize) < abc.kp) => {}
+            _ => {
+                return Err(format!(
+                    "query must have {n} valid digital residues at dsq[1..={n}]"
+                ))
+            }
+        }
 
         let mut hmm =
             crate::seqmodel::seqmodel(abc, dsq, n, name, q, &bg.f, self.popen, self.pextend);

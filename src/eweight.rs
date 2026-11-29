@@ -24,8 +24,8 @@ const LOG2_INV: f64 = ESL_CONST_LOG2R;
 /// trial probability estimates. `target_re` is bits per match position,
 /// with `None` choosing the alphabet default. `target_sigma` is the total
 /// information target in bits used for the short-model correction;
-/// `None` uses 45 bits. For `hmm.nseq <= 0`, returns 1 without updating
-/// `eff_nseq`.
+/// `None` uses 45 bits. For `hmm.nseq <= 0`, or a model or background whose
+/// dimensions do not match, returns 1 without updating `eff_nseq`.
 pub fn entropy_weight(
     hmm: &mut Hmm,
     bg: &Bg,
@@ -33,6 +33,9 @@ pub fn entropy_weight(
     target_re: Option<f64>,
     target_sigma: Option<f64>,
 ) -> f32 {
+    if !shapes_match(hmm, bg) {
+        return 1.0;
+    }
     let target = target_re.unwrap_or(default_re_target(hmm));
     let etarget = entropy_target(hmm, target, target_sigma.unwrap_or(ESIGMA_DEFAULT));
 
@@ -111,7 +114,8 @@ fn bisection<F: FnMut(f64) -> f64>(mut xl: f64, mut xr: f64, abs_tol: f64, mut f
 /// weighting, this modifies transition and emission counts in place by
 /// column-dependent scaling. Returns the resulting mean match count and
 /// stores it in `hmm.eff_nseq`; model probabilities still need to be
-/// estimated with the selected prior afterward.
+/// estimated with the selected prior afterward. A model or background whose
+/// dimensions do not match is left unchanged, returning its `eff_nseq`.
 pub fn entropy_weight_exp(
     hmm: &mut Hmm,
     bg: &Bg,
@@ -119,6 +123,9 @@ pub fn entropy_weight_exp(
     target_re: Option<f64>,
     target_sigma: Option<f64>,
 ) -> f32 {
+    if !shapes_match(hmm, bg) {
+        return hmm.eff_nseq;
+    }
     let target = target_re.unwrap_or(default_re_target(hmm));
     let etarget = entropy_target(hmm, target, target_sigma.unwrap_or(ESIGMA_DEFAULT));
 
@@ -136,6 +143,14 @@ pub fn entropy_weight_exp(
     let neff = mean_match_count(hmm) as f32;
     hmm.eff_nseq = neff;
     neff
+}
+
+/// C: none (Rust-only)
+///
+/// Whether `hmm`'s tables match its dimensions and `bg` has a frequency
+/// for each of its residues, so the entropy computations stay in bounds.
+fn shapes_match(hmm: &Hmm, bg: &Bg) -> bool {
+    hmm.check_shape().is_ok() && bg.f.len() >= hmm.abc_k
 }
 
 /// Pick the default relative-entropy target by alphabet *type*, matching the
@@ -184,14 +199,23 @@ fn relative_entropy_exp_fx(
 /// `scale` is a nonnegative dimensionless multiplier, typically
 /// `effective_sequence_count / original_sequence_count`. This operates on
 /// counts, does not normalize probabilities, and does not update `eff_nseq`.
+/// Only nodes `0..=m` and residues `0..abc_k` present in the tables are
+/// scaled.
 pub fn scale_counts(hmm: &mut Hmm, scale: f64) {
-    for k in 0..=hmm.m {
-        for t in &mut hmm.t[k] {
+    let (m, k) = (hmm.m, hmm.abc_k);
+    for t in hmm.t.iter_mut().take(m + 1) {
+        for t in t {
             *t *= scale as f32;
         }
-        for x in 0..hmm.abc_k {
-            hmm.mat[k][x] *= scale as f32;
-            hmm.ins[k][x] *= scale as f32;
+    }
+    for row in hmm.mat.iter_mut().take(m + 1) {
+        for x in row.iter_mut().take(k) {
+            *x *= scale as f32;
+        }
+    }
+    for row in hmm.ins.iter_mut().take(m + 1) {
+        for x in row.iter_mut().take(k) {
+            *x *= scale as f32;
         }
     }
 }

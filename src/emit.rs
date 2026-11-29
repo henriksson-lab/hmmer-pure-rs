@@ -14,10 +14,10 @@
 // Moved verbatim from the CLI, which allowed these too.
 #![allow(clippy::needless_range_loop, clippy::if_same_then_else)]
 
-use crate::alphabet::{Alphabet, AlphabetType, Dsq, DSQ_SENTINEL};
+use crate::alphabet::{Alphabet, Dsq, DSQ_SENTINEL};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
-use crate::hmm::{Hmm, DD, DM, II, IM, MD, MM};
+use crate::hmm::{Hmm, DD, DM, II, IM, MD, MI, MM};
 use crate::msa::{Msa, StockholmCutoffs};
 use crate::profile::{
     profile_config, Profile, SearchMode, P7P_BM, P7P_C, P7P_E, P7P_J, P7P_LOOP, P7P_MOVE, P7P_N,
@@ -55,10 +55,8 @@ impl<'h> Emitter<'h> {
     ///
     /// Prepare to sample from `hmm`.
     pub fn new(hmm: &'h Hmm, source: EmitSource) -> HmmerResult<Self> {
-        if hmm.abc_type == AlphabetType::Unknown {
-            return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
-        }
-        let alphabet = Alphabet::new(hmm.abc_type)?;
+        let alphabet = hmm.check_shape()?;
+        check_sampling_distributions(hmm)?;
         let background = Bg::new(&alphabet);
         let profile = match source {
             EmitSource::Model => None,
@@ -108,7 +106,8 @@ impl<'h> Emitter<'h> {
     pub fn emit_alignment(&self, n: usize, rng: &mut MersenneTwister) -> HmmerResult<Msa> {
         let hmm = self.hmm;
         let abc = &self.alphabet;
-        let mut samples = Vec::with_capacity(n);
+        // Grows as samples arrive: `n` is caller-chosen and may be huge.
+        let mut samples = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
             samples.push(core_emit(hmm, abc, rng)?);
         }
@@ -151,10 +150,8 @@ impl<'h> Emitter<'h> {
 ///
 /// C: p7_emit_SimpleConsensus (hmmer/src/emit.c)
 pub fn consensus(hmm: &Hmm) -> HmmerResult<Vec<u8>> {
-    if hmm.abc_type == AlphabetType::Unknown {
-        return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
-    }
-    Ok(simple_consensus(hmm, &Alphabet::new(hmm.abc_type)?))
+    let abc = hmm.check_shape()?;
+    Ok(simple_consensus(hmm, &abc))
 }
 
 /// The consensus of `hmm` with probability-dependent case (`hmmemit -C`):
@@ -164,15 +161,45 @@ pub fn consensus(hmm: &Hmm) -> HmmerResult<Vec<u8>> {
 ///
 /// C: p7_emit_FancyConsensus (hmmer/src/emit.c)
 pub fn fancy_consensus(hmm: &Hmm, min_lower: f32, min_upper: f32) -> HmmerResult<Vec<u8>> {
-    if hmm.abc_type == AlphabetType::Unknown {
-        return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
+    let abc = hmm.check_shape()?;
+    Ok(fancy_consensus_text(hmm, &abc, min_lower, min_upper))
+}
+
+/// C: none (Rust-only)
+///
+/// Check the distributions emission samples from: each must be finite,
+/// non-negative and sum to one within the tolerance `esl_rnd_FChoose`
+/// asserts (0.99..1.01), and an insert state that can be entered must be
+/// able to leave (`t_IM > 0`), or sampling would never end.
+fn check_sampling_distributions(hmm: &Hmm) -> HmmerResult<()> {
+    let ok = |p: &[f32]| {
+        let sum: f64 = p.iter().map(|&x| x as f64).sum();
+        p.iter().all(|x| x.is_finite() && *x >= 0.0) && sum > 0.99 && sum < 1.01
+    };
+    // Whether delete state k can be entered (from M or D at node k-1).
+    let mut delete_reachable = false;
+    for k in 0..=hmm.m {
+        let t = &hmm.t[k];
+        if k > 0 {
+            let prev = &hmm.t[k - 1];
+            delete_reachable = prev[MD] > 0.0 || (delete_reachable && prev[DD] > 0.0);
+        }
+        if !ok(&t[MM..=MD])
+            || (k > 0 && !ok(&hmm.mat[k]))
+            || (delete_reachable && !ok(&t[DM..=DD]))
+        {
+            return Err(HmmerError::InvalidArg(format!(
+                "model parameters at node {k} are not probability distributions"
+            )));
+        }
+        // Insert state k is only sampled when it can be entered.
+        if t[MI] > 0.0 && (!ok(&t[IM..=II]) || t[IM] <= 0.0 || !ok(&hmm.ins[k])) {
+            return Err(HmmerError::InvalidArg(format!(
+                "model insert state {k} is not a probability distribution that can be left"
+            )));
+        }
     }
-    Ok(fancy_consensus_text(
-        hmm,
-        &Alphabet::new(hmm.abc_type)?,
-        min_lower,
-        min_upper,
-    ))
+    Ok(())
 }
 
 fn simple_consensus(hmm: &Hmm, abc: &Alphabet) -> Vec<u8> {

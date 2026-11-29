@@ -1,7 +1,8 @@
 //! P7_HMM - Core profile HMM model.
 //! Direct port of HMMER's P7_HMM data structure.
 
-use crate::alphabet::AlphabetType;
+use crate::alphabet::{Alphabet, AlphabetType};
+use crate::errors::{HmmerError, HmmerResult};
 
 /// Number of statistical parameters stored in models
 pub const NEVPARAM: usize = 6;
@@ -152,6 +153,43 @@ impl Hmm {
             flags: 0,
         }
     }
+
+    /// C: none (Rust-only)
+    ///
+    /// Check that the model's dimensions are consistent: a known alphabet
+    /// whose size is `abc_k`, at least one node, and transition and emission
+    /// tables covering nodes `0..=m` with one entry per canonical residue.
+    /// Returns the model's alphabet. Entry points that index the tables by
+    /// `m` and `abc_k` call this first, since the fields are public.
+    pub(crate) fn check_shape(&self) -> HmmerResult<Alphabet> {
+        if self.abc_type == AlphabetType::Unknown {
+            return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
+        }
+        let abc = Alphabet::new(self.abc_type)?;
+        if self.abc_k != abc.k {
+            return Err(HmmerError::Alphabet(
+                "model alphabet size does not match its alphabet type".into(),
+            ));
+        }
+        if self.m == 0 {
+            return Err(HmmerError::InvalidArg("model has no match states".into()));
+        }
+        if self.t.len() <= self.m || self.mat.len() <= self.m || self.ins.len() <= self.m {
+            return Err(HmmerError::InvalidArg(
+                "model probability tables are shorter than the model length".into(),
+            ));
+        }
+        if self.mat[..=self.m]
+            .iter()
+            .chain(&self.ins[..=self.m])
+            .any(|row| row.len() != abc.k)
+        {
+            return Err(HmmerError::InvalidArg(
+                "model emission row has wrong alphabet size".into(),
+            ));
+        }
+        Ok(abc)
+    }
 }
 
 /// Port of `p7_hmm_CalculateOccupancy()` (p7_hmm.c:1338).
@@ -166,9 +204,15 @@ impl Hmm {
 ///
 /// `hmm` must contain valid core probabilities. Match outputs are 1-based
 /// with `mocc[0] = 0`; `iocc[0]` describes the initial insert state. Insert
-/// occupancies count expected emissions and can exceed 1. Panics for
-/// undersized output slices.
+/// occupancies count expected emissions and can exceed 1. Undersized output
+/// slices or model tables leave the outputs unwritten.
 pub fn calculate_occupancy(hmm: &Hmm, mocc: &mut [f32], iocc: Option<&mut [f32]>) {
+    if mocc.len() <= hmm.m
+        || hmm.t.len() <= hmm.m
+        || iocc.as_ref().is_some_and(|iocc| iocc.len() <= hmm.m)
+    {
+        return;
+    }
     mocc[0] = 0.0; // no M_0 state
     if hmm.m >= 1 {
         mocc[1] = hmm.t[0][MI] + hmm.t[0][MM]; // initialize w/ 1 - B->D_1
@@ -196,8 +240,12 @@ pub fn calculate_occupancy(hmm: &Hmm, mocc: &mut [f32], iocc: Option<&mut [f32]>
 ///
 /// Requires a nonempty HMM with valid transition and emission probabilities.
 /// The result is stored in canonical alphabet order in `hmm.compo`;
-/// this mutates the annotation and flags, not the emission tables.
+/// this mutates the annotation and flags, not the emission tables. A model
+/// with inconsistent dimensions is left unchanged.
 pub fn set_composition(hmm: &mut Hmm) {
+    if hmm.check_shape().is_err() {
+        return;
+    }
     let mut mocc = vec![0.0_f32; hmm.m + 1];
     let mut iocc = vec![0.0_f32; hmm.m + 1];
     calculate_occupancy(hmm, &mut mocc, Some(&mut iocc));
@@ -238,7 +286,8 @@ pub fn set_composition(hmm: &mut Hmm) {
 ///
 /// `abc` must match the HMM's alphabet. A supplied `dsq` must contain query
 /// residues at indices `1..=hmm.m` (excluding its leading sentinel from the
-/// count); a short slice panics. Stores a 1-based ASCII consensus array and
+/// count); nodes past the end of a short slice, or of the model's emission
+/// table, get a blank consensus. Stores a 1-based ASCII consensus array and
 /// sets `P7H_CONS`, replacing any previous consensus annotation.
 pub fn set_consensus(hmm: &mut Hmm, abc: &crate::alphabet::Alphabet, dsq: Option<&[u8]>) {
     let mthresh: f32 = match hmm.abc_type {
@@ -248,15 +297,21 @@ pub fn set_consensus(hmm: &mut Hmm, abc: &crate::alphabet::Alphabet, dsq: Option
 
     let mut cons = vec![b' '; hmm.m + 2];
     for node in 1..=hmm.m {
+        let Some(row) = hmm.mat.get(node).and_then(|row| row.get(..abc.k)) else {
+            continue;
+        };
         let x = match dsq {
-            Some(dsq) => dsq[node] as usize,
-            None => crate::util::vectorops::f_argmax(&hmm.mat[node][..abc.k]),
+            Some(dsq) => match dsq.get(node) {
+                Some(&x) => x as usize,
+                None => continue,
+            },
+            None => crate::util::vectorops::f_argmax(row),
         };
         if x >= abc.kp {
             continue;
         }
         let sym = abc.sym[x];
-        let p = if x < abc.k { hmm.mat[node][x] } else { 0.0 };
+        let p = if x < abc.k { row[x] } else { 0.0 };
         cons[node] = if p >= mthresh {
             sym.to_ascii_uppercase()
         } else {

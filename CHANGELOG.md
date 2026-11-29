@@ -124,10 +124,17 @@ Also new:
   - CLUSTAL-like files (MUSCLE, MAFFT) are read.
   - The SELEX reader is a port of Easel's: column layout, spaces as gaps,
     and `#=RF`/`#=CS` annotation.
+- **No consensus columns.** An alignment without consensus columns fails
+  with C's "has no consensus columns ... can't build a model" error instead
+  of producing an empty one-node model.
+- **Reversed ranges.** `mask::range_mask` and
+  `mask::model_ranges_to_alignment` reject a range whose start is after its
+  end with alimask's message instead of panicking.
 
 **hmmalign**
 
 - An asserted alphabet that differs from the model's is an error, as in C.
+- An empty sequence aligns as an all-gap row, as in C, instead of crashing.
 
 **hmmpgmd**
 

@@ -155,6 +155,13 @@ impl IterativeSearch {
                 "fragment_threshold must be in [0, 1]".into(),
             ));
         }
+        builder::validate_strategies(options.weighting, options.effective_seqs)?;
+        options.scoring.calibration.validate()?;
+        if query.n == 0 {
+            // C skips zero-length queries "as if they aren't even present"
+            // (jackhmmer.c); there is nothing to build a model from.
+            return Err(HmmerError::InvalidArg("query sequence is empty".into()));
+        }
         let models = models.clone();
         let alphabet = models.alphabet().clone();
         crate::search::validate_target(query, &alphabet)?;
@@ -332,6 +339,7 @@ impl Round<'_> {
     pub fn complete(self, mut results: SearchResults) -> HmmerResult<RoundResults> {
         let owner = self.owner;
         let hmm = self.searcher.hmm();
+        check_alignments_fit(&results, hmm.m)?;
         results.set_hit_status(true);
         let mut new_targets = 0usize;
         let mut included = HashSet::new();
@@ -495,6 +503,33 @@ impl RoundResults {
             None => Ok(()),
         }
     }
+}
+
+/// C: none (Rust-only)
+///
+/// Check that the included alignments in `results` fit a model of `m`
+/// nodes, as they do when they come from this round's search. `complete`
+/// accepts any `SearchResults`; results from another model would otherwise
+/// be traced back past the end of this one.
+fn check_alignments_fit(results: &SearchResults, m: usize) -> HmmerResult<()> {
+    let included = results
+        .top_hits()
+        .hits
+        .iter()
+        .filter(|hit| hit.flags & P7_IS_INCLUDED != 0)
+        .flat_map(|hit| hit.dcl.iter().filter(|dom| dom.is_included));
+    for ad in included.filter_map(|dom| dom.ad.as_ref()) {
+        let nodes = ad.model.bytes().filter(|&c| c != b'.' && c != b'-').count();
+        if ad.model.len() != ad.aseq.len()
+            || ad.hmmfrom == 0
+            || (ad.hmmfrom - 1).saturating_add(nodes) > m
+        {
+            return Err(HmmerError::InvalidArg(
+                "search results do not come from this round's model".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// C: the faux trace jackhmmer.c builds for the query (`p7_trace_FauxFromMSA`

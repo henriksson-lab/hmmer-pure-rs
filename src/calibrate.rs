@@ -3,6 +3,7 @@
 
 use crate::alphabet::{Alphabet, Dsq, DSQ_SENTINEL};
 use crate::bg::Bg;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::*;
 use crate::profile::*;
 use crate::simd::oprofile::OProfile;
@@ -32,6 +33,36 @@ pub struct CalibrationConfig {
     pub ef_n: usize,
     /// Fraction of the Forward score distribution fitted as an exponential tail, in `(0, 1)`.
     pub eft: f64,
+}
+
+impl CalibrationConfig {
+    /// C: none (Rust-only; C's option parser enforces `--EmL` .. `--Eft`)
+    ///
+    /// Check that every simulation length and count is in `1..=i32::MAX`
+    /// (C keeps them in `int`s) and that `eft` is in `(0, 1)`.
+    pub fn validate(&self) -> HmmerResult<()> {
+        for (label, v) in [
+            ("EmL", self.em_l),
+            ("EmN", self.em_n),
+            ("EvL", self.ev_l),
+            ("EvN", self.ev_n),
+            ("EfL", self.ef_l),
+            ("EfN", self.ef_n),
+        ] {
+            if v == 0 || v > i32::MAX as usize {
+                return Err(HmmerError::InvalidArg(format!(
+                    "calibration {label} must be in 1..={}",
+                    i32::MAX
+                )));
+            }
+        }
+        if !(self.eft > 0.0 && self.eft < 1.0) {
+            return Err(HmmerError::InvalidArg(
+                "calibration Eft must be in (0, 1)".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for CalibrationConfig {
@@ -145,11 +176,10 @@ pub fn p7_lambda(hmm: &Hmm, bg: &Bg) -> f32 {
     // Use f64 precision for entropy computation in bits (log2), matching C's double
     let mut h = 0.0_f64;
 
-    for node in 1..=hmm.m {
+    for row in hmm.mat.iter().take(hmm.m + 1).skip(1) {
         let mut node_h = 0.0_f64;
-        for x in 0..k {
-            let p = hmm.mat[node][x] as f64;
-            let f = bg.f[x] as f64;
+        for (&p, &f) in row.iter().zip(&bg.f).take(k) {
+            let (p, f) = (p as f64, f as f64);
             if p > 0.0 && f > 0.0 {
                 node_h += p * c_log_f64(p / f) * ESL_CONST_LOG2R;
             }
@@ -212,6 +242,8 @@ pub fn calibrate_with_config(
     seed: u32,
     config: CalibrationConfig,
 ) -> Result<(), String> {
+    config.validate().map_err(|e| e.to_string())?;
+    check_calibration_inputs(hmm, abc, bg).map_err(|e| e.to_string())?;
     crate::logsum::p7_flogsuminit();
 
     let lambda = p7_lambda(hmm, bg);
@@ -245,6 +277,21 @@ pub fn calibrate_with_config(
     hmm.evparam[P7_FLAMBDA] = flambda;
 
     hmm.flags |= P7H_STATS;
+    Ok(())
+}
+
+/// C: none (Rust-only)
+///
+/// Check that `hmm`, `abc` and `bg` agree on the alphabet and that the
+/// model's tables have the dimensions its length says, so the simulations
+/// below cannot index past them.
+pub(crate) fn check_calibration_inputs(hmm: &Hmm, abc: &Alphabet, bg: &Bg) -> HmmerResult<()> {
+    let model_abc = hmm.check_shape()?;
+    if model_abc.abc_type != abc.abc_type || bg.f.len() != abc.k {
+        return Err(HmmerError::Alphabet(
+            "model, alphabet and background must use the same alphabet".into(),
+        ));
+    }
     Ok(())
 }
 

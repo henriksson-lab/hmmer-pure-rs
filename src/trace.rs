@@ -156,19 +156,20 @@ impl Trace {
         let mut sqto = 0;
         let mut in_domain = false;
 
-        for z in 0..self.n {
-            if self.st[z] == State::B {
+        let states = self.st.iter().zip(&self.k).zip(&self.i).take(self.n);
+        for ((&st, &k), &i) in states {
+            if st == State::B {
                 in_domain = true;
             }
-            if in_domain && self.st[z] == State::M {
+            if in_domain && st == State::M {
                 if hmmfrom == 0 {
-                    hmmfrom = self.k[z];
-                    sqfrom = self.i[z];
+                    hmmfrom = k;
+                    sqfrom = i;
                 }
-                hmmto = self.k[z];
-                sqto = self.i[z];
+                hmmto = k;
+                sqto = i;
             }
-            if self.st[z] == State::E {
+            if st == State::E {
                 break;
             }
         }
@@ -228,12 +229,16 @@ fn esl_fcompare_old(a: f32, b: f32, tol: f32) -> bool {
 /// `l` is the target residue count, excluding sentinels; `dsq[1..=l]`
 /// must contain codes in the profile alphabet. `gx` must be the completed
 /// generic Viterbi matrix for this exact sequence and configured profile,
-/// with room for `l` residues and `gm.m` model nodes. A mismatched or
-/// undersized matrix/sequence can panic or yield an invalid traceback.
+/// with room for `l` residues and `gm.m` model nodes. An undersized matrix
+/// or sequence gives an empty trace; a mismatched matrix yields an invalid
+/// (truncated) traceback.
 pub fn g_trace(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> Trace {
     let m = gm.m;
     let mut tr = Trace::new();
     let tol = 1e-5_f32;
+    if dsq.len() <= l || !gmx_covers(gx, m, l) {
+        return tr;
+    }
 
     let mut i = l; // position in seq (1..L)
     let mut k = 0usize; // position in model (1..M)
@@ -243,6 +248,18 @@ pub fn g_trace(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> Trace {
     let mut sprv = State::C;
 
     while sprv != State::S {
+        // A valid matrix never traces C/J/I to row 0 or M/D to node 0 (their
+        // predecessors are at i-1 or k-1). A malformed one (e.g. all -inf,
+        // where every comparison succeeds) can; stop rather than underflow.
+        let at_edge = match sprv {
+            State::C | State::J | State::I => i == 0,
+            State::M => i == 0 || k == 0,
+            State::D => k == 0,
+            _ => false,
+        };
+        if at_edge {
+            break;
+        }
         // rsc[dsq[i]] available only for i>0; emission scores indexed with x=dsq[i].
         let scur: State = match sprv {
             State::C => {
@@ -461,14 +478,28 @@ pub fn g_trace(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> Trace {
     tr
 }
 
+/// C: none (Rust-only)
+///
+/// Whether `gx` has cells for rows `0..=l` and columns `0..=m`, derived from
+/// its public buffers (allocated dimensions, not the active `m`/`l`).
+fn gmx_covers(gx: &Gmx, m: usize, l: usize) -> bool {
+    let rows = gx.xmx.len() / P7G_NXCELLS;
+    rows > l
+        && gx
+            .dp_mem
+            .len()
+            .checked_div(rows * P7G_NSCELLS)
+            .is_some_and(|width| width > m)
+}
+
 /// Build the printable alignment-display strings (model, mline, aseq, ppline,
 /// rfline) for a single-domain trace `tr`. Equivalent to a minimal
 /// `p7_alidisplay_Create()` call. Use `alignment_display_with_pp` for real PPs.
 /// Supply a trace for a single domain (the display spans the first through
 /// last match state), with 1-based sequence positions into `dsq` and model
 /// positions into `hmm`. `abc` must match both. Returns `None` if the trace
-/// contains no match states. Without posterior data the PP line uses
-/// placeholder characters.
+/// contains no match states, or positions outside `dsq` (or `pp`). Without
+/// posterior data the PP line uses placeholder characters.
 pub fn alignment_display(
     tr: &Trace,
     dsq: &[Dsq],
@@ -536,6 +567,9 @@ pub fn alignment_display_with_pp_emission_odds(
     // are still emitted, but leading/trailing D and I (e.g. a `...M D D E`
     // delete-trailer) are excluded so they don't leak into the display or
     // over-advance hmmto/sqto.
+    if tr.st.len() < tr.n || tr.k.len() < tr.n || tr.i.len() < tr.n {
+        return None;
+    }
     let mut z1 = None;
     let mut z2 = None;
     for z in 0..tr.n {
@@ -549,6 +583,17 @@ pub fn alignment_display_with_pp_emission_odds(
 
     let z1 = z1?;
     let z2 = z2?;
+    // The fields are public: reject a trace whose coordinates fall outside
+    // `dsq` or the posterior matrix instead of indexing past them.
+    let fits = |z: usize| match tr.st[z] {
+        State::M | State::I => {
+            tr.i[z] < dsq.len() && pp.is_none_or(|pp| gmx_covers(pp, tr.k[z], tr.i[z]))
+        }
+        _ => true,
+    };
+    if !(z1..=z2).all(fits) {
+        return None;
+    }
 
     let mut model = String::new();
     let mut mline = String::new();
@@ -716,6 +761,9 @@ pub fn alignment_display_with_pp_emission_odds(
 pub fn alignment_coords(tr: &Trace) -> Option<(usize, usize, usize, usize)> {
     // M-only anchoring, matching C's p7_alidisplay_Create (z1 = first M,
     // z2 = last M). Leading/trailing D and I are excluded.
+    if tr.st.len() < tr.n || tr.k.len() < tr.n || tr.i.len() < tr.n {
+        return None;
+    }
     let mut z1 = None;
     let mut z2 = None;
     for z in 0..tr.n {

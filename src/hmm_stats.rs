@@ -5,9 +5,8 @@
 //! hmmer/src/p7_hmm.c) and hmmlogo.c (hmmlogo_RelativeEntropy*,
 //! hmmlogo_ScoreHeights, hmmlogo_IndelValues). Moved from the CLI files.
 
-use crate::alphabet::{Alphabet, AlphabetType};
 use crate::bg::Bg;
-use crate::errors::{HmmerError, HmmerResult};
+use crate::errors::HmmerResult;
 use crate::hmm::{Hmm, DM, II, IM, MI, MM};
 use crate::profile;
 use crate::util::cmath::{c_log_f64, ESL_CONST_LOG2, ESL_CONST_LOG2R};
@@ -49,11 +48,10 @@ pub fn hmm_stats(hmm: &Hmm) -> HmmerResult<HmmStats> {
     })
 }
 
+/// The default background of `hmm`'s alphabet, after checking the model's
+/// dimensions (the statistics index its tables by `m` and `abc_k`).
 fn background(hmm: &Hmm) -> HmmerResult<Bg> {
-    if hmm.abc_type == AlphabetType::Unknown {
-        return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
-    }
-    Ok(Bg::new(&Alphabet::new(hmm.abc_type)?))
+    Ok(Bg::new(&hmm.check_shape()?))
 }
 
 /// How `hmmlogo` sizes the letters of each position.
@@ -326,6 +324,7 @@ fn residue_heights(hmm: &crate::Hmm, bg: &Bg, node: usize, mode: LogoHeight) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::alphabet::{Alphabet, AlphabetType};
     use crate::hmm::{DD, MD};
     use crate::model_build::mean_match_relative_entropy;
 
