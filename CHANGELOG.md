@@ -1,0 +1,125 @@
+# Changelog
+
+## 0.10.0 (unreleased)
+
+Every `hmmer` command is now a library call that works on data in memory.
+The CLI became an optional feature and the library no longer panics or exits
+on bad input. Output stays byte-identical to C HMMER 3.4 except where noted
+under "Behaviour changes" below; those are fixes towards C.
+
+### Breaking changes
+
+- **The CLI is the `cli` feature (on by default).** It holds `clap`,
+  `socket2` and the `hmmer` binary. Library users can set
+  `default-features = false`. The `subcmd` module exists only with `cli` and
+  is no longer part of the documented API. `anyhow` is no longer a
+  dependency.
+- **Options structs are `#[non_exhaustive]`.** Start from `Default` (each
+  equals its command's defaults) or a named constructor, then set fields:
+  `let mut o = SearchOptions::default(); o.threads = 4;`.
+- **Core data and result types are `#[non_exhaustive]`.** Their fields stay
+  public for reading and writing, but they can no longer be built with struct
+  literals outside the crate. This covers `Hmm`, `Hit`, `Domain`,
+  `AliDisplay`, `TopHits`, `Pipeline`, `Profile`, `OProfile`, `Bg`,
+  `Alphabet`, `Sequence`, `Msa` and its Stockholm variants, `Trace`,
+  `ScoreMatrix`, `CalibrationConfig`, `TableTail` and the stats types. Use
+  the constructors instead: `Sequence::from_text`, the new
+  `Sequence::from_digital`, `Msa::from_rows`, `Default`.
+- **`Searcher` owns its model.** The lifetime parameter is gone.
+  `SearchSession::finish` returns `HmmerResult<SearchResults>`.
+- **Missing model cutoffs are errors.**
+  `Pipeline::new_model_thresholds` returns `HmmerError::MissingCutoff`. So do
+  the searchers and scanners when `--cut_ga`-style cutoffs are requested and
+  a model lacks them.
+- **Cutoffs moved.** `StockholmMsa::cutoffs` became `Msa::cutoffs`.
+- **More functions return errors.** Library functions that used to panic or
+  exit on bad input now return `HmmerError`, which has new variants
+  (`MissingCutoff`, `Unsupported`, `Range`, `Internal`, ...).
+- **Report writers return `io::Result`.** They no longer panic on write
+  errors.
+- **New option fields.** `NucleotideSearchOptions` has new fields
+  (`window_layout`, `fm_seeds`, `batch_residues`, ...). `BuildOptions` and
+  `SequenceScoring` gained `background`.
+
+### New: one library API per command
+
+| Command | API |
+|---|---|
+| hmmsearch | `Searcher`, `SearchOptions`, `SearchResults` (report, `--tblout`, `--domtblout`, `--pfamtblout`, `-A`) |
+| phmmer | `Searcher::for_sequence`, `SequenceModelBuilder`, `SequenceScoring` |
+| jackhmmer | `IterativeSearch`, `Round`, `RoundResults` |
+| nhmmer | `NucleotideSearcher` (`search`, `begin_search`, `search_fm`), `FmDatabase` (`open`, `from_bytes`, `detect`) |
+| hmmscan / nhmmscan | `Scanner`, `NucleotideScanner` over an `HmmDatabase` |
+| hmmpress | `HmmDatabase::{press, write_pressed, read_pressed, read_pressed_from, from_pressed_parts}` |
+| makehmmerdb | `fm_build::{build_fm_database, PreparedFmDatabase}` |
+| hmmbuild | `ModelBuilder`, `BuildOptions`, `Architecture` |
+| hmmalign | `align::{align_sequences, align_sequences_with_mapali}` |
+| hmmemit | `emit::{Emitter, consensus, fancy_consensus}` |
+| hmmsim | `simulate::simulate` |
+| alimask | `mask::{model_columns, range_mask, ...}` |
+| hmmfetch / hmmconvert / hmmstat / hmmlogo | `hmmdb::{find_hmm, find_hmms, HmmIndex}`, `hmmfile::write_hmms`, `hmm_stats::{hmm_stats, logo_data}` |
+
+Also new:
+
+- **Sharded search.** `Searcher::search_shard`, `Scanner::scan_shard`,
+  `ShardHits` and `Scanner::set_pipeline_options` (hmmpgmd's workers use
+  them).
+- **Alphabet guessing, as Easel does it.**
+  `msa::guess_alignment_file_alphabet` covers every alignment format.
+  `sequence::guess_sequence_file_alphabet` handles sequence files, and
+  `Msa::guess_alphabet` a parsed alignment.
+- **Smaller additions:** `Sequence::residue_text`, a CLUSTAL-like reader,
+  `WindowLayout`, and the `report` module (`ReportOptions`,
+  `write_table_footer`, ...).
+- **Examples.** There is one runnable example per command in `examples/`.
+- **Threads.** Searchers and scanners take a `threads` option. Results do
+  not depend on the thread count.
+
+### Behaviour changes (C-parity fixes)
+
+**nhmmer**
+
+- **Long-target windows.** nhmmer now reads long targets in C's windows:
+  packed blocks with worker threads, and per-sequence windows under
+  `--cpu 0`. Reports, filter statistics included, now match C in both
+  modes; the residue counts in the statistics used to differ slightly. The
+  windows are searched in parallel and FASTA targets are streamed.
+- **Query-model fixes.**
+  - `--seed` no longer changes the calibration of a query built from an
+    alignment.
+  - `--dna`/`--rna` on an alignment query builds in that alphabet instead
+    of failing.
+  - `--singlemx` on a one-sequence alignment names the model after the
+    sequence.
+- **Option header.** It follows C's order and only lists options set to a
+  non-default value.
+
+**hmmbuild and alimask**
+
+- **Alphabet guessing.** They guess the alphabet from the file text with
+  each format's Easel scanner. A file that can't be guessed fails with C's
+  message and exit status 26 (alimask: even when the alphabet isn't needed,
+  as in C).
+- **Alignment naming.**
+  - An unnamed alignment is named after its file.
+  - `-n` renames the `-O` alignment too.
+  - `--singlemx` builds alignments of more than one sequence normally.
+- **Readers.**
+  - The PSI-BLAST reader handles multi-block files.
+  - CLUSTAL-like files (MUSCLE, MAFFT) are read.
+  - The SELEX reader is a port of Easel's: column layout, spaces as gaps,
+    and `#=RF`/`#=CS` annotation.
+
+**hmmalign**
+
+- An asserted alphabet that differs from the model's is an error, as in C.
+
+**hmmpgmd**
+
+- Workers give each model C's bias-filter background.
+- Scan hits carry the model's accession and description.
+
+## 0.9.0 (2026-11-15)
+
+Checked constructors, reusable batch searches and streaming sessions, with
+expanded public API documentation.

@@ -48,28 +48,19 @@ Fixed:
   `esl_abc_GuessAlphabet` (alphabet.rs, shared with makehmmerdb) drives a
   port of the Stockholm file guesser; see the open item below.
 
+Resolved 2026-11-29:
+
+- **nhmmer long-genome filter residue counts differed from C.** Rust now
+  reads targets in C's windows (esl_sqio_ReadBlock packing with threads,
+  serial_loop windows with `--cpu 0`); reports match C exactly in both modes.
+- **Alignment alphabet guessing** is Easel's per-format scanner on the file
+  text (hmmbuild, alimask, nhmmer queries), with C's error and exit status.
+  nhmmer sequence queries use the esl_sqfile_GuessAlphabet port.
+- **nhmmer query models**: `--seed` no longer reaches the query builder;
+  `--dna`/`--rna` alignments build in that alphabet; `--singlemx` one-sequence
+  alignments are named after the sequence; option header in C's order.
+
 Open:
-
-- **nhmmer long-genome filter residue counts differ slightly from C.**
-  tRNA model (RF00005) vs the yeast genome: C reports SSV 582755 / bias
-  572994 / Vit 98265 residues, Rust 583075 / 572916 / 98187 (Fwd and hits
-  match). Present before the refactor (same output from the e19d3a2 binary).
-  Hits are identical; only the statistics block differs. Likely in the
-  blocked residue accounting for sequences longer than the 256 kb block
-  (`c_style_blocked_msv_residue_count`) or window-overlap carry.
-
-- **hmmbuild/alimask alphabet guessing is Easel's Stockholm guesser for all
-  input formats.** C calls `esl_msafile_GuessAlphabet`, which dispatches to a
-  per-format file scanner (stockholm, a2m, afa, psiblast, selex, clustal,
-  phylip). Rust applies the Stockholm one (counts letters, guesses after
-  500/5000/50000 residues) to the first alignment's rows for every format.
-  Port the other six scanners if a format-specific difference turns up. The
-  error text also differs: C prints "couldn't guess alphabet (maybe try
-  --dna/--rna/--amino if available)", Rust "could not determine alignment
-  alphabet; please specify --amino, --dna, or --rna" (a test pins the Rust
-  text). nhmmer's query-alphabet guessers (`guess_fasta_alphabet`,
-  `guess_msa_alphabet` in subcmd/nhmmer.rs) are still separate heuristics;
-  C uses `esl_sqfile_GuessAlphabet` / `esl_msafile_GuessAlphabet` there.
 
 - **hmmbuild `--singlemx`: COMPO can differ from C in the last printed
   digit** (one sequence, `-n`: C 3.93347, Rust 3.93348 for one residue).

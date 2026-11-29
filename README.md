@@ -1,9 +1,10 @@
-# hmmer-pure-rs 0.9.0
+# hmmer-pure-rs 0.10.0
 
 A Rust port of [HMMER 3.4](http://hmmer.org/) for biological sequence analysis using profile hidden Markov models (profile HMMs). Searches sequence databases for homologous sequences.
 
 Original-code snapshot used for translation/parity work and benchmark baselines: vendored upstream HMMER from `https://github.com/EddyRivasLab/hmmer.git`, commit `9acd8b6758a0` (`infernal-1.1.5-dirty`).
 
+* 2026-11-29 (0.10.0): Every command is now a library call on in-memory data (see the table under Library Usage); the CLI is an optional `cli` feature; the library returns errors instead of panicking; nhmmer statistics, query building and several readers now match C. Breaking changes are listed in CHANGELOG.md.
 * 2026-11-15 (0.9.0): Added checked constructors, reusable batch searches and streaming sessions, with expanded public API documentation. Existing public APIs remain available.
 * 2026-11-14: Apple SIMD optimizations (thanks Sean!)
 * 2026-08-01: Fixed a stray use of libc log(). inclusion error. Added CI tests. Updated benchmarks

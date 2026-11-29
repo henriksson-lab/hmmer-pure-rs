@@ -303,15 +303,16 @@ Progress (Phase 2 done 2026-11-29 except the deferred parts of row 18;
 every command has a library API, an `examples/<cmd>.rs` and an API test that
 compares with the CLI; the full suite passes after each row).
 
-Outstanding from Phase 2:
-- Provenance lines: most new public methods lack `/// C: none (Rust-only)`
-  (scripts/check_provenance.py --list src/<module>.rs).
-- nhmmer: query building from MSAs/sequences in the CLI should use
-  `ModelBuilder`/`SequenceModelBuilder`; FASTA targets are read whole rather
-  than streamed; no within-sequence parallelism for long targets.
-- hmmpgmd workers onto `Searcher`/`Scanner` (needs a raw-hits mode).
-- One `Mt19937` (fm_build.rs has its own).
-- Remaining Easel per-format alphabet scanners (TODO.md).
+Outstanding from Phase 2 (all done 2026-11-29, see Phase 3):
+- [x] Provenance lines on the new public functions (f5066dc).
+- [x] nhmmer: query models from `ModelBuilder`/`SequenceModelBuilder`; FASTA
+  targets streamed; long targets searched in C's windows, in parallel
+  (18da8df).
+- [x] hmmpgmd workers on `Searcher::search_shard`/`Scanner::scan_shard`
+  (9e5ced3).
+- [x] One `Mt19937` (18da8df).
+- [x] Easel's per-format alignment alphabet scanners (18da8df), plus faithful
+  PSI-BLAST, CLUSTAL-like and SELEX readers (18da8df, c3ada2e).
 
 - [x] Row 1 hmmsearch (2026-11-28). `SearchOptions { pipeline, threads, batch_size }`
   (`#[non_exhaustive]`); `SearchSession` batches targets in parallel unless
@@ -526,7 +527,7 @@ template for rows 3 and 6. After 1b it must call `longtarget.rs`, not
 
 ## Phase 3: public surface and release
 
-- [ ] **Make the CLI an optional `cli` feature, on by default.**
+- [x] **Make the CLI an optional `cli` feature, on by default.** Done 2026-11-29 (18da8df). CI cannot run the tests (they need the C tree in the git-ignored `hmmer/`), so it builds both ways and lints.
   - In `Cargo.toml`: `cli = ["dep:clap", "dep:socket2"]`, `default = ["cli"]`; mark `clap` and `socket2` `optional = true`; add `required-features = ["cli"]` on the `hmmer` bin.
   - In `lib.rs`: `#[cfg(feature = "cli")] pub mod subcmd;`, also marked `#[doc(hidden)]`.
   - Remove the `anyhow` dependency; it is unused.
@@ -534,11 +535,11 @@ template for rows 3 and 6. After 1b it must call `longtarget.rs`, not
   - Library code must not depend on `subcmd`. Phase 1b removes the one current dependency (`nucleotide_search.rs` → `subcmd::nhmmer`).
   - CI builds `--no-default-features` (library only) and the default build, and runs the tests in both.
   - Examples use only the library API, so they build without `cli`.
-- [ ] **Stabilise result types.** Results expose accessors (as in `NucleotideHit`). Mark options structs `#[non_exhaustive]`, or give them builder methods, so fields can be added without breaking users. Decide whether `Hit`, `Domain`, `TopHits`, `Pipeline`, `Profile`, `OProfile` and `Hmm` stay as public-field "low-level" types or get `#[non_exhaustive]`.
-- [ ] **Docs.**
+- [x] **Stabilise result types.** Done 2026-11-29 (29a6e8d): options structs and the core data/result/stats types are `#[non_exhaustive]`; `Sequence::from_digital` replaces literals. Results expose accessors (as in `NucleotideHit`). Mark options structs `#[non_exhaustive]`, or give them builder methods, so fields can be added without breaking users. Decide whether `Hit`, `Domain`, `TopHits`, `Pipeline`, `Profile`, `OProfile` and `Hmm` stay as public-field "low-level" types or get `#[non_exhaustive]`.
+- [x] **Docs.** Done 2026-11-29: crate docs and README have the table, threads, features and errors; README examples per family.
   - Crate-level docs get a "CLI command → API" table.
   - The README gets the same table plus one short example per family.
-- [ ] **Release notes.** Document the breaking changes.
+- [x] **Release notes.** CHANGELOG.md (0.10.0).
 
 ## Examples (one per subcommand)
 

@@ -1,6 +1,6 @@
 [package]
 name = "hmmer-pure-rs"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 description = "Pure Rust port of HMMER 3.4 — biological sequence analysis using profile HMMs"
 license = "BSD-3-Clause"
@@ -20,6 +20,7 @@ include = [
     "REAL_WORLD_FIXTURES.md",
     "Cargo.toml",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE",
     "!tests/cli_output_parity.rs",
     "!tests/domain_envelope_tests.rs",
