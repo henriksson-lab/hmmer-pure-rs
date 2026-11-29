@@ -448,10 +448,13 @@ pub fn read_clustal_like_from_reader<R: Read>(
 /// Read one SELEX alignment from `path`.
 ///
 /// Returns a one-element vector whose alignment name is derived from the
-/// file stem. Does not decompress gzip input. I/O failures, invalid UTF-8,
-/// input larger than 512 MiB, and malformed alignment data return errors.
-/// Rows are stored as aligned text; choose an alphabet and validate or
-/// digitize them separately with [`Msa::validate_digitizable`].
+/// file stem, or an empty vector when the file holds no alignment block
+/// (only blank and comment lines). `#=RF`, `#=CS` and `#=MM` lines fill
+/// [`Msa::rf`], [`Msa::ss_cons`] and [`Msa::mm`]; spaces in sequence lines
+/// are gaps (`.`). Does not decompress gzip input. I/O failures, invalid
+/// UTF-8, input larger than 512 MiB, and malformed alignment data return
+/// errors. Rows are stored as aligned text; choose an alphabet and validate
+/// or digitize them separately with [`Msa::validate_digitizable`].
 pub fn read_selex(path: &Path) -> HmmerResult<Vec<Msa>> {
     let file = std::fs::File::open(path).map_err(HmmerError::Io)?;
     let mut reader = BufReader::new(file);
@@ -460,8 +463,9 @@ pub fn read_selex(path: &Path) -> HmmerResult<Vec<Msa>> {
 
 /// Read one SELEX alignment from an open reader.
 ///
-/// Reads the remaining stream to EOF and returns a one-element vector.
-/// `alignment_name` supplies the resulting MSA name. I/O failures, invalid
+/// Reads the remaining stream to EOF and returns a one-element vector, or
+/// an empty one when the input holds no alignment block; as [`read_selex`]
+/// otherwise. `alignment_name` supplies the resulting MSA name. I/O failures, invalid
 /// UTF-8, input larger than 512 MiB, and malformed alignment data return
 /// errors. Output rows are text, not digital sequences; validate against
 /// an alphabet separately with [`Msa::validate_digitizable`].
@@ -470,7 +474,9 @@ pub fn read_selex_from_reader<R: Read>(
     alignment_name: String,
 ) -> HmmerResult<Vec<Msa>> {
     let text = read_text_msa_to_string(reader)?;
-    Ok(vec![parse_selex_alignment(&text, alignment_name)?])
+    Ok(parse_selex_alignment(&text, alignment_name)?
+        .into_iter()
+        .collect())
 }
 
 /// Read one interleaved PHYLIP alignment from `path`.
@@ -948,51 +954,454 @@ fn parse_clustal_alignment(
     msa_from_rows("CLUSTAL", alignment_name, sqname, sqdesc, aseq)
 }
 
-fn parse_selex_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
-    let mut order = Vec::<String>::new();
-    let mut rows = HashMap::<String, Vec<u8>>::new();
+/// SELEX line types (C: the `eslSELEX_LINE_*` codes in esl_msafile_selex.c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelexLineType {
+    Sq,
+    Rf,
+    Cs,
+    Ss,
+    Sa,
+    Mm,
+}
 
-    for (line_idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with('%')
-            || trimmed.starts_with("//")
-        {
-            continue;
+/// The line type a SELEX line's prefix announces (C: the `esl_memstrpfx`
+/// tests in selex_first_block and selex_other_block).
+fn selex_line_type(line: &[u8]) -> SelexLineType {
+    if line.starts_with(b"#=RF") {
+        SelexLineType::Rf
+    } else if line.starts_with(b"#=MM") {
+        SelexLineType::Mm
+    } else if line.starts_with(b"#=CS") {
+        SelexLineType::Cs
+    } else if line.starts_with(b"#=SS") {
+        SelexLineType::Ss
+    } else if line.starts_with(b"#=SA") {
+        SelexLineType::Sa
+    } else {
+        SelexLineType::Sq
+    }
+}
+
+/// One line of a SELEX block (C: one row of `ESL_SELEX_BLOCK`): the line
+/// without its newline, its 1-based line number, and the leftmost and
+/// rightmost positions of its sequence or annotation data (`-1` for none).
+struct SelexLine<'a> {
+    text: &'a [u8],
+    linenum: usize,
+    lpos: i64,
+    rpos: i64,
+}
+
+/// The input lines of a SELEX file, read one at a time as `esl_buffer_GetLine`
+/// does: lines end at `\n` or `\r\n`, and a last line needs no newline.
+struct SelexInput<'a> {
+    lines: Vec<&'a [u8]>,
+    next: usize,
+}
+
+impl<'a> SelexInput<'a> {
+    fn new(text: &'a [u8]) -> Self {
+        let mut lines: Vec<&[u8]> = text.split(|&c| c == b'\n').collect();
+        if text.is_empty() || text.ends_with(b"\n") {
+            lines.pop();
         }
-        let mut fields = trimmed.split_whitespace();
-        let Some(name) = fields.next() else {
-            continue;
+        let lines = lines
+            .into_iter()
+            .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+            .collect();
+        SelexInput { lines, next: 0 }
+    }
+
+    /// The next line and its 1-based line number, or `None` at EOF.
+    fn get_line(&mut self) -> Option<(usize, &'a [u8])> {
+        let line = self.lines.get(self.next).copied()?;
+        self.next += 1;
+        Some((self.next, line))
+    }
+}
+
+/// A blank SELEX line: nothing but spaces and tabs.
+fn selex_is_blank(line: &[u8]) -> bool {
+    line.iter().all(|&c| c == b' ' || c == b'\t')
+}
+
+/// A SELEX comment line: `#` but not `#=` at the very start of the line.
+fn selex_is_comment(line: &[u8]) -> bool {
+    line.starts_with(b"#") && !line.starts_with(b"#=")
+}
+
+/// C: selex_ErrorInBlock (hmmer/easel/esl_msafile_selex.c)
+///
+/// C resets the input to the offending line of the block before failing,
+/// so the error is reported at that line; here the error names it after
+/// C's message text.
+fn selex_error_in_block(line: &SelexLine<'_>, msg: impl std::fmt::Display) -> HmmerError {
+    HmmerError::Format(format!("{msg} (at or near line {})", line.linenum))
+}
+
+/// C: selex_read_block (hmmer/easel/esl_msafile_selex.c)
+///
+/// Read the next block: skip blank and comment lines, then take every
+/// non-comment line up to a blank line or EOF. Returns `None` at a normal
+/// EOF. A block after the first must have `expected_nlines` lines.
+fn selex_read_block<'a>(
+    input: &mut SelexInput<'a>,
+    expected_nlines: Option<usize>,
+) -> HmmerResult<Option<Vec<SelexLine<'a>>>> {
+    let first = loop {
+        let Some((linenum, line)) = input.get_line() else {
+            return Ok(None);
         };
-        let Some(seq) = fields.next() else {
+        if !selex_is_blank(line) && !selex_is_comment(line) {
+            break (linenum, line);
+        }
+    };
+
+    let mut block = Vec::new();
+    let mut linenumber = first.0;
+    let mut current = Some(first);
+    while let Some((linenum, text)) = current {
+        block.push(SelexLine {
+            text,
+            linenum,
+            lpos: -1,
+            rpos: -1,
+        });
+        // Next non-comment line: next line of block, blank (end of block), or EOF.
+        current = loop {
+            let Some((n, l)) = input.get_line() else {
+                break None;
+            };
+            linenumber = n;
+            if !selex_is_comment(l) {
+                break Some((n, l));
+            }
+        };
+        if current.is_some_and(|(_, l)| selex_is_blank(l)) {
+            break;
+        }
+    }
+
+    if let Some(nlines) = expected_nlines {
+        if nlines != block.len() {
             return Err(HmmerError::Format(format!(
-                "SELEX alignment row at line {} is missing sequence data",
-                line_idx + 1
+                "expected {nlines} lines in block, saw {} (at or near line {linenumber})",
+                block.len()
             )));
+        }
+    }
+    Ok(Some(block))
+}
+
+/// `esl_memtok(&p, &n, " \t", ...)` on a whole line: the first token, and
+/// the position just past it and the delimiters that follow it.
+fn selex_first_token(line: &[u8]) -> Option<(&[u8], usize)> {
+    let is_delim = |c: &u8| *c == b' ' || *c == b'\t';
+    let so = line.iter().position(|c| !is_delim(c))?;
+    let rest = line.get(so..)?;
+    let xo = so + rest.iter().position(is_delim).unwrap_or(rest.len());
+    let after = line.get(xo..)?;
+    let eo = xo
+        + after
+            .iter()
+            .position(|c| !is_delim(c))
+            .unwrap_or(after.len());
+    Some((line.get(so..xo)?, eo))
+}
+
+/// Set a block line's `lpos` (C: `b->lpos[idx]`): the position of its first
+/// data character after the name or `#=XX` tag, or `-1` when nothing
+/// follows. Returns the name or tag.
+fn selex_set_lpos<'a>(line: &mut SelexLine<'a>) -> HmmerResult<&'a [u8]> {
+    let text = line.text;
+    // A block by definition consists of non-blank lines.
+    let (tok, eo) =
+        selex_first_token(text).ok_or_else(|| HmmerError::Format("can't happen".to_string()))?;
+    line.lpos = if eo < text.len() {
+        i64::try_from(eo).map_err(|_| HmmerError::Format("SELEX line too long".to_string()))?
+    } else {
+        -1
+    };
+    Ok(tok)
+}
+
+/// The alignment being built from SELEX blocks (C: the growing `ESL_MSA`),
+/// with the line types of the first block (C: `b->ltype`).
+struct SelexMsa {
+    ltype: Vec<SelexLineType>,
+    sqname: Vec<String>,
+    aseq: Vec<Vec<u8>>,
+    rf: Option<Vec<u8>>,
+    mm: Option<Vec<u8>>,
+    ss_cons: Option<Vec<u8>>,
+    alen: usize,
+}
+
+/// C: selex_first_block (hmmer/easel/esl_msafile_selex.c)
+///
+/// Classify the first block's lines, which fixes the line-type order and
+/// the sequence count for every block; store the sequence names; set `lpos`.
+fn selex_first_block(block: &mut [SelexLine<'_>]) -> HmmerResult<SelexMsa> {
+    let (mut nrf, mut ncs, mut nss, mut nsa, mut nseq) = (0, 0, 0, 0, 0);
+    let mut ltype = Vec::with_capacity(block.len());
+    for line in block.iter() {
+        let t = selex_line_type(line.text);
+        match t {
+            SelexLineType::Rf => nrf += 1,
+            SelexLineType::Mm => {}
+            SelexLineType::Cs => ncs += 1,
+            SelexLineType::Ss => nss += 1,
+            SelexLineType::Sa => nsa += 1,
+            SelexLineType::Sq => {
+                nseq += 1;
+                nss = 0;
+                nsa = 0;
+            }
+        }
+        ltype.push(t);
+        let msg = if nss > 0 && nseq == 0 {
+            "#=SS must follow a sequence"
+        } else if nsa > 0 && nseq == 0 {
+            "#=SA must follow a sequence"
+        } else if nrf > 1 {
+            "Too many #=RF lines for block"
+        } else if ncs > 1 {
+            "Too many #=CS lines for block"
+        } else if nss > 1 {
+            "Too many #=SS lines for seq"
+        } else if nsa > 1 {
+            "Too many #=SA lines for seq"
+        } else {
+            continue;
         };
-        let mut chunk = seq.as_bytes().to_vec();
-        for field in fields {
-            chunk.extend_from_slice(field.as_bytes());
-        }
-        if !rows.contains_key(name) {
-            order.push(name.to_string());
-        }
-        rows.entry(name.to_string()).or_default().extend(chunk);
+        return Err(selex_error_in_block(line, msg));
     }
 
-    let mut sqname = Vec::with_capacity(order.len());
-    let mut sqdesc = Vec::with_capacity(order.len());
-    let mut aseq = Vec::with_capacity(order.len());
-    for name in order {
-        let seq = rows
-            .remove(&name)
-            .ok_or_else(|| HmmerError::Format(format!("missing SELEX row for {name}")))?;
-        sqname.push(name);
-        sqdesc.push(String::new());
-        aseq.push(seq);
+    let mut sqname = Vec::with_capacity(nseq);
+    for (line, t) in block.iter_mut().zip(&ltype) {
+        let tok = selex_set_lpos(line)?;
+        // Otherwise the first token is a #=XX annotation tag.
+        if *t == SelexLineType::Sq {
+            sqname.push(String::from_utf8_lossy(tok).into_owned());
+        }
     }
-    msa_from_rows("SELEX", alignment_name, sqname, sqdesc, aseq)
+    Ok(SelexMsa {
+        ltype,
+        aseq: vec![Vec::new(); sqname.len()],
+        sqname,
+        rf: None,
+        mm: None,
+        ss_cons: None,
+        alen: 0,
+    })
+}
+
+/// C: selex_other_block (hmmer/easel/esl_msafile_selex.c)
+///
+/// Check that a block after the first has the first block's line types and
+/// sequence names in the same order; set `lpos`.
+fn selex_other_block(block: &mut [SelexLine<'_>], msa: &SelexMsa) -> HmmerResult<()> {
+    for (line, expected) in block.iter().zip(&msa.ltype) {
+        let t = selex_line_type(line.text);
+        if t != *expected {
+            let msg = match t {
+                SelexLineType::Rf => "#=RF line isn't in expected order in block",
+                SelexLineType::Mm => "#=MM line isn't in expected order in block",
+                SelexLineType::Cs => "#=CS line isn't in expected order in block",
+                SelexLineType::Ss => "#=SS line isn't in expected order in block",
+                SelexLineType::Sa => "#=SA line isn't in expected order in block",
+                SelexLineType::Sq => "sequence line isn't in expected order in block",
+            };
+            return Err(selex_error_in_block(line, msg));
+        }
+    }
+
+    let mut seqi = 0;
+    for (line, t) in block.iter_mut().zip(&msa.ltype) {
+        let tok = selex_set_lpos(line)?;
+        if *t == SelexLineType::Sq {
+            let name = msa.sqname.get(seqi).map(String::as_str).unwrap_or("");
+            if tok != name.as_bytes() {
+                return Err(selex_error_in_block(
+                    line,
+                    format!("expected sequence {name} at this line of block"),
+                ));
+            }
+            seqi += 1;
+        }
+    }
+    Ok(())
+}
+
+/// C: esl_msafile_selex_SetInmap (hmmer/easel/esl_msafile_selex.c), text mode
+///
+/// Map one byte of a SELEX sequence field: any `isgraph()` character to
+/// itself, space to `.` (Easel allows no spaces as gaps internally), NUL to
+/// `?`. `None` marks an illegal character.
+fn selex_inmap(c: u8) -> Option<u8> {
+    match c {
+        0 => Some(b'?'),
+        b' ' => Some(b'.'),
+        c if c.is_ascii_graphic() => Some(c),
+        _ => None,
+    }
+}
+
+/// C: selex_append_block (hmmer/easel/esl_msafile_selex.c)
+///
+/// Append a block's columns to the alignment. The block spans from its
+/// leftmost to its rightmost data position over all lines; each line is
+/// padded with `.` on both sides to that width. Sequence characters are
+/// mapped by [`selex_inmap`]; annotation characters are copied exactly.
+fn selex_append_block(block: &mut [SelexLine<'_>], msa: &mut SelexMsa) -> HmmerResult<()> {
+    // Determine rpos for each line: the last non-isspace() character.
+    for line in block.iter_mut() {
+        let rpos = line
+            .text
+            .iter()
+            .rposition(|&c| !c.is_ascii_whitespace() && c != 0x0b)
+            .and_then(|p| i64::try_from(p).ok())
+            .unwrap_or(-1);
+        // -1: a completely blank seq line is valid.
+        line.rpos = if rpos < line.lpos { -1 } else { rpos };
+    }
+
+    // Leftmost and rightmost positions for the entire block. As in C, a
+    // first line with no data leaves leftmost at -1, and a line with no
+    // data has its name's end as rpos.
+    let Some((first, rest)) = block.split_first() else {
+        return Ok(());
+    };
+    let (mut leftmost, mut rightmost) = (first.lpos, first.rpos);
+    for line in rest {
+        if line.lpos != -1 {
+            leftmost = leftmost.min(line.lpos);
+        }
+        if line.rpos != -1 {
+            rightmost = rightmost.max(line.rpos);
+        }
+    }
+    if rightmost == -1 {
+        // Super special case: no sequence or annotation data in this block at all.
+        return Ok(());
+    }
+    let alen = msa.alen;
+    let out_of_range = || HmmerError::Format("SELEX block position out of range".to_string());
+    let nadd = usize::try_from(rightmost - leftmost + 1).map_err(|_| out_of_range())?;
+
+    let mut seqi = 0;
+    for (line, t) in block.iter().zip(&msa.ltype) {
+        let (nleft, ntext) = if line.lpos != -1 {
+            (
+                usize::try_from(line.lpos - leftmost),
+                usize::try_from(line.rpos - line.lpos + 1),
+            )
+        } else {
+            (Ok(nadd), Ok(0))
+        };
+        // A data field of nothing but \v, \f or \r leaves rpos < lpos; C
+        // fails (sequence) or misbehaves (annotation) on it.
+        let (Ok(nleft), Ok(ntext)) = (nleft, ntext) else {
+            return Err(selex_error_in_block(
+                line,
+                "unexpected inconsistency appending a sequence",
+            ));
+        };
+        let data = match usize::try_from(line.lpos) {
+            Ok(start) if ntext > 0 => line
+                .text
+                .get(start..start + ntext)
+                .ok_or_else(out_of_range)?,
+            _ => &[][..],
+        };
+
+        let dest = match t {
+            SelexLineType::Sq => {
+                let dest = msa.aseq.get_mut(seqi).ok_or_else(out_of_range)?;
+                seqi += 1;
+                dest.resize(alen + nleft, b'.');
+                let mut illegal = false;
+                for &c in data {
+                    dest.push(selex_inmap(c).unwrap_or_else(|| {
+                        illegal = true;
+                        b'?'
+                    }));
+                }
+                if illegal {
+                    return Err(selex_error_in_block(
+                        line,
+                        "illegal residue(s) in input line",
+                    ));
+                }
+                dest.resize(alen + nadd, b'.');
+                continue;
+            }
+            SelexLineType::Rf => msa.rf.get_or_insert_with(Vec::new),
+            SelexLineType::Mm => msa.mm.get_or_insert_with(Vec::new),
+            SelexLineType::Cs => msa.ss_cons.get_or_insert_with(Vec::new),
+            // `Msa` has no per-sequence SS/SA fields: #=SS and #=SA lines are
+            // checked for placement above but their data are dropped.
+            SelexLineType::Ss | SelexLineType::Sa => continue,
+        };
+        // Annotation append: not mapped, characters are copied exactly.
+        // Truncating first makes a repeated #=MM line overwrite, as in C.
+        dest.truncate(alen);
+        dest.resize(alen + nleft, b'.');
+        dest.extend_from_slice(data);
+        dest.resize(alen + nadd, b'.');
+    }
+    msa.alen += nadd;
+    Ok(())
+}
+
+/// C: esl_msafile_selex_Read (hmmer/easel/esl_msafile_selex.c), text mode
+///
+/// Read a SELEX alignment block by block. Returns `None` when the input
+/// holds no block at all (C: `eslEOF`, no alignment).
+fn parse_selex_alignment(text: &str, alignment_name: String) -> HmmerResult<Option<Msa>> {
+    let mut input = SelexInput::new(text.as_bytes());
+    let mut msa: Option<SelexMsa> = None;
+    while let Some(mut block) = selex_read_block(&mut input, msa.as_ref().map(|m| m.ltype.len()))? {
+        let current = match msa.as_mut() {
+            None => msa.insert(selex_first_block(&mut block)?),
+            Some(m) => {
+                selex_other_block(&mut block, m)?;
+                m
+            }
+        };
+        selex_append_block(&mut block, current)?;
+    }
+    let Some(m) = msa else {
+        return Ok(None);
+    };
+    let nseq = m.sqname.len();
+    if nseq == 0 {
+        // C aborts here: esl_msa_Create(0, -1) is a zero-size allocation.
+        return Err(HmmerError::Format(
+            "SELEX alignment contains no sequences".to_string(),
+        ));
+    }
+    Ok(Some(Msa {
+        name: alignment_name,
+        acc: None,
+        desc: None,
+        author: None,
+        sqacc: vec![String::new(); nseq],
+        sqdesc: vec![String::new(); nseq],
+        sqname: m.sqname,
+        weights: None,
+        aseq: m.aseq,
+        pp: vec![None; nseq],
+        nseq,
+        alen: m.alen,
+        rf: m.rf,
+        mm: m.mm,
+        ss_cons: m.ss_cons,
+        sa_cons: None,
+        pp_cons: None,
+        cutoffs: StockholmCutoffs::default(),
+    }))
 }
 
 fn parse_interleaved_phylip_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
@@ -2956,6 +3365,156 @@ mod tests {
         assert!(parse_clustal_alignment(&muscle, "x".into(), true).is_ok());
         let no_word = format!("CLUSTAL W{body}");
         assert!(parse_clustal_alignment(&no_word, "x".into(), false).is_err());
+    }
+
+    fn selex(text: &str) -> HmmerResult<Option<Msa>> {
+        parse_selex_alignment(text, "x".into())
+    }
+
+    fn selex_err(text: &str) -> String {
+        match selex(text) {
+            Err(HmmerError::Format(msg)) => msg,
+            other => panic!("expected a format error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn selex_spaces_are_gaps_and_block_spans_all_lines() {
+        // The example from esl_msafile_selex.c: names may overlap the data.
+        let text = "seq1_longname ACDEFGHIKL\nseq2      MNPQACDEFGHIKLWY\nseq3   ACD EFGHIKLM\n";
+        let msa = selex(text).unwrap().unwrap();
+        assert_eq!(msa.sqname, ["seq1_longname", "seq2", "seq3"]);
+        assert_eq!(
+            msa.aseq,
+            [
+                b".......ACDEFGHIKL..".to_vec(),
+                b"...MNPQACDEFGHIKLWY".to_vec(),
+                b"ACD.EFGHIKLM.......".to_vec(),
+            ]
+        );
+        assert_eq!(msa.alen, 19);
+        assert_eq!(msa.rf, None);
+    }
+
+    #[test]
+    fn selex_annotation_lines_over_two_blocks() {
+        let text = "# a comment\n\
+                    #=RF   xxxxx.xxxx\n\
+                    #=CS   >>>>...<<<<\n\
+                    seq1   ACDEF.GHIK\n\
+                    #=SS   HHHHH.EEEE\n\
+                    #=SA   0123456789\n\
+                    seq2   ACDEFWGHIK\n\
+                    \n\
+                    #=RF   xxx\n\
+                    #=CS   ...\n\
+                    seq1   LMN\n\
+                    #=SS   CCC\n\
+                    # comment inside a block\n\
+                    #=SA   111\n\
+                    seq2   LMN\n";
+        let msa = selex(text).unwrap().unwrap();
+        assert_eq!(
+            msa.aseq,
+            [b"ACDEF.GHIK.LMN".to_vec(), b"ACDEFWGHIK.LMN".to_vec()]
+        );
+        // C (esl-reformat stockholm) pads the shorter #=CS block with '.'.
+        assert_eq!(msa.rf.as_deref(), Some(&b"xxxxx.xxxx.xxx"[..]));
+        assert_eq!(msa.ss_cons.as_deref(), Some(&b">>>>...<<<<..."[..]));
+        assert_eq!(msa.alen, 14);
+    }
+
+    #[test]
+    fn selex_quirks_match_easel() {
+        // A first line without data leaves the block's leftmost at -1 and
+        // its rightmost at the end of the name (C: 16 columns, not 10).
+        let msa = selex("seq1\nseq2 ACDEFGHIKL\nseq3 ACDEFGHIKL\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msa.aseq[0], b"................");
+        assert_eq!(msa.aseq[1], b"......ACDEFGHIKL");
+        // A block whose lines have no data still adds the names' width.
+        let msa = selex("seq1 ACDEF\nseq2 ACDEF\n\nseq1\nseq2\n\nseq1 GH\nseq2 GH\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msa.aseq[0], b"ACDEF.....GH");
+        // A repeated #=MM line overwrites; "#=GF" and " #" lines are sequences.
+        let msa = selex("#=MM 00000\n#=MM 11111\nseq1 ACDEF\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msa.mm.as_deref(), Some(&b"11111"[..]));
+        let msa = selex("s1 ACDEF\n#=GF ACDEF\n # x ACDEF\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msa.sqname, ["s1", "#=GF", "#"]);
+        assert_eq!(msa.aseq[2], b"x.ACDEF");
+        // CRLF line ends; annotation is copied verbatim, spaces included.
+        let msa = selex("s1 ACDEF\r\ns2 ACDEF\r\n\r\ns1 GH\r\ns2 GH\r\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(msa.aseq[0], b"ACDEFGH");
+        let msa = selex("#=RF xxxx x\ns1   ACDE F\n").unwrap().unwrap();
+        assert_eq!(msa.rf.as_deref(), Some(&b"xxxx x"[..]));
+        assert_eq!(msa.aseq[0], b"ACDE.F");
+        // Only comments and blank lines: no alignment (C: eslEOF).
+        assert!(selex("# only a comment\n\n  \n").unwrap().is_none());
+        assert!(selex("").unwrap().is_none());
+    }
+
+    #[test]
+    fn selex_errors_carry_easel_messages() {
+        let cases = [
+            (
+                "s1 ACDEF\ns2 ACDEF\n\ns1 ACDEF\n",
+                "expected 2 lines in block, saw 1",
+            ),
+            ("#=SS HHHHH\ns1 ACDEF\n", "#=SS must follow a sequence"),
+            ("#=SA 00000\ns1 ACDEF\n", "#=SA must follow a sequence"),
+            (
+                "#=RF xxxxx\n#=RF xxxxx\ns1 ACDEF\n",
+                "Too many #=RF lines for block",
+            ),
+            (
+                "#=CS .....\n#=CS .....\ns1 ACDEF\n",
+                "Too many #=CS lines for block",
+            ),
+            (
+                "s1 ACDEF\n#=SS HHHHH\n#=SS HHHHH\n",
+                "Too many #=SS lines for seq",
+            ),
+            (
+                "s1 ACDEF\n#=SA 00000\n#=SA 00000\n",
+                "Too many #=SA lines for seq",
+            ),
+            (
+                "s1 ACDEF\ns2 ACDEF\n\ns2 ACDEF\ns1 ACDEF\n",
+                "expected sequence s1 at this line of block",
+            ),
+            (
+                "#=RF xxxxx\ns1 ACDEF\n\ns1 ACDEF\n#=RF xxxxx\n",
+                "sequence line isn't in expected order in block",
+            ),
+            (
+                "s1 ACDEF\n#=RF xxxxx\n\n#=RF xxxxx\ns1 ACDEF\n",
+                "#=RF line isn't in expected order in block",
+            ),
+            ("s1 ACD\tEF\n", "illegal residue(s) in input line"),
+            ("s1 ACD\u{e9}EF\n", "illegal residue(s) in input line"),
+            (
+                "s1 \u{b}\ns2 ACDEF\n",
+                "unexpected inconsistency appending a sequence",
+            ),
+        ];
+        for (text, msg) in cases {
+            let err = selex_err(text);
+            assert!(err.starts_with(msg), "{text:?}: got {err:?}");
+        }
+        assert_eq!(
+            selex_err("s1 ACDEF\n#=SS HHHHH\n#=SS HHHHH\n"),
+            "Too many #=SS lines for seq (at or near line 3)"
+        );
+        // No sequence lines at all: C aborts on a zero-size allocation.
+        assert!(selex("#=RF xxxxx\n#=CS .....\n").is_err());
     }
 
     #[test]

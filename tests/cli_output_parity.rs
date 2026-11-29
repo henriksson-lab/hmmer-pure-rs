@@ -7876,9 +7876,10 @@ fn hmmbuild_builds_from_selex_informat() {
     let dir = tempfile::tempdir().unwrap();
     let selex = dir.path().join("toy.slx");
     let hmm_out = dir.path().join("toy.hmm");
+    // SELEX has no // terminator: Easel would read one as a third block line.
     std::fs::write(
         &selex,
-        "# tiny interleaved SELEX alignment\nseq1  GAA\nseq2  GA-\n\nseq1  TTC\nseq2  TTC\n//\n",
+        "# tiny interleaved SELEX alignment\nseq1  GAA\nseq2  GA-\n\nseq1  TTC\nseq2  TTC\n",
     )
     .unwrap();
 
@@ -13977,6 +13978,65 @@ fn hmmbuild_every_informat_matches_c() {
             let c = run(&c_hmmbuild(), None);
             let r = run(hmmer(), Some("hmmbuild"));
             assert_eq!(r, c, "{name} as {format}");
+        }
+    }
+}
+
+/// hmmbuild on the tutorial protein and DNA alignments converted to SELEX
+/// (C: esl_msafile_selex_Read): MADE1's #=RF line reaches the model
+/// (`RF yes`), and the whole model and report match C.
+#[test]
+fn hmmbuild_selex_matches_c() {
+    let root = project_root();
+    let reformat = format!("{root}/hmmer/easel/miniapps/esl-reformat");
+    if !std::path::Path::new(&c_hmmbuild()).exists() || !std::path::Path::new(&reformat).exists() {
+        eprintln!("skipping: C hmmbuild or esl-reformat not built");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["globins4", "MADE1"] {
+        let src = format!("{root}/hmmer/tutorial/{name}.sto");
+        let converted = dir.path().join(format!("{name}.selex"));
+        let out = Command::new(&reformat)
+            .args(["selex", &src])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "esl-reformat selex {name}");
+        std::fs::write(&converted, &out.stdout).unwrap();
+        let run = |program: &str, sub: Option<&str>| {
+            let hmm = dir.path().join("out.hmm");
+            let mut cmd = Command::new(program);
+            if let Some(sub) = sub {
+                cmd.arg(sub);
+            }
+            let out = cmd
+                .args(["--informat", "selex"])
+                .arg(&hmm)
+                .arg(&converted)
+                .output()
+                .unwrap();
+            let model = std::fs::read_to_string(&hmm).unwrap_or_default();
+            let _ = std::fs::remove_file(&hmm);
+            let keep = |l: &&str| !l.starts_with("DATE");
+            let report = |l: &&str| !l.contains("CPU time") && !l.starts_with("# output HMM");
+            (
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(report)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                model.lines().filter(keep).collect::<Vec<_>>().join("\n"),
+            )
+        };
+        let c = run(&c_hmmbuild(), None);
+        let r = run(hmmer(), Some("hmmbuild"));
+        assert_eq!(r, c, "{name} as selex");
+        if name == "MADE1" {
+            assert!(
+                r.2.lines().any(|l| l == "RF    yes"),
+                "MADE1 keeps its RF line"
+            );
         }
     }
 }
