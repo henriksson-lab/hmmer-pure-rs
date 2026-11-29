@@ -91,6 +91,7 @@ pub mod hmmfile_binary;
 pub mod iterative;
 pub mod logsum;
 pub(crate) mod longtarget;
+pub mod mask;
 pub mod model_build;
 pub mod msa;
 pub mod nucleotide_search;

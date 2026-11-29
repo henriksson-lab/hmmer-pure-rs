@@ -9602,9 +9602,10 @@ fn alimask_summary_header_seed_wid_wgiven_match_c() {
     let dir = tempfile::tempdir().unwrap();
     let sto = dir.path().join("hdr.sto");
     let post = dir.path().join("post.sto");
+    // DNA, since some runs assert --dna (C rejects a protein alignment then).
     std::fs::write(
         &sto,
-        b"# STOCKHOLM 1.0\nseq1 ACDEFGHIKL\nseq2 ACDEFGHIKL\nseq3 ACDEFGHIKL\n//\n",
+        b"# STOCKHOLM 1.0\nseq1 ACGTACGTAC\nseq2 ACGTACGTAC\nseq3 ACGTACGTAC\n//\n",
     )
     .unwrap();
 

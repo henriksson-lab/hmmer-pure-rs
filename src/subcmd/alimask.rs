@@ -7,8 +7,10 @@ use clap::{ArgAction, Parser};
 
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
 use hmmer_pure_rs::builder::{self, RelativeWeighting};
+use hmmer_pure_rs::mask::{self, ModelColumnOptions};
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::fmt_fixed3;
+use hmmer_pure_rs::Architecture;
 
 #[derive(Parser)]
 #[command(
@@ -352,30 +354,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             // C (alimask.c:368-374): keep_mm = IsUsed("--appendmask"). If the
             // input MSA has no #=GC MM line, msa->mm is freshly allocated and
             // keep_mm forced FALSE. When !keep_mm the mask is reset to all '.'.
-            // So with --appendmask AND an existing MM line, start from the
-            // existing mask and OR the new range columns on top; otherwise
-            // start from a fresh all-'.' mask.
-            let mut mask = match (args.appendmask, alignment.mm.as_ref()) {
-                (true, Some(existing)) if existing.len() == alignment.alen => existing.clone(),
-                _ => vec![b'.'; alignment.alen],
+            let base = if args.appendmask {
+                alignment.mm.as_deref()
+            } else {
+                None
             };
-            for &(start, end) in ranges {
-                if start == 0 {
-                    eprintln!("Mask ranges can not start before position 1; start 0 is invalid");
-                    std::process::exit(1);
-                }
-                if end > alignment.alen {
-                    eprintln!(
-                        "Maximum mask range {} exceeds alignment length {}",
-                        end, alignment.alen
-                    );
-                    std::process::exit(1);
-                }
-                for pos in start..=end {
-                    mask[pos - 1] = b'm';
-                }
-            }
-            mask
+            mask::range_mask(alignment.alen, ranges, base).unwrap_or_else(|e| {
+                eprintln!("{}", crate::subcmd::error_detail(&e));
+                std::process::exit(1);
+            })
         });
 
         if args.appendmask {
@@ -662,27 +649,8 @@ fn model_ranges_to_alignment_ranges(
     ranges: &[(usize, usize)],
     model_to_ali: &[usize],
 ) -> Result<Vec<(usize, usize)>, String> {
-    if model_to_ali.is_empty() {
-        return Err("alimask could not infer any model consensus columns".to_string());
-    }
-
-    let mut ali_ranges = Vec::with_capacity(ranges.len());
-    for &(start, end) in ranges {
-        if start == 0 {
-            return Err(
-                "Mask ranges can not start before position 1; start 0 is invalid".to_string(),
-            );
-        }
-        if end > model_to_ali.len() {
-            return Err(format!(
-                "Maximum model mask range {} exceeds model length {}",
-                end,
-                model_to_ali.len()
-            ));
-        }
-        ali_ranges.push((model_to_ali[start - 1], model_to_ali[end - 1]));
-    }
-    Ok(ali_ranges)
+    mask::model_ranges_to_alignment(ranges, model_to_ali)
+        .map_err(|e| crate::subcmd::error_detail(&e))
 }
 
 fn make_model_to_alignment_map(
@@ -693,39 +661,18 @@ fn make_model_to_alignment_map(
     fragthresh: f64,
     weighting_strategy: RelativeWeighting,
 ) -> Result<Vec<usize>, String> {
-    if hand {
-        let Some(ref rf) = alignment.rf else {
-            return Err("Model file does not contain an RF line, required for --hand.".to_string());
-        };
-        let map: Vec<usize> = rf
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, &sym)| is_rf_consensus(sym).then_some(idx + 1))
-            .collect();
-        if map.is_empty() {
-            return Err("alimask --hand requires at least one RF consensus column".to_string());
+    let mut options = ModelColumnOptions::default();
+    options.architecture = if hand {
+        Architecture::Hand
+    } else {
+        Architecture::Fast {
+            symfrac: symfrac as f32,
         }
-        return Ok(map);
-    }
-
-    let abc = abc.expect("alphabet is required for fast model construction");
-    let mask = builder::model_mask_from_msa(
-        alignment,
-        abc,
-        symfrac as f32,
-        fragthresh as f32,
-        false,
-        weighting_strategy,
-    );
-    let map: Vec<usize> = mask
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &sym)| (sym == b'x').then_some(idx + 1))
-        .collect();
-    if map.is_empty() {
-        return Err("alimask could not infer any model consensus columns".to_string());
-    }
-    Ok(map)
+    };
+    options.fragment_threshold = fragthresh as f32;
+    options.weighting = weighting_strategy;
+    let alphabet = abc.map_or(AlphabetType::Unknown, |a| a.abc_type);
+    mask::model_columns(alignment, alphabet, &options).map_err(|e| crate::subcmd::error_detail(&e))
 }
 
 fn write_model_to_alignment_map(
@@ -775,23 +722,15 @@ fn write_alignment_to_model_map(
                 end, alen
             ));
         }
-        let first = model_to_ali
-            .iter()
-            .position(|&apos| apos >= start && apos <= end);
-        let Some(first) = first else {
+        let Some(((ali_first, ali_last), (model_first, model_last))) =
+            mask::alignment_range_to_model((start, end), model_to_ali)
+        else {
             println!("   {:8}..{:<8} ->       -..-  (no map)", start, end);
             continue;
         };
-        let last = model_to_ali
-            .iter()
-            .rposition(|&apos| apos >= start && apos <= end)
-            .unwrap_or(first);
         println!(
             "   {:8}..{:<8} -> {:8}..{:<8}",
-            model_to_ali[first],
-            model_to_ali[last],
-            first + 1,
-            last + 1
+            ali_first, ali_last, model_first, model_last
         );
     }
     Ok(())
@@ -815,10 +754,6 @@ fn compute_output_weights(
         }
         RelativeWeighting::None | RelativeWeighting::Given => None,
     }
-}
-
-fn is_rf_consensus(sym: u8) -> bool {
-    sym != b'.' && sym != b'-' && sym != b'_' && sym != b'~'
 }
 
 /// Read the input alignment(s) twice: once into the simplified `StockholmMsa`

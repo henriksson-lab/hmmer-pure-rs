@@ -434,6 +434,17 @@ Progress:
   shared Stockholm writer (hmmemit's private one removed); the algorithm unit
   tests moved with the code. Output identical to the baseline for every
   mode tested. `tests/hmmemit_api.rs`, `examples/hmmemit.rs`.
+- [x] Row 11 alimask (2026-11-29). `mask.rs`: `ModelColumnOptions {
+  architecture, fragment_threshold, weighting }`, `model_columns(&Msa,
+  alphabet, ..)` (model state -> alignment column), `model_ranges_to_alignment`,
+  `alignment_range_to_model`, `range_mask(alen, ranges, base)`; the result goes
+  into `msa.mm`. The CLI keeps the full-fidelity Stockholm round trip
+  (`FullStockholm`, needed to rewrite the file byte for byte) and its report
+  printing, and calls these. `model_columns` validates residues against the
+  alphabet: alimask `--dna` on a protein alignment now fails, as C does (exit
+  status and message differ: C 7 "Alignment input parse error", Rust 1); one
+  test that relied on the old acceptance now uses a DNA alignment.
+  `tests/alimask_api.rs`, `examples/alimask.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|
