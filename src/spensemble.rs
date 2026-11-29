@@ -195,10 +195,6 @@ pub fn cluster(
 /// Single-linkage clustering driver: assign each segment to a cluster id by
 /// flood-filling along `segments_overlap` edges. Mirrors Easel's
 /// `esl_cluster_SingleLinkage()` as called from `p7_spensemble_Cluster`.
-#[allow(
-    clippy::expect_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 fn single_linkage_assignments(
     segments: &[SegmentPair],
     params: &ClusterParams,
@@ -217,11 +213,8 @@ fn single_linkage_assignments(
             while idx > 0 {
                 idx -= 1;
                 if segments_overlap(&segments[v], &segments[available[idx]], params) {
-                    let w = available[idx];
-                    let last = available.pop().expect("available is non-empty");
-                    if idx < available.len() {
-                        available[idx] = last;
-                    }
+                    // Swap-remove: the last entry takes slot `idx`.
+                    let w = available.swap_remove(idx);
                     connected.push(w);
                 }
             }

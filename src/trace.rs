@@ -98,10 +98,6 @@ impl Trace {
     /// Shared implementation backing both `append` and `append_with_pp`.
     /// Encodes the state-specific rules for which of (k, i, pp) get stored.
     #[inline(always)]
-    #[allow(
-        clippy::unwrap_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
     fn append_internal(&mut self, state: State, k: usize, i: usize, pp: Option<f32>) {
         self.st.push(state);
         // Per-state stored pp (C zeroes pp for all nonemitting states, and for
@@ -140,10 +136,8 @@ impl Trace {
             }
         }
         if pp.is_some() {
-            if self.pp.is_none() {
-                self.pp = Some(vec![0.0; self.n]);
-            }
-            self.pp.as_mut().unwrap().push(stored_pp);
+            let n = self.n;
+            self.pp.get_or_insert_with(|| vec![0.0; n]).push(stored_pp);
         } else if let Some(pp_values) = &mut self.pp {
             pp_values.push(0.0);
         }
@@ -528,10 +522,6 @@ pub fn alignment_display_with_pp_bg(
 /// emission/background ratio; `None` from the callback falls back to the
 /// HMM probability comparison. Nucleotide models use the latter directly.
 /// Returns `None` when the trace has no match states.
-#[allow(
-    clippy::unwrap_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 pub fn alignment_display_with_pp_emission_odds(
     tr: &Trace,
     dsq: &[Dsq],
@@ -565,10 +555,8 @@ pub fn alignment_display_with_pp_emission_odds(
     let mut aseq = String::new();
     let mut ppline = String::new();
     let mut rfline = String::new();
-    let has_rf = hmm
-        .rf
-        .as_ref()
-        .is_some_and(|rf| !rf.is_empty() && rf[0] != 0);
+    let rf_annot = hmm.rf.as_ref().filter(|rf| !rf.is_empty() && rf[0] != 0);
+    let has_rf = rf_annot.is_some();
     let mut hmmfrom = 0;
     let mut hmmto = 0;
     let mut sqfrom = 0;
@@ -585,8 +573,7 @@ pub fn alignment_display_with_pp_emission_odds(
                 }
                 hmmto = k;
                 sqto = i;
-                if has_rf {
-                    let rf = hmm.rf.as_ref().unwrap();
+                if let Some(rf) = rf_annot {
                     rfline.push(if k < rf.len() { rf[k] as char } else { '.' });
                 }
 
@@ -685,8 +672,7 @@ pub fn alignment_display_with_pp_emission_odds(
                     hmmfrom = k;
                 }
                 hmmto = k;
-                if has_rf {
-                    let rf = hmm.rf.as_ref().unwrap();
+                if let Some(rf) = rf_annot {
                     rfline.push(if k < rf.len() { rf[k] as char } else { '.' });
                 }
 

@@ -318,10 +318,6 @@ fn f_norm(vec: &mut [f32]) {
 /// `gx` must be the full Forward matrix computed for this same sequence
 /// and configured `gm`. The call advances `rng`; repeat calls sample
 /// additional alignments without modifying `gx`.
-#[allow(
-    clippy::unwrap_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 pub fn g_stochastic_trace(
     rng: &mut MersenneTwister,
     dsq: &[Dsq],
@@ -337,6 +333,8 @@ pub fn g_stochastic_trace(
     tr.append(State::C, 0, l);
     let mut i = l;
     let mut cur_state = State::C;
+    // Node index of the last appended M/D/I state.
+    let mut cur_k = 0usize;
 
     loop {
         match cur_state {
@@ -368,15 +366,17 @@ pub fn g_stochastic_trace(
                 if choice <= m {
                     let k = choice;
                     cur_state = State::M;
+                    cur_k = k;
                     tr.append(State::M, k, i);
                 } else {
                     let k = choice - m;
                     cur_state = State::D;
+                    cur_k = k;
                     tr.append(State::D, k, i);
                 }
             }
             State::M => {
-                let k = *tr.k.last().unwrap();
+                let k = cur_k;
                 // Predecessor scores weighted by transition probabilities
                 // (emission score is implicit in the Forward matrix values)
                 debug_assert!(i <= dsq.len() - 2, "sequence position out of bounds");
@@ -386,6 +386,7 @@ pub fn g_stochastic_trace(
                 let dm = gx.dmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_DM);
                 let choice = sample_from(rng, &[bm, mm, im, dm]);
                 i -= 1;
+                cur_k = k - 1;
                 match choice {
                     0 => {
                         cur_state = State::B;
@@ -410,7 +411,8 @@ pub fn g_stochastic_trace(
                 // No k<=1 short-circuit in C: D_1 is reachable as an intermediate;
                 // its predecessor scores are -inf so it normalizes away, but C still
                 // consumes the RNG draw and appends the chosen state at k-1.
-                let k = *tr.k.last().unwrap();
+                let k = cur_k;
+                cur_k = k - 1;
                 let md = gx.mmx(i, k - 1) + gm.tsc(k - 1, P7P_MD);
                 let dd = gx.dmx(i, k - 1) + gm.tsc(k - 1, P7P_DD);
                 if sample_two(rng, md, dd) == 0 {
@@ -422,7 +424,7 @@ pub fn g_stochastic_trace(
                 }
             }
             State::I => {
-                let k = *tr.k.last().unwrap();
+                let k = cur_k;
                 if i == 0 {
                     break;
                 }

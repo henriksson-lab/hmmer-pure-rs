@@ -60,10 +60,11 @@ pub enum Complementarity {
 /// * `Backward`: bi-directional forward-search step on `fmb` (the BWT of the
 ///   forward block text; Rust `kind=1`), via [`FmIndex::update_interval_forward`].
 ///   It carries a second interval that is locatable on `fmf`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum FmDirection {
     Forward,
-    Backward,
+    /// The `fmf`-coordinate forward interval (locatable).
+    Backward(FmInterval),
 }
 
 /// Tunable thresholds and pruning parameters.
@@ -271,11 +272,8 @@ fn fm_backtrack_seed(fm: &FmIndex, row: usize) -> Option<usize> {
 
 /// Faithful Rust counterpart of C `fm_newSeed()`: append one seed slot and
 /// return it to the caller for field assignment.
-#[allow(
-    clippy::expect_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 fn fm_new_seed(seeds: &mut Vec<FmDiag>) -> &mut FmDiag {
+    let idx = seeds.len();
     seeds.push(FmDiag {
         n: 0,
         k: 0,
@@ -283,7 +281,7 @@ fn fm_new_seed(seeds: &mut Vec<FmDiag>) -> &mut FmDiag {
         score: 0.0,
         complementarity: Complementarity::NoComplement,
     });
-    seeds.last_mut().expect("just pushed FM seed")
+    &mut seeds[idx]
 }
 
 /// Result of `FM_getPassingDiags`: each surviving FM interval entry becomes a
@@ -341,10 +339,6 @@ fn opt_ext_lookahead(table: &[[f32; 10]], idx: i32, j: i32) -> Option<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(
-    clippy::expect_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 fn fm_recurse(
     depth: i32,
     fmf: &FmIndex,
@@ -360,10 +354,9 @@ fn fm_recurse(
     first: usize,
     last: usize,
     // Forward sweep: the locatable `fmf` reverse-search interval.
-    // Backward sweep: the `fmb` mirror interval.
+    // Backward sweep: the `fmb` mirror interval (the locatable `fmf`
+    // interval travels in `direction`).
     interval_1: FmInterval,
-    // Backward sweep only: the `fmf`-coordinate forward interval (locatable).
-    interval_2: Option<FmInterval>,
     seeds: &mut Vec<FmDiag>,
 ) {
     let m = scores.m;
@@ -413,8 +406,7 @@ fn fm_recurse(
                     FmDirection::Forward => {
                         fmf.prepend_interval(interval_1, base).map(|iv| (iv, iv))
                     }
-                    FmDirection::Backward => {
-                        let iv2 = interval_2.expect("backward sweep requires interval_2");
+                    FmDirection::Backward(iv2) => {
                         fmb.update_interval_forward(interval_1, iv2, base)
                     }
                 });
@@ -489,23 +481,20 @@ fn fm_recurse(
             // At least one extendable diagonal: descend the trie on c.
             let step = *step_cache.get_or_insert_with(|| match direction {
                 FmDirection::Forward => fmf.prepend_interval(interval_1, base).map(|iv| (iv, iv)),
-                FmDirection::Backward => {
-                    let iv2 = interval_2.expect("backward sweep requires interval_2");
-                    fmb.update_interval_forward(interval_1, iv2, base)
-                }
+                FmDirection::Backward(iv2) => fmb.update_interval_forward(interval_1, iv2, base),
             });
             let Some((new_iv1, locatable)) = step else {
                 continue;
             };
-            let next_iv2 = match direction {
-                FmDirection::Forward => None,
-                FmDirection::Backward => Some(locatable),
+            let next_direction = match direction {
+                FmDirection::Forward => FmDirection::Forward,
+                FmDirection::Backward(_) => FmDirection::Backward(locatable),
             };
             fm_recurse(
                 depth + 1,
                 fmf,
                 fmb,
-                direction,
+                next_direction,
                 alph,
                 scores,
                 consensus,
@@ -516,7 +505,6 @@ fn fm_recurse(
                 last + 1,
                 dppos,
                 new_iv1,
-                next_iv2,
                 seeds,
             );
         }
@@ -645,7 +633,6 @@ pub fn fm_get_seeds(
                 0,
                 last,
                 iv0,
-                None,
                 &mut seeds,
             );
         }
@@ -655,7 +642,7 @@ pub fn fm_get_seeds(
                 2,
                 fmf,
                 fmb,
-                FmDirection::Backward,
+                FmDirection::Backward(iv0),
                 alph,
                 scores,
                 consensus,
@@ -666,7 +653,6 @@ pub fn fm_get_seeds(
                 0,
                 last,
                 iv0,
-                Some(iv0),
                 &mut seeds,
             );
         }

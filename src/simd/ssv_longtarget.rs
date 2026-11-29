@@ -579,21 +579,16 @@ pub fn p7_pli_extend_and_merge_windows(
 /// folds each entry into the previous merged entry when the same-strand
 /// overlap fraction crosses the threshold; otherwise pushes a new entry.
 /// Score is promoted to the max of the two.
-#[allow(
-    clippy::unwrap_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 fn merge_windows_impl(windows: &mut Vec<HmmWindow>, pct_overlap: f32) {
     if windows.len() <= 1 {
         return;
     }
     let mut merged = Vec::with_capacity(windows.len());
-    merged.push(windows[0].clone());
+    // `prev` is the merged entry being extended; it is pushed once a window
+    // starts a new entry, and after the loop.
+    let mut prev = windows[0].clone();
 
-    for i in 1..windows.len() {
-        let prev = merged.last_mut().unwrap();
-        let curr = &windows[i];
-
+    for curr in &windows[1..] {
         let prev_end = prev.n + prev.length - 1;
         let curr_end = curr.n + curr.length - 1;
 
@@ -627,9 +622,10 @@ fn merge_windows_impl(windows: &mut Vec<HmmWindow>, pct_overlap: f32) {
                 prev.score = curr.score;
             }
         } else {
-            merged.push(curr.clone());
+            merged.push(std::mem::replace(&mut prev, curr.clone()));
         }
     }
+    merged.push(prev);
 
     *windows = merged;
 }

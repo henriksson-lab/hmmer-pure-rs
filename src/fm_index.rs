@@ -1,6 +1,7 @@
 //! FM-index for fast pattern searching in DNA sequences.
 //! Used by nhmmer for long-target scanning.
 
+use crate::errors::{HmmerError, HmmerResult};
 use divsufsort::sort_in_place;
 use memmap2::Mmap;
 use std::fmt;
@@ -185,17 +186,32 @@ impl PackedDnaBwt {
         Ok(())
     }
 
+    /// The packed BWT bytes. The span is checked by `validate_span` when the
+    /// index is loaded; an out-of-range span yields an empty slice.
     #[inline]
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    fn code_at(&self, pos: usize) -> u8 {
-        (self
-            .byte_at(pos / 4)
-            .expect("validated packed BWT position must be in range")
-            >> (6 - ((pos & 0x3) * 2)))
-            & 0b11
+    fn packed_bytes(&self) -> &[u8] {
+        if let Some(bytes) = &self.mapped_bytes {
+            self.mapped_offset
+                .checked_add(self.byte_len)
+                .and_then(|end| bytes.as_slice().get(self.mapped_offset..end))
+                .unwrap_or(&[])
+        } else {
+            &self.bytes
+        }
+    }
+
+    /// Two-bit code at `pos` of `packed` (see `packed_bytes`); positions
+    /// outside the packed span read as code 0.
+    #[inline]
+    fn code_at(packed: &[u8], pos: usize) -> u8 {
+        (packed.get(pos / 4).copied().unwrap_or(0) >> (6 - ((pos & 0x3) * 2))) & 0b11
+    }
+
+    /// The whole bytes covering symbols `start..end`, `start` a multiple of
+    /// four; empty if outside the packed span.
+    #[inline]
+    fn whole_bytes(packed: &[u8], start: usize, end: usize) -> &[u8] {
+        packed.get(start / 4..end / 4).unwrap_or(&[])
     }
 
     #[inline]
@@ -214,52 +230,44 @@ impl PackedDnaBwt {
     }
 
     #[inline]
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
     fn count_code_eq(&self, mut start: usize, end: usize, code: u8) -> usize {
+        let packed = self.packed_bytes();
         let mut count = 0usize;
         while start < end && (start & 0x3) != 0 {
-            count += usize::from(self.code_at(start) == code);
+            count += usize::from(Self::code_at(packed, start) == code);
             start += 1;
         }
-        while start + 4 <= end {
-            count += Self::byte_count_eq(
-                self.byte_at(start / 4)
-                    .expect("validated packed BWT position must be in range"),
-                code,
-            );
-            start += 4;
+        if start < end {
+            let aligned_end = start + ((end - start) & !0x3);
+            for &byte in Self::whole_bytes(packed, start, aligned_end) {
+                count += Self::byte_count_eq(byte, code);
+            }
+            start = aligned_end;
         }
         while start < end {
-            count += usize::from(self.code_at(start) == code);
+            count += usize::from(Self::code_at(packed, start) == code);
             start += 1;
         }
         count
     }
 
     #[inline]
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
     fn count_code_lt(&self, mut start: usize, end: usize, code: u8) -> usize {
+        let packed = self.packed_bytes();
         let mut count = 0usize;
         while start < end && (start & 0x3) != 0 {
-            count += usize::from(self.code_at(start) < code);
+            count += usize::from(Self::code_at(packed, start) < code);
             start += 1;
         }
-        while start + 4 <= end {
-            count += Self::byte_count_lt(
-                self.byte_at(start / 4)
-                    .expect("validated packed BWT position must be in range"),
-                code,
-            );
-            start += 4;
+        if start < end {
+            let aligned_end = start + ((end - start) & !0x3);
+            for &byte in Self::whole_bytes(packed, start, aligned_end) {
+                count += Self::byte_count_lt(byte, code);
+            }
+            start = aligned_end;
         }
         while start < end {
-            count += usize::from(self.code_at(start) < code);
+            count += usize::from(Self::code_at(packed, start) < code);
             start += 1;
         }
         count
@@ -575,7 +583,10 @@ impl FmIndex {
     /// Build an FM-index over `text`, then retain only row-sampled suffix-array
     /// entries. This matches `build()` search semantics while avoiding a
     /// resident full `i32` suffix array for raw makehmmerdb C-stream targets.
-    pub fn build_sampled(text: &[u8]) -> Self {
+    ///
+    /// Returns [`HmmerError::Range`] if the text has more suffix-array rows
+    /// than fit in `i32`.
+    pub fn build_sampled(text: &[u8]) -> HmmerResult<Self> {
         Self::build_sampled_with_rate(text, DEFAULT_SA_SAMPLE_RATE)
     }
 
@@ -584,30 +595,27 @@ impl FmIndex {
     /// A zero rate is treated as one. Larger rates save resident memory at the
     /// cost of more LF backtracking during location; construction first builds
     /// the full suffix array. Input bytes follow [`Self::build`].
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn build_sampled_with_rate(text: &[u8], sample_rate: usize) -> Self {
+    ///
+    /// Returns [`HmmerError::Range`] if the text has more suffix-array rows
+    /// than fit in `i32`.
+    pub fn build_sampled_with_rate(text: &[u8], sample_rate: usize) -> HmmerResult<Self> {
         let mut index = Self::build(text);
         let sample_rate = sample_rate.max(1);
         index.sa_samples = index
             .sa
             .iter()
             .enumerate()
-            .filter_map(|(row, &pos)| {
-                (row % sample_rate == 0).then(|| {
-                    (
-                        i32::try_from(row).expect("FM-index row exceeds i32 range"),
-                        pos,
-                    )
-                })
+            .step_by(sample_rate)
+            .map(|(row, &pos)| {
+                i32::try_from(row)
+                    .map(|row| (row, pos))
+                    .map_err(|_| HmmerError::Range("FM-index row exceeds i32 range".to_string()))
             })
-            .collect();
+            .collect::<HmmerResult<_>>()?;
         index.regular_sa_samples = None;
         index.sa.clear();
         index.sa.shrink_to_fit();
-        index
+        Ok(index)
     }
 
     /// Load an unpacked makehmmerdb DNA BWT and its sampling tables.
@@ -703,10 +711,6 @@ impl FmIndex {
         Ok(RegularSaSamples::InMemory { positions, freq_sa })
     }
 
-    #[allow(
-        clippy::unwrap_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
     fn make_mapped_regular_sa_samples(
         mapped_bytes: Arc<MmapBytes>,
         raw_sa_offset: usize,
@@ -732,7 +736,10 @@ impl FmIndex {
             if row >= bwt_len {
                 continue;
             }
-            let pos = i32::from_le_bytes(chunk.try_into().unwrap());
+            let &[b0, b1, b2, b3] = chunk else {
+                return Err("FM-index suffix-array sample is truncated".to_string());
+            };
+            let pos = i32::from_le_bytes([b0, b1, b2, b3]);
             let pos = if pos < 0 {
                 i32::try_from(text_len)
                     .map_err(|_| "FM-index suffix-array sample exceeds i32 range".to_string())?
@@ -998,10 +1005,6 @@ impl FmIndex {
         }
     }
 
-    #[allow(
-        clippy::unreachable,
-        reason = "TODO(no-panic): return an error instead"
-    )]
     fn bwt_at(&self, pos: usize) -> Option<u8> {
         if let Some(packed) = &self.packed_dna_bwt {
             if pos >= packed.len {
@@ -1011,13 +1014,8 @@ impl FmIndex {
                 return Some(0);
             }
             let byte = packed.byte_at(pos / 4)?;
-            return Some(match (byte >> (6 - ((pos & 0x3) * 2))) & 0b11 {
-                0 => b'A',
-                1 => b'C',
-                2 => b'G',
-                3 => b'T',
-                _ => unreachable!(),
-            });
+            const BASES: [u8; 4] = *b"ACGT";
+            return Some(BASES[usize::from((byte >> (6 - ((pos & 0x3) * 2))) & 0b11)]);
         }
         self.bwt_slice().get(pos).copied()
     }
