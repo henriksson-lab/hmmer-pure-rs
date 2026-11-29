@@ -871,7 +871,8 @@ fn nhmmscan_header_matches_c() {
 }
 
 /// The nhmmscan text report's per-query header prints `Accession:` and
-/// `Description:` lines when the query has them, as C does.
+/// `Description:` lines when the query has them, as C does, and a query
+/// without hits gets C's blank line before the no-hits notice.
 #[test]
 fn nhmmscan_report_query_header_matches_c() {
     if !have_c("nhmmscan") || !have_c("hmmpress") {
@@ -886,7 +887,10 @@ fn nhmmscan_report_query_header_matches_c() {
     let q = dir.path().join("q.fa");
     std::fs::write(
         &q,
-        format!(">humanchr1_frag a fragment of human chromosome 1\n{body}>piece\n{piece}\n"),
+        format!(
+            ">humanchr1_frag a fragment of human chromosome 1\n{body}>piece\n{piece}\n\
+             >nohits no hits expected\nACGTACGTACGTACGTACGTACGTACGTACGTACGTAAA\n"
+        ),
     )
     .unwrap();
     let q = q.display().to_string();
@@ -914,6 +918,7 @@ fn nhmmscan_report_query_header_matches_c() {
     };
     let c = run(false);
     assert!(c.contains("Description: a fragment of human chromosome 1"));
+    assert!(c.contains("\n\n   [No hits detected that satisfy reporting thresholds]"));
     assert_eq!(run(true), c);
 }
 

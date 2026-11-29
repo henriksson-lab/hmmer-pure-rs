@@ -342,9 +342,10 @@ pub(crate) fn write_nhmmscan_stdout_hits(
     }
 
     if !any_reported {
+        // p7_tophits.c:1245 prints a blank line first.
         writeln!(
             out,
-            "   [No hits detected that satisfy reporting thresholds]"
+            "\n   [No hits detected that satisfy reporting thresholds]"
         )?;
     }
 
