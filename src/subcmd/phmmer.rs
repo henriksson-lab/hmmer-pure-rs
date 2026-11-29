@@ -373,6 +373,10 @@ fn parse_pextend(s: &str) -> Result<f64, String> {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
     let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
+    let raw_args = crate::subcmd::expand_long_option_abbrevs(
+        &<Args as clap::CommandFactory>::command(),
+        raw_args,
+    );
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     validate_sequence_format("phmmer --qformat", args.qformat.as_deref());

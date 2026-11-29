@@ -373,6 +373,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let mx_was_requested = args
         .iter()
         .any(|arg| arg == "--mx" || arg.starts_with("--mx="));
+    let args =
+        crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
     let _stall_compat = args.stall;
 

@@ -57,6 +57,10 @@ where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
 {
+    let args = crate::subcmd::expand_long_option_abbrevs_os(
+        &<Args as clap::CommandFactory>::command(),
+        args.into_iter().map(Into::into).collect(),
+    );
     let args = Args::parse_from(args);
 
     if args.index {

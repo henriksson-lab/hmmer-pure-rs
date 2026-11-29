@@ -151,6 +151,119 @@ pub(crate) enum RawOption<'a> {
     Value(&'a str),
 }
 
+/// C: process_longopt / get_optidx_abbrev (esl_getopts.c)
+///
+/// Easel accepts any unambiguous prefix of a long option (`--domtbl` for
+/// `--domtblout`) and an exact name even when it is also a prefix of another.
+/// Rewrites each abbreviated long option in `raw` (program name first) to its
+/// full name, so clap and [`GivenOptions`] see what C sees. Values of options
+/// that take one are skipped, never taken for options. Hidden options (Rust's
+/// emulations of C rejections) and clap's own `--help`/`--version` match only
+/// exactly. An ambiguous prefix fails as in C: the message, then exit 1. An
+/// unknown option is left for clap to reject.
+pub(crate) fn expand_long_option_abbrevs(cmd: &clap::Command, raw: Vec<String>) -> Vec<String> {
+    expand_long_option_abbrevs_os(cmd, raw.into_iter().map(Into::into).collect())
+        .into_iter()
+        .map(|a| a.into_string().unwrap_or_default())
+        .collect()
+}
+
+/// C: none (Rust-only). [`expand_long_option_abbrevs`] for arguments that
+/// need not be UTF-8 (file names); non-UTF-8 arguments pass through as is.
+pub(crate) fn expand_long_option_abbrevs_os(
+    cmd: &clap::Command,
+    raw: Vec<std::ffi::OsString>,
+) -> Vec<std::ffi::OsString> {
+    let mut long: Vec<(&str, bool, bool)> = Vec::new(); // (name, takes value, abbreviable)
+    let mut short: Vec<(char, bool)> = Vec::new();
+    for arg in cmd.get_arguments() {
+        let takes_value = arg.get_action().takes_values();
+        if let Some(l) = arg.get_long() {
+            let abbreviable = !arg.is_hide_set() && l != "help" && l != "version";
+            long.push((l, takes_value, abbreviable));
+        }
+        if let Some(c) = arg.get_short() {
+            short.push((c, takes_value));
+        }
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter();
+    if let Some(program) = iter.next() {
+        out.push(program);
+    }
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.to_str() else {
+            out.push(arg);
+            continue;
+        };
+        if text == "--" {
+            out.push(arg);
+            out.extend(iter);
+            break;
+        }
+        if let Some(body) = text.strip_prefix("--") {
+            let (name, inline) = match body.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (body, None),
+            };
+            let exact = long.iter().find(|(l, _, _)| *l == name);
+            let matched = match exact {
+                Some(&(l, takes_value, _)) => Some((l, takes_value)),
+                None => {
+                    let mut hits = long
+                        .iter()
+                        .filter(|(l, _, abbreviable)| *abbreviable && l.starts_with(name));
+                    match (hits.next(), hits.next()) {
+                        (Some(&(l, takes_value, _)), None) => Some((l, takes_value)),
+                        (Some(_), Some(_)) => {
+                            let shown: String = text.chars().take(24).collect();
+                            // C prints command-line errors on stdout.
+                            println!(
+                                "Failed to parse command line: Abbreviated option \"{shown}\" is ambiguous."
+                            );
+                            std::process::exit(1);
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            match matched {
+                Some((full, takes_value)) => {
+                    out.push(
+                        match inline {
+                            Some(v) => format!("--{full}={v}"),
+                            None => format!("--{full}"),
+                        }
+                        .into(),
+                    );
+                    if takes_value && inline.is_none() {
+                        out.extend(iter.next());
+                    }
+                }
+                None => out.push(arg),
+            }
+            continue;
+        }
+        // A short option (or a cluster): skip a separate value if its last
+        // option takes one and none is attached.
+        let separate_value = text.strip_prefix('-').is_some_and(|body| {
+            let mut chars = body.chars();
+            match chars
+                .next()
+                .and_then(|c| short.iter().find(|(s, _)| *s == c))
+            {
+                Some(&(_, true)) => chars.as_str().is_empty(),
+                _ => false,
+            }
+        });
+        out.push(arg);
+        if separate_value {
+            out.extend(iter.next());
+        }
+    }
+    out
+}
+
 /// The options given on a command line, as text, for the ports of C's
 /// `output_header()` functions, which print one line per option that
 /// `esl_opt_IsUsed` reports.

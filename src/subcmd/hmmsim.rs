@@ -200,6 +200,8 @@ fn parse_open_unit_f64(s: &str) -> Result<f64, String> {
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> ExitCode {
     let args_raw = args.clone();
+    let args =
+        crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
     let _fast_compat = args.fast;
     let _verbose_compat = args.verbose;

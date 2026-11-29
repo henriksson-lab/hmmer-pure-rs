@@ -436,6 +436,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .iter()
         .any(|arg| arg == "--eid" || arg.starts_with("--eid="));
     let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
+    let raw_args = crate::subcmd::expand_long_option_abbrevs(
+        &<Args as clap::CommandFactory>::command(),
+        raw_args,
+    );
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     let pipeline_opts = pipeline_options(&args);

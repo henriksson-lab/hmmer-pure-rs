@@ -224,6 +224,16 @@ allocate from an unchecked size:
   checks the query on the master, caps request size, and keeps a worker
   that reports a search error.
 
+**Command line**
+
+- Long options can be abbreviated to any unambiguous prefix, as Easel
+  allows (`--domtbl` for `--domtblout`). An ambiguous prefix fails with C's
+  message and exit status 1.
+- The search programs print their option header in C's order and only for
+  options set to a non-default value. jackhmmer lists `--chkhmm`/`--chkali`.
+- nhmmscan's report prints the query's accession and description, and a
+  blank line before the no-hits notice, as C does.
+
 **phmmer and jackhmmer**
 
 - A query containing `*` (such as a translated sequence ending in a stop

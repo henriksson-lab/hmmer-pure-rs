@@ -146,6 +146,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let seed_on_cmdline = args
         .iter()
         .any(|arg| arg == "--seed" || arg.starts_with("--seed="));
+    let args =
+        crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
     // C uses esl_opt_IsUsed("--seed"/"--wid"), which is FALSE when the supplied
     // value equals the option default (42 / 0.62 respectively). So `--seed 42`

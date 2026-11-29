@@ -2403,3 +2403,61 @@ fn hmmbuild_rejects_illegal_stockholm_alignment_symbols() {
     assert!(stderr.contains("Stockholm sequence s1 contains illegal symbol '#'"));
     assert!(!hmm.exists());
 }
+
+/// Easel accepts any unambiguous prefix of a long option and rejects an
+/// ambiguous one with exit status 1.
+#[test]
+fn long_options_can_be_abbreviated_like_easel() {
+    let root = env!("CARGO_MANIFEST_DIR");
+    let dir = tempfile::tempdir().unwrap();
+    let hmm = format!("{root}/hmmer/tutorial/globins4.hmm");
+    let db = format!("{root}/hmmer/tutorial/globins45.fa");
+    let run = |c: bool, extra: &[&str]| {
+        let mut cmd = if c {
+            Command::new(format!("{root}/hmmer/src/hmmsearch"))
+        } else {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_hmmer"));
+            cmd.arg("search");
+            cmd
+        };
+        cmd.args(extra)
+            .args([&hmm, &db])
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let strip = |out: &[u8]| -> String {
+        String::from_utf8_lossy(out)
+            .lines()
+            .filter(|l| !l.starts_with("# CPU time") && !l.starts_with("# Mc/sec"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let abbreviated = [
+        "--domtbl",
+        "d.tbl",
+        "--noal",
+        "--tbl=t.tbl",
+        "--incE",
+        "0.5",
+    ];
+    let c = run(true, &abbreviated);
+    let r = run(false, &abbreviated);
+    assert!(c.status.success());
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(strip(&r.stdout), strip(&c.stdout));
+
+    for ambiguous in ["--no", "--inc", "--incd"] {
+        let c = run(true, &[ambiguous, "1"]);
+        let r = run(false, &[ambiguous, "1"]);
+        assert_eq!(c.status.code(), Some(1));
+        assert_eq!(r.status.code(), Some(1), "{ambiguous}");
+        let first = |out: &[u8]| {
+            String::from_utf8_lossy(out)
+                .lines()
+                .next()
+                .map(str::to_owned)
+        };
+        assert_eq!(first(&r.stdout), first(&c.stdout), "{ambiguous}");
+    }
+}

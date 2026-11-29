@@ -339,6 +339,8 @@ fn serial_pool() -> rayon::ThreadPool {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> ExitCode {
+    let args =
+        crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
 
     if let Some(pid) = &args.pid {
