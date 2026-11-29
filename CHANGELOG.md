@@ -345,6 +345,45 @@ allocate from an unchecked size:
 
 - Workers give each model C's bias-filter background.
 - Scan hits carry the model's accession and description.
+- **Replies are C's, byte for byte** (apart from the timings), whichever
+  of C and Rust runs the master and the workers. The master used to send
+  every hit unthresholded, with zero filter counts, and so reported none:
+  - Like C's `forward_results`, the master sorts the merged hits and applies
+    the request's thresholds with the search space the workers report, then
+    sends the reported and included counts and flags (in C's bit values).
+  - Workers send C's statistics (filter counts, `Z`, `domZ`), keep only the
+    hits C's pipeline keeps, and send hits as C does: sort key `-lnP`, no
+    window or sequence index, domain bias in nats.
+  - The master splits a search over its workers as C does, always with the
+    binary `HMMD_SEARCH_CMD` and C's `hmmpgmd <options>` line; the ASCII
+    worker requests and the overlapping-range merging are gone.
+  - A failed worker's share is retried once on the others, as in C.
+- **The sequence database is cached as C does**: sequences are named
+  `000000001`, ... and keep the description after the database key word;
+  `--seqdb N` searches the sequences with a `1` at place N of the key, and
+  the search order is C's shuffle. HMM databases name models `000000001`,
+  ... too.
+- The master may cache both a `--seqdb` and an `--hmmdb`. A worker gets its
+  databases from the master's `HMMD_CMD_INIT` only (checked as C checks
+  them); `--seqdb`/`--hmmdb` with `--worker` are rejected, as in C.
+- Requests take C's `-Z`, `--domZ`, `--seed`, `--popen`, `--pextend`,
+  `--mx`, `--mxfile` and `--EmL` ... `--Eft` options.
+- Error replies carry C's status codes and end with a NUL, as C sends them.
+- Rust extensions, kept: with no worker connected (or when the workers fail)
+  the master searches by itself, giving the same reply as one Rust worker
+  with the default 2 threads; and a bare sequence line is answered with a
+  plain-text `HITS <n>` list of the reported targets.
+
+**Model calibration (phmmer, jackhmmer, hmmbuild, hmmpgmd)**
+
+- The Forward tail parameter `tau` matches C's to the last bit: the fit uses
+  `lambda` in double precision and the length model C's `p7_Tau` sets.
+  It could differ in the last bit of the stored `float`.
+
+**Domains with `--nonull2`**
+
+- A protein domain keeps its null2 correction (`domcorrection`), as in C;
+  only the score leaves it out.
 
 ## 0.9.0 (2026-11-15)
 

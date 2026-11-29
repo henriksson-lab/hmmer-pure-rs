@@ -172,6 +172,14 @@ fn forward_filter_score(dsq: &[Dsq], l: usize, om: &OProfile) -> f32 {
 /// rate parameter used with bit-score distributions. Zero relative entropy
 /// makes the correction infinite.
 pub fn p7_lambda(hmm: &Hmm, bg: &Bg) -> f32 {
+    p7_lambda_f64(hmm, bg) as f32
+}
+
+/// C: p7_Lambda (hmmer/src/evalues.c)
+///
+/// [`p7_lambda`] in double precision, as C computes it: the calibration
+/// fits use this value; only the stored parameters are rounded to `float`.
+pub(crate) fn p7_lambda_f64(hmm: &Hmm, bg: &Bg) -> f64 {
     let k = hmm.abc_k;
     // Use f64 precision for entropy computation in bits (log2), matching C's double
     let mut h = 0.0_f64;
@@ -189,7 +197,7 @@ pub fn p7_lambda(hmm: &Hmm, bg: &Bg) -> f32 {
     h /= hmm.m as f64;
 
     // lambda with edge-correction: log(2) + 1.44 / (M * H)
-    (ESL_CONST_LOG2 + 1.44 / (hmm.m as f64 * h)) as f32
+    ESL_CONST_LOG2 + 1.44 / (hmm.m as f64 * h)
 }
 
 /// Calibrate E-value parameters for an HMM by simulation.
@@ -246,20 +254,22 @@ pub fn calibrate_with_config(
     check_calibration_inputs(hmm, abc, bg).map_err(|e| e.to_string())?;
     crate::logsum::p7_flogsuminit();
 
-    let lambda = p7_lambda(hmm, bg);
+    // C keeps lambda in a double for the fits (evalues.c:104-107) and
+    // rounds it to float only when storing it.
+    let lambda = p7_lambda_f64(hmm, bg);
     let mut rng = MersenneTwister::new(seed);
 
     // MSV calibration (evalues.c:105)
     let mmu = calibrate_msv(hmm, abc, bg, lambda, config.em_l, config.em_n, &mut rng)
         .map_err(|_| "failed to determine msv mu".to_string())?;
     hmm.evparam[P7_MMU] = mmu;
-    hmm.evparam[P7_MLAMBDA] = lambda;
+    hmm.evparam[P7_MLAMBDA] = lambda as f32;
 
     // Viterbi calibration (evalues.c:106)
     let vmu = calibrate_viterbi(hmm, abc, bg, lambda, config.ev_l, config.ev_n, &mut rng)
         .map_err(|_| "failed to determine vit mu".to_string())?;
     hmm.evparam[P7_VMU] = vmu;
-    hmm.evparam[P7_VLAMBDA] = lambda;
+    hmm.evparam[P7_VLAMBDA] = lambda as f32;
 
     // Forward calibration (evalues.c:107)
     let (ftau, flambda) = calibrate_forward(
@@ -274,7 +284,7 @@ pub fn calibrate_with_config(
     )
     .map_err(|_| "failed to determine fwd tau".to_string())?;
     hmm.evparam[P7_FTAU] = ftau;
-    hmm.evparam[P7_FLAMBDA] = flambda;
+    hmm.evparam[P7_FLAMBDA] = flambda as f32;
 
     hmm.flags |= P7H_STATS;
     Ok(())
@@ -302,7 +312,7 @@ fn calibrate_msv(
     hmm: &Hmm,
     abc: &crate::alphabet::Alphabet,
     bg: &Bg,
-    lambda: f32,
+    lambda: f64,
     l: usize,
     n: usize,
     rng: &mut MersenneTwister,
@@ -329,7 +339,7 @@ fn calibrate_msv(
     // esl_gumbel_FitCompleteLoc (evalues.c:267 / :336); its failure is C's
     // "failed to determine msv mu" / "vit mu". C feeds every score to the
     // fit; there is no finiteness filtering or minimum-count fallback.
-    let mu = stats::gumbel::fit_complete_loc(&scores, lambda as f64).map_err(|e| e.to_string())?;
+    let mu = stats::gumbel::fit_complete_loc(&scores, lambda).map_err(|e| e.to_string())?;
     Ok(mu as f32)
 }
 
@@ -339,7 +349,7 @@ fn calibrate_viterbi(
     hmm: &Hmm,
     abc: &crate::alphabet::Alphabet,
     bg: &Bg,
-    lambda: f32,
+    lambda: f64,
     l: usize,
     n: usize,
     rng: &mut MersenneTwister,
@@ -366,7 +376,7 @@ fn calibrate_viterbi(
     // esl_gumbel_FitCompleteLoc (evalues.c:267 / :336); its failure is C's
     // "failed to determine msv mu" / "vit mu". C feeds every score to the
     // fit; there is no finiteness filtering or minimum-count fallback.
-    let mu = stats::gumbel::fit_complete_loc(&scores, lambda as f64).map_err(|e| e.to_string())?;
+    let mu = stats::gumbel::fit_complete_loc(&scores, lambda).map_err(|e| e.to_string())?;
     Ok(mu as f32)
 }
 
@@ -379,18 +389,22 @@ fn calibrate_forward(
     hmm: &Hmm,
     abc: &crate::alphabet::Alphabet,
     bg: &Bg,
-    lambda: f32,
+    lambda: f64,
     l: usize,
     n: usize,
     tailp: f64,
     rng: &mut MersenneTwister,
-) -> Result<(f32, f32), String> {
+) -> Result<(f32, f64), String> {
     let mut bg = bg.clone();
     bg.set_length(l);
 
     let mut gm = Profile::new(hmm.m, abc);
     profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let om = OProfile::convert_unchecked(&gm);
+    let mut om = OProfile::convert_unchecked(&gm);
+    // C: p7_Tau calls p7_oprofile_ReconfigLength(om, L), which sets the
+    // N/C/J transition probabilities directly; converted from the profile's
+    // log scores they can differ in the last bit and shift tau.
+    om.reconfig_length(l as i32);
 
     let mut scores = Vec::with_capacity(n);
 
@@ -416,7 +430,7 @@ fn calibrate_forward(
     // C code: tau = esl_gumbel_invcdf(1.0-tailp, gmu, glam) + (log(tailp) / lambda)
     // First find x where Gumbel tail mass = tailp, then back up by log(tailp)/lambda
     // to set the origin of the exponential tail to 1.0 instead of tailp.
-    let tau = stats::gumbel::invcdf(1.0 - tailp, gmu, glam) + (c_log_f64(tailp) / lambda as f64);
+    let tau = stats::gumbel::invcdf(1.0 - tailp, gmu, glam) + (c_log_f64(tailp) / lambda);
 
     Ok((tau as f32, lambda))
 }

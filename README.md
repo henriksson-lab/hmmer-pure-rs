@@ -545,10 +545,11 @@ upstream that are kept on purpose are listed separately in `BUGS.md`.
 - `hmmsim` writes deterministic score/statistical artifacts and supports the
   current calibration-size and Forward tail-mass controls. The remaining gap is
   exact C main-summary table formatting for Viterbi/MSV/hybrid modes.
-- `hmmpgmd` supports master/worker flags, legacy line queries, C-style client
-  request blocks, search stats, and sequence-level `P7_HIT` shell records. It
-  does not yet serialize full domain/alignment payloads or run distributed
-  worker-side search/merge.
+- `hmmpgmd` speaks C's client and master/worker protocols: its replies are
+  C's byte for byte, with C or Rust masters and workers in any mix. Two Rust
+  extensions: with no worker connected the master searches by itself, and a
+  bare sequence line (instead of an `@` request block) is answered with a
+  plain-text `HITS <n>` list of the reported targets' names and scores.
 - `hmmsearch --pfamtblout` now writes both Pfam sections with C-style domain
   ordering and coordinate generation even under `--noali`. Current regressions
   cover exact bundled-C parity on small fixtures plus a real-world GECCO case.
@@ -581,8 +582,8 @@ Currently supported programs:
 - `alimask` - Add `--alirange` or `--modelmask` mask annotation to Stockholm alignment
 - `makehmmerdb` - Create FM-index database for nhmmer
 - `hmmpgmd` - Run an HMM or protein sequence database daemon with `--master`,
-  `--worker`, `--cport`, `--wport`, legacy line queries, and a compatible subset
-  of the C client/worker wire framing
+  `--worker`, `--cport` and `--wport`, speaking C's client and worker
+  protocols (plus the line-query extension above)
 
 ## How to Cite
 

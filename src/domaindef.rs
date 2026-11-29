@@ -1809,7 +1809,10 @@ fn score_domain_envelope(
     debug_assert!(null_sc.is_finite());
     let env_len = jenv - ienv + 1;
     let l = seq_len; // full sequence length for length correction
-    let null2_is_done = null2_is_done || !do_null2;
+                     // C (p7_domaindef.c rescore_isolated_domain) computes a protein
+                     // domain's null2 correction even with --nonull2: the pipeline then
+                     // leaves it out of the score, but the domain keeps it.
+    let null2_is_done = null2_is_done || (long_target && !do_null2);
     let do_longtarget_length = long_target;
     let do_longtarget_reparam = long_target && do_null2;
 

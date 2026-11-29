@@ -263,7 +263,8 @@ fn hmmpgmd_drops_a_worker_that_sends_garbage() {
         // The master drops the worker and searches by itself.
         let (code, payload) = daemon.request(good);
         assert_eq!(code, 0);
-        assert_eq!(payload, expected);
+        // The first 24 bytes are the search's timings.
+        assert_eq!(payload[24..], expected[24..]);
         fake.join().unwrap();
     }
     daemon.finish();

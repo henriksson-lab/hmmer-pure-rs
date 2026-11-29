@@ -9776,10 +9776,15 @@ fn hmmpgmd_stats_u64(payload: &[u8], field_offset: usize) -> u64 {
 fn hmmpgmd_first_hit_name(payload: &[u8]) -> String {
     let nhits = hmmpgmd_stats_u64(payload, 90);
     assert!(nhits > 0, "expected at least one serialized hit");
-    let first_offset = hmmpgmd_stats_u64(payload, 114) as usize;
-    assert_eq!(first_offset, 0);
-    let stats_size = 114 + nhits as usize * 8;
-    let hit_start = stats_size + first_offset;
+    let first_offset = hmmpgmd_stats_u64(payload, 114);
+    // A master's reply has an offset table; a worker's has C's `-1` sentinel
+    // and the hits right after it.
+    let hit_start = if first_offset == u64::MAX {
+        122
+    } else {
+        assert_eq!(first_offset, 0);
+        114 + nhits as usize * 8
+    };
     let hit_size =
         u32::from_be_bytes(payload[hit_start..hit_start + 4].try_into().unwrap()) as usize;
     assert!(hit_size >= 110, "serialized P7_HIT shell is too short");
@@ -9945,24 +9950,6 @@ fn hmmpgmd_first_hit_score(payload: &[u8]) -> f32 {
     f32::from_bits(u32::from_be_bytes(
         payload[hit_start + 16..hit_start + 20].try_into().unwrap(),
     ))
-}
-
-fn hmmpgmd_first_hit_ndom(payload: &[u8]) -> i32 {
-    let nhits = hmmpgmd_stats_u64(payload, 90);
-    assert!(nhits > 0, "expected at least one serialized hit");
-    let first_offset = hmmpgmd_stats_u64(payload, 114) as usize;
-    let stats_size = 114 + nhits as usize * 8;
-    let hit_start = stats_size + first_offset;
-    i32::from_be_bytes(payload[hit_start + 72..hit_start + 76].try_into().unwrap())
-}
-
-fn hmmpgmd_first_hit_nreported(payload: &[u8]) -> i32 {
-    let nhits = hmmpgmd_stats_u64(payload, 90);
-    assert!(nhits > 0, "expected at least one serialized hit");
-    let first_offset = hmmpgmd_stats_u64(payload, 114) as usize;
-    let stats_size = 114 + nhits as usize * 8;
-    let hit_start = stats_size + first_offset;
-    i32::from_be_bytes(payload[hit_start + 80..hit_start + 84].try_into().unwrap())
 }
 
 fn hmmpgmd_query_rust_master_hmmdb(hmmdb: &str) -> Vec<u8> {
@@ -10179,7 +10166,7 @@ fn hmmpgmd_serves_hmm_hits_over_tcp() {
     );
 
     assert!(response.starts_with("HITS "), "{response}");
-    assert!(response.contains("test\t"), "{response}");
+    assert!(response.contains("000000001\t"), "{response}");
     assert!(response.ends_with("//\n"), "{response}");
 }
 
@@ -10244,7 +10231,7 @@ fn hmmpgmd_serves_sequence_hits_over_tcp() {
     );
 
     assert!(response.starts_with("HITS "), "{response}");
-    assert!(response.contains("target1\t"), "{response}");
+    assert!(response.contains("000000001\t"), "{response}");
     assert!(response.ends_with("//\n"), "{response}");
 }
 
@@ -10313,7 +10300,8 @@ fn hmmpgmd_master_serves_c_framed_client_status() {
     assert_eq!(nhits, 1);
     assert_eq!(nreported, 1);
     assert!(nincluded <= nhits);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "test");
+    // C names cached models by position (p7_hmmcache_SetNumericNames).
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     assert!(hmmpgmd_first_hit_score(&payload) > 0.0);
     let (ndom, ienv, jenv, alidisplay_size) = hmmpgmd_first_hit_domain_summary(&payload);
     assert!(ndom > 0);
@@ -10510,7 +10498,7 @@ fn hmmpgmd_master_accepts_c_framed_hmm_query_for_seqdb() {
     assert_eq!(nhits, 1);
     assert_eq!(nreported, 1);
     assert!(nincluded <= nhits);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "target1");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     assert!(hmmpgmd_first_hit_score(&payload) > 0.0);
     let (ndom, ienv, jenv, alidisplay_size) = hmmpgmd_first_hit_domain_summary(&payload);
     assert!(ndom > 0);
@@ -10523,7 +10511,7 @@ fn hmmpgmd_master_accepts_c_framed_hmm_query_for_seqdb() {
     assert_eq!(seq_len, 20);
     assert_eq!(hmm_name, "test");
     assert_eq!(hmm_acc, "");
-    assert_eq!(seq_name, "target1");
+    assert_eq!(seq_name, "000000001");
     assert_eq!(seq_acc, "");
 }
 
@@ -10603,15 +10591,9 @@ fn hmmpgmd_worker_accepts_master_init_frame() {
 fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
-    let master_seqdb = dir.path().join("master-targets.fa");
-    let worker_seqdb = dir.path().join("worker-targets.fa");
+    let master_seqdb = dir.path().join("targets.fa");
     std::fs::write(
         &master_seqdb,
-        "#20 1 1 1 1 t\n>master_only 1\nYYYYYYYYYYYYYYYYYYYY\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &worker_seqdb,
         "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n",
     )
     .unwrap();
@@ -10649,13 +10631,14 @@ fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
             "127.0.0.1",
             "--wport",
             &wport.to_string(),
-            "--seqdb",
-            worker_seqdb.to_str().unwrap(),
         ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+
+    let master_lines = follow_hmmpgmd_stderr(&mut master);
+    wait_for_hmmpgmd_stderr(&master_lines, "Worker initialized");
 
     let hmm = std::fs::read_to_string("hmmer/testsuite/20aa.hmm").unwrap();
     let request = format!("@--seqdb 1\n{hmm}");
@@ -10671,10 +10654,7 @@ fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
         let msg_size = u64::from_be_bytes(status[4..12].try_into().unwrap());
         payload = vec![0u8; msg_size as usize];
         stream.read_exact(&mut payload).unwrap();
-        if code == 0
-            && hmmpgmd_stats_u64(&payload, 90) == 1
-            && hmmpgmd_first_hit_name(&payload) == "target1"
-        {
+        if code == 0 && hmmpgmd_stats_u64(&payload, 90) == 1 {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -10719,15 +10699,21 @@ fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
         String::from_utf8_lossy(&payload)
     );
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "target1");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     let (model_len, seq_len, hmm_name, hmm_acc, seq_name, seq_acc) =
         hmmpgmd_first_hit_alidisplay_metadata(&payload);
     assert_eq!(model_len, 20);
     assert_eq!(seq_len, 20);
     assert_eq!(hmm_name, "test");
     assert_eq!(hmm_acc, "");
-    assert_eq!(seq_name, "target1");
+    assert_eq!(seq_name, "000000001");
     assert_eq!(seq_acc, "");
+    // The worker, not the master, ran the search.
+    assert!(
+        String::from_utf8_lossy(&worker_output.stderr).contains("hits: 1"),
+        "{}",
+        String::from_utf8_lossy(&worker_output.stderr)
+    );
 }
 
 #[test]
@@ -10809,13 +10795,13 @@ fn hmmpgmd_master_assigns_seqdb_shards_to_workers() {
             let opts_len = u32::from_ne_bytes(search_body[24..28].try_into().unwrap()) as usize;
             let opts = &search_body[28..28 + opts_len];
             assert_eq!(opts.last().copied(), Some(0));
-            let opts_text = String::from_utf8_lossy(&opts[..opts.len() - 1]);
-            let range = opts_text
-                .split_whitespace()
-                .skip_while(|word| *word != "--seqdb_ranges")
-                .nth(1)
-                .unwrap()
-                .to_string();
+            // C's spoofed command line; each worker's share is (inx, cnt).
+            assert_eq!(&opts[..opts.len() - 1], b"hmmpgmd --seqdb 1\n");
+            let range = format!(
+                "{},{}",
+                u32::from_ne_bytes(search_body[8..12].try_into().unwrap()),
+                u32::from_ne_bytes(search_body[12..16].try_into().unwrap())
+            );
             let query = &search_body[28 + opts_len..];
             assert!(query.len() > 296);
             assert_eq!(i32::from_ne_bytes(query[0..4].try_into().unwrap()), 20);
@@ -10902,19 +10888,21 @@ fn hmmpgmd_master_assigns_seqdb_shards_to_workers() {
     );
     assert_eq!(code, 0);
     assert_eq!(shutdown_code, 0);
-    assert_eq!(ranges, ["1..1".to_string(), "2..2".to_string()]);
+    assert_eq!(ranges, ["0,1".to_string(), "1,1".to_string()]);
     assert_eq!(u64::from_be_bytes(payload[42..50].try_into().unwrap()), 1);
     assert_eq!(u64::from_be_bytes(payload[50..58].try_into().unwrap()), 2);
     assert_eq!(hmmpgmd_stats_u64(&payload, 58), 9);
     assert_eq!(hmmpgmd_stats_u64(&payload, 66), 14);
     assert_eq!(hmmpgmd_stats_u64(&payload, 74), 17);
     assert_eq!(hmmpgmd_stats_u64(&payload, 82), 22);
+    // The master thresholds the hits itself (lnP 0, Z 2: E-value 2, so
+    // reported, not included) and sorts by sort key, largest first.
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 2);
     assert_eq!(hmmpgmd_stats_u64(&payload, 98), 2);
-    assert_eq!(hmmpgmd_stats_u64(&payload, 106), 1);
+    assert_eq!(hmmpgmd_stats_u64(&payload, 106), 0);
     assert_eq!(
         hmmpgmd_hit_names(&payload),
-        ["shard_b".to_string(), "shard_a".to_string()]
+        ["shard_a".to_string(), "shard_b".to_string()]
     );
 }
 
@@ -11009,7 +10997,7 @@ fn hmmpgmd_master_splits_requested_seqdb_range_across_workers() {
     assert_eq!(code, 0);
     assert_eq!(shutdown_code, 0);
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "target2");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000002");
 }
 
 #[test]
@@ -11111,9 +11099,9 @@ fn hmmpgmd_master_falls_back_after_partial_worker_search_failure() {
     assert_eq!(code, 0);
     assert_eq!(shutdown_code, 0);
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "fallback_target");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     assert!(
-        stderr.contains("Discarding incomplete worker search result: received 1 of 2 shards"),
+        stderr.contains("Errors running search on the workers; searching locally"),
         "{stderr}"
     );
 }
@@ -11288,30 +11276,6 @@ fn hmmpgmd_master_assigns_hmmdb_shards_with_binary_search_cmd() {
         hit_names,
         ["model_shard_a".to_string(), "model_shard_b".to_string()]
     );
-}
-
-#[test]
-fn hmmpgmd_ascii_seqdb_worker_request_carries_filter_and_null_flags() {
-    let _guard = hmmpgmd_test_guard();
-    for flag in ["--nobias", "--nonull2", "--max"] {
-        let body = hmmpgmd_capture_seqdb_hmm_ascii_worker_request(flag);
-        let text = String::from_utf8(body).unwrap();
-        let options = text.lines().next().unwrap();
-        let tokens = options
-            .split_whitespace()
-            .map(|word| word.strip_prefix('@').unwrap_or(word))
-            .collect::<Vec<_>>();
-        for expected in ["--seqdb", flag, "--seqdb_ranges"] {
-            assert!(
-                tokens.contains(&expected),
-                "{expected} missing from ASCII worker request options: {options}"
-            );
-        }
-        assert!(
-            text.contains("\nHMMER3/"),
-            "ASCII seqdb worker request should carry the HMM query after options"
-        );
-    }
 }
 
 #[test]
@@ -12136,15 +12100,6 @@ fn hmmpgmd_capture_seqdb_hmm_worker_request(rust_master: bool, option_suffix: &s
     body
 }
 
-fn hmmpgmd_capture_seqdb_hmm_ascii_worker_request(request_options: &str) -> Vec<u8> {
-    let option_suffix = if request_options.is_empty() {
-        " --seqdb_ranges 1..1".to_string()
-    } else {
-        format!(" {request_options} --seqdb_ranges 1..1")
-    };
-    hmmpgmd_capture_seqdb_hmm_worker_request(true, &option_suffix)
-}
-
 fn hmmpgmd_capture_hmmdb_sequence_worker_request(
     rust_master: bool,
     hmmdb: &std::path::Path,
@@ -12329,7 +12284,7 @@ fn hmmpgmd_master_drops_malformed_worker_payload_and_falls_back() {
     assert_eq!(code, 0);
     assert_eq!(msg_size as usize, payload.len());
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "fallback_target");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     assert!(
         String::from_utf8_lossy(&master_output.stderr)
             .contains("Dropping failed worker connection: short worker search payload"),
@@ -12437,7 +12392,7 @@ fn hmmpgmd_master_drops_worker_payload_with_malformed_alignment() {
     );
     assert_eq!(code, 0);
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "fallback_target");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     assert!(
         stderr.contains("Dropping failed worker connection: worker alignment"),
         "{stderr}"
@@ -12515,10 +12470,11 @@ fn hmmpgmd_master_recovers_from_unknown_control_before_shutdown() {
         "{}",
         String::from_utf8_lossy(&master_output.stderr)
     );
-    assert_eq!(error_code, 1);
+    // C: process_ServerCmd, eslEINVAL and the NUL-terminated message.
+    assert_eq!(error_code, 11);
     assert_eq!(
         String::from_utf8_lossy(&error_payload),
-        "Unknown server command"
+        "Unknown command not-a-command\n\0"
     );
     assert_eq!(shutdown_code, 0);
     assert_eq!(shutdown_size as usize, 122);
@@ -12777,16 +12733,6 @@ fn hmmpgmd_fake_worker_payload_with_malformed_alignment(name: &str) -> Vec<u8> {
     payload
 }
 
-fn hmmpgmd_seqdb_init_body(seqdb: &std::path::Path, nseqs: u32) -> Vec<u8> {
-    let mut body = vec![0u8; 88];
-    body[64..68].copy_from_slice(&0u32.to_ne_bytes());
-    body[72..76].copy_from_slice(&1u32.to_ne_bytes());
-    body[76..80].copy_from_slice(&nseqs.to_ne_bytes());
-    body.extend_from_slice(seqdb.to_string_lossy().as_bytes());
-    body.push(0);
-    body
-}
-
 fn hmmpgmd_hmmdb_init_body(hmmdb: &std::path::Path, nmodels: u32) -> Vec<u8> {
     let mut body = vec![0u8; 88];
     body[68..72].copy_from_slice(&0u32.to_ne_bytes());
@@ -12795,385 +12741,6 @@ fn hmmpgmd_hmmdb_init_body(hmmdb: &std::path::Path, nmodels: u32) -> Vec<u8> {
     body.extend_from_slice(hmmdb.to_string_lossy().as_bytes());
     body.push(0);
     body
-}
-
-fn hmmpgmd_worker_ascii_seqdb_search(
-    stream: &mut TcpStream,
-    hmm: &str,
-    option_suffix: &str,
-) -> (u32, Vec<u8>) {
-    let request = format!("@--seqdb 1{option_suffix}\n{hmm}");
-    write_hmmd_header(stream, request.len() as u32, 10001, 0).unwrap();
-    stream.write_all(request.as_bytes()).unwrap();
-    stream.flush().unwrap();
-
-    let mut status = [0u8; 12];
-    stream.read_exact(&mut status).unwrap();
-    let code = u32::from_be_bytes(status[0..4].try_into().unwrap());
-    let msg_size = u64::from_be_bytes(status[4..12].try_into().unwrap());
-    let mut payload = vec![0u8; msg_size as usize];
-    stream.read_exact(&mut payload).unwrap();
-    assert_eq!(msg_size as usize, payload.len());
-    (code, payload)
-}
-
-#[test]
-fn hmmpgmd_worker_executes_seqdb_search_frame() {
-    let _guard = hmmpgmd_test_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
-
-    let listener = bind_hmmpgmd_listener();
-    let wport = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-
-    let mut worker = Command::new(hmmer())
-        .args([
-            "pgmd",
-            "--worker",
-            "127.0.0.1",
-            "--cpu",
-            "3",
-            "--wport",
-            &wport.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut stream = match accept_with_deadline(&listener, Duration::from_secs(5)) {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = worker.kill();
-            let output = worker.wait_with_output().unwrap();
-            panic!(
-                "hmmpgmd worker did not connect: {err}; stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    };
-
-    let init_body = hmmpgmd_seqdb_init_body(&seqdb, 1);
-    write_hmmd_header(&mut stream, init_body.len() as u32, 10003, 0).unwrap();
-    stream.write_all(&init_body).unwrap();
-    let mut init_header = [0u8; 12];
-    stream.read_exact(&mut init_header).unwrap();
-    assert_eq!(
-        u32::from_ne_bytes(init_header[0..4].try_into().unwrap()),
-        96
-    );
-    assert_eq!(
-        u32::from_ne_bytes(init_header[4..8].try_into().unwrap()),
-        10003
-    );
-    assert_eq!(
-        u32::from_ne_bytes(init_header[8..12].try_into().unwrap()),
-        0
-    );
-    let mut init_body = vec![0u8; 96];
-    stream.read_exact(&mut init_body).unwrap();
-    assert_eq!(init_body, [0u8; 96]);
-
-    let hmm = std::fs::read_to_string("hmmer/testsuite/20aa.hmm").unwrap();
-    let (code, payload) = hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, "");
-    let (strict_t_code, strict_t_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " -T 9999");
-    let (strict_e_code, strict_e_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " -E 1e-300");
-    let (strict_dom_e_code, strict_dom_e_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --domE 1e-300");
-    let (strict_dom_t_code, strict_dom_t_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --domT 9999");
-    let (strict_inc_e_code, strict_inc_e_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --incE 1e-300");
-    let (strict_inc_t_code, strict_inc_t_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --incT 9999");
-    let (filter_flags_code, filter_flags_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --nobias --nonull2");
-    let (max_code, max_payload) = hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --max");
-
-    write_hmmd_header(&mut stream, 0, 10004, 0).unwrap();
-    let mut shutdown_header = [0u8; 12];
-    stream.read_exact(&mut shutdown_header).unwrap();
-    let worker_status = wait_for_child(&mut worker, Duration::from_secs(5));
-    let worker_output = worker.wait_with_output().unwrap();
-
-    assert!(
-        worker_status
-            .map(|status| status.success())
-            .unwrap_or(false),
-        "worker failed; worker stderr={}",
-        String::from_utf8_lossy(&worker_output.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&worker_output.stderr).contains("Worker search CPU threads: 3"),
-        "{}",
-        String::from_utf8_lossy(&worker_output.stderr)
-    );
-    assert_eq!(code, 0);
-    assert_eq!(u64::from_be_bytes(payload[42..50].try_into().unwrap()), 1);
-    assert_eq!(u64::from_be_bytes(payload[50..58].try_into().unwrap()), 1);
-    assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(filter_flags_code, 0);
-    assert_eq!(
-        u64::from_be_bytes(filter_flags_payload[42..50].try_into().unwrap()),
-        1
-    );
-    assert_eq!(
-        u64::from_be_bytes(filter_flags_payload[50..58].try_into().unwrap()),
-        1
-    );
-    assert_eq!(hmmpgmd_stats_u64(&filter_flags_payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&filter_flags_payload), "target1");
-    assert_eq!(max_code, 0);
-    assert_eq!(
-        u64::from_be_bytes(max_payload[42..50].try_into().unwrap()),
-        1
-    );
-    assert_eq!(
-        u64::from_be_bytes(max_payload[50..58].try_into().unwrap()),
-        1
-    );
-    assert_eq!(hmmpgmd_stats_u64(&max_payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&max_payload), "target1");
-    for (strict_code, strict_payload) in [
-        (strict_t_code, &strict_t_payload),
-        (strict_e_code, &strict_e_payload),
-    ] {
-        assert_eq!(strict_code, 0);
-        assert_eq!(
-            u64::from_be_bytes(strict_payload[42..50].try_into().unwrap()),
-            1
-        );
-        assert_eq!(
-            u64::from_be_bytes(strict_payload[50..58].try_into().unwrap()),
-            1
-        );
-        assert_eq!(hmmpgmd_stats_u64(strict_payload, 90), 0);
-    }
-    for (strict_code, strict_payload) in [
-        (strict_dom_e_code, &strict_dom_e_payload),
-        (strict_dom_t_code, &strict_dom_t_payload),
-    ] {
-        assert_eq!(strict_code, 0);
-        assert_eq!(hmmpgmd_stats_u64(strict_payload, 90), 1);
-        assert_eq!(hmmpgmd_first_hit_ndom(strict_payload), 1);
-        assert_eq!(hmmpgmd_first_hit_nreported(strict_payload), 0);
-    }
-    for (strict_code, strict_payload) in [
-        (strict_inc_e_code, &strict_inc_e_payload),
-        (strict_inc_t_code, &strict_inc_t_payload),
-    ] {
-        assert_eq!(strict_code, 0);
-        assert_eq!(hmmpgmd_stats_u64(strict_payload, 90), 1);
-        assert_eq!(hmmpgmd_stats_u64(strict_payload, 98), 1);
-        assert_eq!(hmmpgmd_stats_u64(strict_payload, 106), 0);
-    }
-    assert_eq!(
-        u64::from_be_bytes(strict_t_payload[42..50].try_into().unwrap()),
-        1
-    );
-    assert_eq!(
-        u64::from_be_bytes(strict_t_payload[50..58].try_into().unwrap()),
-        1
-    );
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "target1");
-    let (model_len, seq_len, hmm_name, hmm_acc, seq_name, seq_acc) =
-        hmmpgmd_first_hit_alidisplay_metadata(&payload);
-    assert_eq!(model_len, 20);
-    assert_eq!(seq_len, 20);
-    assert_eq!(hmm_name, "test");
-    assert_eq!(hmm_acc, "");
-    assert_eq!(seq_name, "target1");
-    assert_eq!(seq_acc, "");
-}
-
-#[test]
-fn hmmpgmd_worker_binary_seqdb_search_honors_slice() {
-    let _guard = hmmpgmd_test_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let seqdb = dir.path().join("targets.fa");
-    std::fs::write(
-        &seqdb,
-        "#40 2 1 2 2 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n>target2 1\nACDEFGHIKLMNPQRSTVWY\n",
-    )
-    .unwrap();
-
-    let listener = bind_hmmpgmd_listener();
-    let wport = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-
-    let mut worker = Command::new(hmmer())
-        .args([
-            "pgmd",
-            "--worker",
-            "127.0.0.1",
-            "--wport",
-            &wport.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut stream = match accept_with_deadline(&listener, Duration::from_secs(5)) {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = worker.kill();
-            let output = worker.wait_with_output().unwrap();
-            panic!(
-                "hmmpgmd worker did not connect: {err}; stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    };
-
-    let init_body = hmmpgmd_seqdb_init_body(&seqdb, 2);
-    write_hmmd_header(&mut stream, init_body.len() as u32, 10003, 0).unwrap();
-    stream.write_all(&init_body).unwrap();
-    let mut init_header = [0u8; 12];
-    stream.read_exact(&mut init_header).unwrap();
-    let mut init_body = vec![0u8; 96];
-    stream.read_exact(&mut init_body).unwrap();
-
-    let opts = b"@--seqdb 1";
-    let hmm = std::fs::read("hmmer/testsuite/20aa.hmm").unwrap();
-    let mut request = Vec::new();
-    for value in [
-        0u32,
-        1u32,
-        1u32,
-        1u32,
-        102u32,
-        hmm.len() as u32,
-        opts.len() as u32 + 1,
-    ] {
-        request.extend_from_slice(&value.to_ne_bytes());
-    }
-    request.extend_from_slice(opts);
-    request.push(0);
-    request.extend_from_slice(&hmm);
-    write_hmmd_header(&mut stream, request.len() as u32, 10001, 0).unwrap();
-    stream.write_all(&request).unwrap();
-    stream.flush().unwrap();
-    let (code, payload) = hmmpgmd_read_c_status_payload(&mut stream);
-
-    write_hmmd_header(&mut stream, 0, 10004, 0).unwrap();
-    let mut shutdown_header = [0u8; 12];
-    stream.read_exact(&mut shutdown_header).unwrap();
-    let worker_status = wait_for_child(&mut worker, Duration::from_secs(5));
-    let worker_output = worker.wait_with_output().unwrap();
-
-    assert!(
-        worker_status
-            .map(|status| status.success())
-            .unwrap_or(false),
-        "worker failed; worker stderr={}",
-        String::from_utf8_lossy(&worker_output.stderr)
-    );
-    assert_eq!(
-        code,
-        0,
-        "worker returned error payload: {}",
-        String::from_utf8_lossy(&payload)
-    );
-    assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "target2");
-}
-
-#[test]
-fn hmmpgmd_worker_seqdb_hmm_model_cutoffs_error_when_absent_and_succeed_when_present() {
-    let _guard = hmmpgmd_test_guard();
-    let dir = tempfile::tempdir().unwrap();
-    let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
-
-    let listener = bind_hmmpgmd_listener();
-    let wport = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-
-    let mut worker = Command::new(hmmer())
-        .args([
-            "pgmd",
-            "--worker",
-            "127.0.0.1",
-            "--wport",
-            &wport.to_string(),
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-
-    let mut stream = match accept_with_deadline(&listener, Duration::from_secs(5)) {
-        Ok(stream) => stream,
-        Err(err) => {
-            let _ = worker.kill();
-            let output = worker.wait_with_output().unwrap();
-            panic!(
-                "hmmpgmd worker did not connect: {err}; stderr={}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-    };
-
-    let init_body = hmmpgmd_seqdb_init_body(&seqdb, 1);
-    write_hmmd_header(&mut stream, init_body.len() as u32, 10003, 0).unwrap();
-    stream.write_all(&init_body).unwrap();
-    let mut init_header = [0u8; 12];
-    stream.read_exact(&mut init_header).unwrap();
-    let mut init_response = vec![0u8; 96];
-    stream.read_exact(&mut init_response).unwrap();
-
-    let missing_hmm = std::fs::read_to_string("hmmer/testsuite/20aa.hmm").unwrap();
-    for (cutoff, message) in [
-        ("--cut_ga", "GA cutoff not set in model"),
-        ("--cut_tc", "TC cutoff not set in model"),
-        ("--cut_nc", "NC cutoff not set in model"),
-    ] {
-        let request = format!("@--seqdb 1 {cutoff}\n{missing_hmm}");
-        write_hmmd_header(&mut stream, request.len() as u32, 10001, 0).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        stream.flush().unwrap();
-        let (code, payload) = hmmpgmd_read_c_status_payload(&mut stream);
-        assert_eq!(code, 1, "{cutoff} unexpectedly succeeded");
-        assert!(
-            String::from_utf8_lossy(&payload).contains(message),
-            "{}",
-            String::from_utf8_lossy(&payload)
-        );
-    }
-
-    let annotated_hmm = std::fs::read_to_string("hmmer/tutorial/fn3.hmm").unwrap();
-    for cutoff in ["--cut_ga", "--cut_tc", "--cut_nc"] {
-        let request = format!("@--seqdb 1 {cutoff}\n{annotated_hmm}");
-        write_hmmd_header(&mut stream, request.len() as u32, 10001, 0).unwrap();
-        stream.write_all(request.as_bytes()).unwrap();
-        stream.flush().unwrap();
-        let (code, payload) = hmmpgmd_read_c_status_payload(&mut stream);
-        assert_eq!(
-            code,
-            0,
-            "{cutoff} returned error payload: {}",
-            String::from_utf8_lossy(&payload)
-        );
-    }
-
-    write_hmmd_header(&mut stream, 0, 10004, 0).unwrap();
-    let mut shutdown_header = [0u8; 12];
-    stream.read_exact(&mut shutdown_header).unwrap();
-    let worker_status = wait_for_child(&mut worker, Duration::from_secs(5));
-    let worker_output = worker.wait_with_output().unwrap();
-
-    assert!(
-        worker_status
-            .map(|status| status.success())
-            .unwrap_or(false),
-        "worker failed; worker stderr={}",
-        String::from_utf8_lossy(&worker_output.stderr)
-    );
 }
 
 #[test]
@@ -13224,11 +12791,12 @@ fn hmmpgmd_worker_executes_hmmdb_binary_scan_shard() {
     let init_body = hmmpgmd_hmmdb_init_body(&hmmdb, 2);
     write_hmmd_header(&mut stream, init_body.len() as u32, 10003, 0).unwrap();
     stream.write_all(&init_body).unwrap();
+    // C's worker answers INIT by echoing the command with status 0.
     let mut init_header = [0u8; 12];
     stream.read_exact(&mut init_header).unwrap();
     assert_eq!(
-        u32::from_ne_bytes(init_header[0..4].try_into().unwrap()),
-        96
+        u32::from_ne_bytes(init_header[0..4].try_into().unwrap()) as usize,
+        init_body.len()
     );
     assert_eq!(
         u32::from_ne_bytes(init_header[4..8].try_into().unwrap()),
@@ -13238,9 +12806,9 @@ fn hmmpgmd_worker_executes_hmmdb_binary_scan_shard() {
         u32::from_ne_bytes(init_header[8..12].try_into().unwrap()),
         0
     );
-    let mut init_body = vec![0u8; 96];
-    stream.read_exact(&mut init_body).unwrap();
-    assert_eq!(init_body, [0u8; 96]);
+    let mut init_reply = vec![0u8; init_body.len()];
+    stream.read_exact(&mut init_reply).unwrap();
+    assert_eq!(init_reply, init_body);
 
     let opts = b"@--hmmdb 1 --max";
     let query = [
@@ -13283,10 +12851,11 @@ fn hmmpgmd_worker_executes_hmmdb_binary_scan_shard() {
     );
     assert_eq!(code, 0);
     assert_eq!(msg_size as usize, payload.len());
-    assert_eq!(u64::from_be_bytes(payload[42..50].try_into().unwrap()), 2);
-    assert_eq!(u64::from_be_bytes(payload[50..58].try_into().unwrap()), 1);
+    // C's scan_thread counts the models of its share; models are named by
+    // position (p7_hmmcache_SetNumericNames).
+    assert_eq!(u64::from_be_bytes(payload[42..50].try_into().unwrap()), 1);
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
-    assert_eq!(hmmpgmd_first_hit_name(&payload), "model_b");
+    assert_eq!(hmmpgmd_first_hit_name(&payload), "000000002");
 }
 
 #[test]
@@ -13391,10 +12960,10 @@ fn hmmpgmd_start_hmmdb_worker(
     let mut init_header = [0u8; 12];
     stream.read_exact(&mut init_header).unwrap();
     assert_eq!(
-        u32::from_ne_bytes(init_header[0..4].try_into().unwrap()),
-        96
+        u32::from_ne_bytes(init_header[0..4].try_into().unwrap()) as usize,
+        init_body.len()
     );
-    let mut init_response = vec![0u8; 96];
+    let mut init_response = vec![0u8; init_body.len()];
     stream.read_exact(&mut init_response).unwrap();
     (worker, stream)
 }
@@ -14452,10 +14021,20 @@ fn sevenless_request() -> String {
     hmmpgmd_hmmdb_request(&format!(">7LESS_DROME\n{seq}\n"))
 }
 
+/// A search reply with its timings (elapsed, user and system seconds, the
+/// first 24 bytes of `HMMD_SEARCH_STATS`) zeroed, so replies compare equal.
+fn hmmpgmd_untimed((code, mut payload): (u32, Vec<u8>)) -> (u32, Vec<u8>) {
+    if code == 0 && payload.len() >= 24 {
+        payload[..24].fill(0);
+    }
+    (code, payload)
+}
+
+/// One search on `master`; the reply payload without its timings.
 fn hmmpgmd_search(master: &ConcurrentHmmpgmdMaster, request: &str) -> Vec<u8> {
     let mut stream = master.connect();
     stream.write_all(request.as_bytes()).unwrap();
-    let (code, payload) = read_hmmpgmd_framed_reply(&mut stream).unwrap();
+    let (code, payload) = hmmpgmd_untimed(read_hmmpgmd_framed_reply(&mut stream).unwrap());
     assert_eq!(code, 0, "{}", String::from_utf8_lossy(&payload));
     payload
 }
@@ -14472,7 +14051,7 @@ fn hmmpgmd_master_serves_a_client_while_another_is_silent() {
     stalled.write_all(b"@--hmmdb 1\n>stalled\nACDEF").unwrap();
 
     let payload = hmmpgmd_search(&master, &hbb_human_request());
-    assert_eq!(hmmpgmd_hit_names(&payload), vec!["globins4".to_string()]);
+    assert_eq!(hmmpgmd_hit_names(&payload), vec!["000000001".to_string()]);
 
     // Shutdown also completes while A and A2 are still connected.
     master.shutdown();
@@ -14489,13 +14068,17 @@ fn hmmpgmd_master_returns_each_concurrent_client_its_own_result() {
 
     let expected_globin = hmmpgmd_search(&master, &globin);
     let expected_kinase = hmmpgmd_search(&master, &kinase);
+    // Models are named by position: globins4, fn3, Pkinase.
     assert_eq!(
         hmmpgmd_hit_names(&expected_globin),
-        vec!["globins4".to_string()]
+        vec!["000000001".to_string()]
     );
     let mut kinase_names = hmmpgmd_hit_names(&expected_kinase);
     kinase_names.sort();
-    assert_eq!(kinase_names, vec!["Pkinase".to_string(), "fn3".to_string()]);
+    assert_eq!(
+        kinase_names,
+        vec!["000000002".to_string(), "000000003".to_string()]
+    );
 
     // Both clients send their whole request before either reads a reply,
     // so both requests are outstanding at once.
@@ -14513,7 +14096,10 @@ fn hmmpgmd_master_returns_each_concurrent_client_its_own_result() {
                 })
             })
             .collect();
-        let replies: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        let replies: Vec<_> = handles
+            .into_iter()
+            .map(|h| hmmpgmd_untimed(h.join().unwrap()))
+            .collect();
         assert_eq!(replies[0], (0, expected_globin.clone()));
         assert_eq!(replies[1], (0, expected_kinase.clone()));
     }
@@ -14541,7 +14127,7 @@ fn hmmpgmd_master_survives_clients_that_disconnect_mid_request() {
     waiting.write_all(globin.as_bytes()).unwrap();
     drop(vanished);
     assert_eq!(
-        read_hmmpgmd_framed_reply(&mut waiting).unwrap(),
+        hmmpgmd_untimed(read_hmmpgmd_framed_reply(&mut waiting).unwrap()),
         (0, expected.clone())
     );
 
@@ -14554,20 +14140,9 @@ fn hmmpgmd_master_survives_clients_that_disconnect_mid_request() {
 fn hmmpgmd_master_registers_a_worker_while_a_client_is_silent() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
-    let master_seqdb = dir.path().join("master-targets.fa");
-    let worker_seqdb = dir.path().join("worker-targets.fa");
-    std::fs::write(
-        &master_seqdb,
-        "#20 1 1 1 1 t\n>master_only 1\nYYYYYYYYYYYYYYYYYYYY\n",
-    )
-    .unwrap();
-    std::fs::write(
-        &worker_seqdb,
-        "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n",
-    )
-    .unwrap();
-    let mut master =
-        ConcurrentHmmpgmdMaster::start(&["--seqdb", master_seqdb.to_str().unwrap()], dir);
+    let seqdb = dir.path().join("targets.fa");
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    let mut master = ConcurrentHmmpgmdMaster::start(&["--seqdb", seqdb.to_str().unwrap()], dir);
     let silent = master.connect();
 
     // Follow the master's stderr until it reports the worker registered.
@@ -14589,25 +14164,28 @@ fn hmmpgmd_master_registers_a_worker_while_a_client_is_silent() {
             "127.0.0.1",
             "--wport",
             &master.wport.to_string(),
-            "--seqdb",
-            worker_seqdb.to_str().unwrap(),
         ])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     registered_rx
         .recv_timeout(Duration::from_secs(30))
         .expect("worker never registered with the master");
 
-    // Only the worker's database holds target1.
     let hmm = std::fs::read_to_string("hmmer/testsuite/20aa.hmm").unwrap();
     let payload = hmmpgmd_search(&master, &format!("@--seqdb 1\n{hmm}"));
-    assert_eq!(hmmpgmd_hit_names(&payload), vec!["target1".to_string()]);
+    assert_eq!(hmmpgmd_hit_names(&payload), vec!["000000001".to_string()]);
 
     master.shutdown();
     let worker_status = wait_for_child(&mut worker, Duration::from_secs(10));
+    let mut worker_stderr = String::new();
+    if let Some(mut pipe) = worker.stderr.take() {
+        let _ = pipe.read_to_string(&mut worker_stderr);
+    }
     assert!(worker_status.map(|s| s.success()).unwrap_or(false));
+    // The worker, not the master, ran the search.
+    assert!(worker_stderr.contains("hits: 1"), "{worker_stderr}");
     drop(silent);
 }
 
@@ -14683,7 +14261,7 @@ fn hmmpgmd_master_drops_a_queued_search_when_its_client_hangs_up() {
     // The worker hangs up; the master drops it and runs A itself.
     drop(worker);
     assert_eq!(
-        read_hmmpgmd_framed_reply(&mut client_a).unwrap(),
+        hmmpgmd_untimed(read_hmmpgmd_framed_reply(&mut client_a).unwrap()),
         (0, expected.clone())
     );
 
@@ -14797,4 +14375,298 @@ fn sequences_with_gap_and_missing_characters_match_c() {
         );
         assert_eq!(untimed(&r.stdout), untimed(&c.stdout), "{sub} {args:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// hmmpgmd master/worker parity: C and Rust masters and workers in every mix
+// give the client the same bytes.
+// ---------------------------------------------------------------------------
+
+/// A daemon process of a parity test, killed when dropped (also when the test
+/// fails).
+struct PgmdDaemon {
+    child: std::process::Child,
+}
+
+impl Drop for PgmdDaemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `hmmpgmd` from C (`rust == false`) or this port.
+fn pgmd_command(rust: bool) -> Command {
+    if rust {
+        let mut command = Command::new(hmmer());
+        command.arg("pgmd");
+        command
+    } else {
+        Command::new(c_hmmpgmd())
+    }
+}
+
+/// Follow `child`'s output (stdout of C's daemon, stderr of Rust's) until
+/// `count` lines contain `needle`. The output keeps being drained afterwards,
+/// so the daemon never blocks on a full pipe.
+fn pgmd_wait_for_lines(
+    output: impl std::io::Read + Send + 'static,
+    needle: &'static str,
+    count: usize,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(output).lines() {
+            let Ok(line) = line else { break };
+            if line.contains(needle) {
+                let _ = tx.send(());
+            }
+        }
+    });
+    for _ in 0..count {
+        rx.recv_timeout(Duration::from_secs(60))
+            .unwrap_or_else(|e| panic!("daemon never logged {needle:?}: {e}"));
+    }
+}
+
+/// The reply to `request` from a master (C or Rust) serving `db_args`, with a
+/// worker per entry of `workers` (C or Rust, each with `--cpu 2`); no worker
+/// means the Rust master's own search. The timings and the domains' ORF
+/// coordinates (which C leaves uninitialized for proteins) are zeroed.
+fn pgmd_parity_reply(
+    db_args: &[&str],
+    rust_master: bool,
+    workers: &[bool],
+    request: &[u8],
+) -> Vec<u8> {
+    let cport = reserve_c_hmmpgmd_port(52000);
+    let wport = reserve_c_hmmpgmd_port(cport.saturating_add(1));
+    let mut master = PgmdDaemon {
+        child: pgmd_command(rust_master)
+            .arg("--master")
+            .args(db_args)
+            .args(["--cport", &cport.to_string(), "--wport", &wport.to_string()])
+            .stdout(if rust_master {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
+            .stderr(if rust_master {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .spawn()
+            .unwrap(),
+    };
+    let master_log: Box<dyn std::io::Read + Send> = if rust_master {
+        Box::new(master.child.stderr.take().unwrap())
+    } else {
+        Box::new(master.child.stdout.take().unwrap())
+    };
+    connect_with_deadline(cport, Duration::from_secs(60))
+        .unwrap_or_else(|e| panic!("hmmpgmd master did not start: {e}"));
+    let mut daemons = Vec::new();
+    for &rust_worker in workers {
+        daemons.push(PgmdDaemon {
+            child: pgmd_command(rust_worker)
+                .args(["--worker", "127.0.0.1", "--wport", &wport.to_string()])
+                .args(["--cpu", "2"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        });
+    }
+    // C logs "Pending worker" when a worker has loaded its database, Rust
+    // "Worker initialized".
+    let needle = if rust_master {
+        "Worker initialized"
+    } else {
+        "Pending worker"
+    };
+    pgmd_wait_for_lines(master_log, needle, workers.len());
+
+    let mut stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    stream.write_all(request).unwrap();
+    let (code, payload) = read_hmmpgmd_framed_reply(&mut stream).unwrap();
+    drop(daemons);
+    drop(master);
+
+    let mut reply = Vec::with_capacity(12 + payload.len());
+    reply.extend_from_slice(&code.to_be_bytes());
+    reply.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    reply.extend_from_slice(&pgmd_mask_unstable_bytes(code, payload));
+    reply
+}
+
+/// Zero the timings of a search reply and the domains' ORF coordinates.
+fn pgmd_mask_unstable_bytes(code: u32, mut payload: Vec<u8>) -> Vec<u8> {
+    if code != 0 {
+        return payload;
+    }
+    payload[..24].fill(0);
+    let be32 = |b: &[u8], at: usize| u32::from_be_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let nhits = hmmpgmd_stats_u64(&payload, 90) as usize;
+    let mut pos = 114 + 8 * nhits.max(1);
+    for _ in 0..nhits {
+        let hit_size = be32(&payload, pos);
+        let ndom = be32(&payload, pos + 72);
+        let mut dom = pos + hit_size;
+        for _ in 0..ndom {
+            payload[dom + 36..dom + 52].fill(0);
+            let ad = dom + 92;
+            dom = ad + be32(&payload, ad);
+        }
+        pos = dom;
+    }
+    assert_eq!(pos, payload.len(), "reply hits do not end the payload");
+    payload
+}
+
+/// Every master/worker mix against C's master and worker.
+fn assert_pgmd_mixes_match_c(db_args: &[&str], request: &[u8]) -> Vec<u8> {
+    let c_reply = pgmd_parity_reply(db_args, false, &[false], request);
+    for (label, rust_master, workers) in [
+        ("Rust master, C worker", true, &[false][..]),
+        ("C master, Rust worker", false, &[true][..]),
+        ("Rust master and worker", true, &[true][..]),
+        ("Rust master alone", true, &[][..]),
+    ] {
+        let reply = pgmd_parity_reply(db_args, rust_master, workers, request);
+        assert!(
+            reply == c_reply,
+            "{label}: reply differs from C's\nC:    {:?}\nRust: {:?}",
+            &c_reply[..c_reply.len().min(400)],
+            &reply[..reply.len().min(400)]
+        );
+    }
+    c_reply
+}
+
+/// The tutorial globins as an hmmpgmd database in two databases (cachedb.c):
+/// keys `10`, `01` and `11` in turn, with a description on some sequences
+/// only, so C's description handling shows.
+fn pgmd_globin_db(dir: &std::path::Path) -> std::path::PathBuf {
+    let text = std::fs::read_to_string("hmmer/tutorial/globins45.fa").unwrap();
+    let mut records: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        if let Some(header) = line.strip_prefix('>') {
+            let name = header.split_whitespace().next().unwrap().to_string();
+            records.push((name, String::new()));
+        } else if let Some(last) = records.last_mut() {
+            last.1.push_str(line.trim());
+        }
+    }
+    let keys = ["10", "01", "11"];
+    let mut body = String::new();
+    let mut counts = [0usize; 2];
+    for (i, (name, seq)) in records.iter().enumerate() {
+        let key = keys[i % 3];
+        for (d, flag) in key.bytes().enumerate() {
+            if flag == b'1' {
+                counts[d] += 1;
+            }
+        }
+        let desc = if i % 4 == 0 {
+            format!(" globin number {i}")
+        } else {
+            String::new()
+        };
+        body.push_str(&format!(">{name} {key}{desc}\n{seq}\n"));
+    }
+    let residues: usize = records.iter().map(|(_, seq)| seq.len()).sum();
+    let path = dir.join("globins.fa");
+    std::fs::write(
+        &path,
+        format!(
+            "#{residues} {} 2 {} {} {} {} globin test\n{body}",
+            records.len(),
+            counts[0],
+            counts[0],
+            counts[1],
+            counts[1]
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// The bug report: C reports both targets of this database, with C's names
+/// and filter counts; the Rust master reported none.
+#[test]
+fn hmmpgmd_mixes_match_c_for_a_sequence_query() {
+    let _guard = hmmpgmd_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("db.fa");
+    std::fs::write(
+        &db,
+        "#40 2 1 2 2 t\n>target1 1 first target\nACDEFGHIKLMNPQRSTVWY\n>target2 1\nACDEFGHIKLMNPQRSTVWW\n",
+    )
+    .unwrap();
+    let request = b"@--seqdb 1\n>q\nACDEFGHIKLMNPQRSTVWY\n//\n";
+    let reply = assert_pgmd_mixes_match_c(&["--seqdb", db.to_str().unwrap()], request);
+    let payload = &reply[12..];
+    assert_eq!(hmmpgmd_stats_u64(payload, 90), 2);
+    assert_eq!(hmmpgmd_stats_u64(payload, 98), 2);
+    assert_eq!(hmmpgmd_stats_u64(payload, 58), 2, "n_past_msv");
+    assert_eq!(
+        hmmpgmd_hit_names(payload),
+        ["000000001".to_string(), "000000002".to_string()]
+    );
+}
+
+/// An HMM query against the second database of a two-database file, with
+/// thresholds that leave some hits reported but not included.
+#[test]
+fn hmmpgmd_mixes_match_c_for_an_hmm_query() {
+    let _guard = hmmpgmd_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let db = pgmd_globin_db(dir.path());
+    let hmm = std::fs::read_to_string("hmmer/tutorial/globins4.hmm").unwrap();
+    let request = format!("@--seqdb 2 -E 1e-30 --incE 1e-60 --domE 1e-40\n{hmm}");
+    let reply = assert_pgmd_mixes_match_c(&["--seqdb", db.to_str().unwrap()], request.as_bytes());
+    let payload = &reply[12..];
+    assert!(hmmpgmd_stats_u64(payload, 98) > hmmpgmd_stats_u64(payload, 106));
+}
+
+/// A sequence query over `--seqdb_ranges`, with descriptions to carry.
+#[test]
+fn hmmpgmd_mixes_match_c_for_a_ranged_sequence_query() {
+    let _guard = hmmpgmd_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let db = pgmd_globin_db(dir.path());
+    let query = std::fs::read_to_string("hmmer/tutorial/HBB_HUMAN").unwrap();
+    let request = format!("@--seqdb 1 --seqdb_ranges 3..20,30..45\n{query}//\n");
+    let reply = assert_pgmd_mixes_match_c(&["--seqdb", db.to_str().unwrap()], request.as_bytes());
+    assert!(hmmpgmd_stats_u64(&reply[12..], 90) > 0);
+}
+
+/// A scan of a sequence against an HMM database (C needs it pressed).
+#[test]
+fn hmmpgmd_mixes_match_c_for_a_scan() {
+    let _guard = hmmpgmd_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let hmmdb = dir.path().join("three.hmm");
+    let mut models = String::new();
+    for name in ["globins4.hmm", "fn3.hmm", "Pkinase.hmm"] {
+        models.push_str(&std::fs::read_to_string(format!("hmmer/tutorial/{name}")).unwrap());
+    }
+    std::fs::write(&hmmdb, models).unwrap();
+    let press = Command::new(c_hmmpress())
+        .arg(hmmdb.to_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(press.status.success(), "{press:?}");
+    let reply = assert_pgmd_mixes_match_c(
+        &["--hmmdb", hmmdb.to_str().unwrap()],
+        sevenless_request().as_bytes(),
+    );
+    let mut names = hmmpgmd_hit_names(&reply[12..]);
+    names.sort();
+    assert_eq!(names, ["000000002".to_string(), "000000003".to_string()]);
 }
