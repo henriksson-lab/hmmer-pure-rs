@@ -310,6 +310,18 @@ allocate from an unchecked size:
   checks the query on the master, caps request size, and keeps a worker
   that reports a search error.
 
+**Sequences with gap and missing-data characters**
+
+- Targets and queries containing `.`, `_` or `~` are searched, as in C
+  (the profile scores those positions -inf). They used to fail with
+  "invalid digital residue code".
+- hmmalign keeps a `~` in an insert column instead of treating it as a gap.
+
+**hmmpgmd**
+
+- A `--seqdb` database must start with the `#` header line of the hmmpgmd
+  format, as in C; a plain FASTA file fails with status 7.
+
 **Command line**
 
 - Long options can be abbreviated to any unambiguous prefix, as Easel

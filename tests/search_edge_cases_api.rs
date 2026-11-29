@@ -202,9 +202,15 @@ fn foreign_alphabet_targets_are_errors_or_scored() {
     let abc = Alphabet::amino();
     let query = read_seqs(&root().join("hmmer/tutorial/HBB_HUMAN"), &abc);
     let mut s = Searcher::for_sequence(&query[0], &models(), SearchOptions::phmmer()).unwrap();
-    for code in [20u8, 28, 29, 30, 200, 254] {
+    // Codes outside the alphabet (Kp = 29) are errors.
+    for code in [29u8, 30, 200, 254] {
         let t = Sequence::from_digital("t", vec![255, 1, code, 2, 255]).unwrap();
         assert!(s.search([&t]).is_err(), "code {code}");
+    }
+    // Gap (20) and missing data (28) are searched, as in C.
+    for code in [20u8, 28] {
+        let t = Sequence::from_digital("t", vec![255, 1, code, 2, 255]).unwrap();
+        s.search([&t]).unwrap();
     }
     // A DNA target digitized with the DNA alphabet has codes legal in amino.
     let dna = Sequence::from_text("d", b"ACGTNRY", &Alphabet::dna()).unwrap();

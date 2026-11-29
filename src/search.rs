@@ -642,14 +642,15 @@ pub(crate) fn validate_target(target: &Sequence, alphabet: &Alphabet) -> HmmerRe
                 .into(),
         ));
     }
-    // Valid: canonical residues (< K) and degenerate codes up to and
-    // including the nonresidue `*` (Kp-2). Invalid: gap (K), missing data
-    // (Kp-1) and anything larger. A branch-free fold so it vectorizes.
-    let gap = alphabet.k;
-    let missing = alphabet.kp - 1;
-    if target.dsq[1..=target.n].iter().fold(false, |bad, &code| {
-        bad | (code as usize == gap) | (code as usize >= missing)
-    }) {
+    // Any code of the alphabet is valid, gap (K) and missing data (Kp-1)
+    // included: C's readers keep `-`/`.`/`_`/`~` in a target and search it,
+    // the profile scoring them -inf (p7_ProfileConfig). Codes >= Kp would
+    // index past the score tables. A branch-free fold so it vectorizes.
+    let kp = alphabet.kp;
+    if target.dsq[1..=target.n]
+        .iter()
+        .fold(false, |bad, &code| bad | (code as usize >= kp))
+    {
         return Err(HmmerError::Alphabet(
             "target contains an invalid digital residue code".into(),
         ));

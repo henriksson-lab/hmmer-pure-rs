@@ -298,7 +298,15 @@ fn build_text_msa(
 
     for row in &mut rows {
         if let Some(ppline) = &mut row.ppline {
-            rejustify_insertions_text(&mut row.aseq, ppline, &inscount, &matmap, &matuse, hmm.m);
+            rejustify_insertions_text(
+                abc,
+                &mut row.aseq,
+                ppline,
+                &inscount,
+                &matmap,
+                &matuse,
+                hmm.m,
+            );
         }
     }
 
@@ -374,7 +382,15 @@ fn build_text_msa_with_mapali(
         let dummy_pp = vec![0.0_f32; tr.n];
         let (mut aseq, mut ppline) =
             make_text_row(abc, sq, tr, &dummy_pp, &matuse, &matmap, alen, trim);
-        rejustify_insertions_text(&mut aseq, &mut ppline, &inscount, &matmap, &matuse, hmm.m);
+        rejustify_insertions_text(
+            abc,
+            &mut aseq,
+            &mut ppline,
+            &inscount,
+            &matmap,
+            &matuse,
+            hmm.m,
+        );
         rows.push(AlignmentRow {
             name: mapped.sqname[idx].clone(),
             acc: (!mapped.sqacc[idx].is_empty()).then(|| mapped.sqacc[idx].clone()),
@@ -388,7 +404,15 @@ fn build_text_msa_with_mapali(
     let mut pp_cons_n = vec![0usize; alen];
     for (sq, (tr, pp_z)) in sequences.iter().zip(traces.iter()) {
         let (mut aseq, mut ppline) = make_text_row(abc, sq, tr, pp_z, &matuse, &matmap, alen, trim);
-        rejustify_insertions_text(&mut aseq, &mut ppline, &inscount, &matmap, &matuse, hmm.m);
+        rejustify_insertions_text(
+            abc,
+            &mut aseq,
+            &mut ppline,
+            &inscount,
+            &matmap,
+            &matuse,
+            hmm.m,
+        );
         for z in 0..tr.n {
             if tr.st[z] == State::M {
                 let apos = matmap[tr.k[z]] - 1;
@@ -674,6 +698,7 @@ fn make_text_row(
 /// inserts pack toward the flanking match columns. Replicates HMMER's
 /// `rejustify_inserts_text` behavior.
 fn rejustify_insertions_text(
+    abc: &Alphabet,
     aseq: &mut String,
     ppline: &mut String,
     inserts: &[usize],
@@ -681,9 +706,10 @@ fn rejustify_insertions_text(
     matuse: &[bool],
     m: usize,
 ) {
-    fn is_text_gap(c: u8) -> bool {
-        matches!(c, b'.' | b'-' | b'~')
-    }
+    // esl_abc_CIsGap / esl_abc_CIsResidue: by the character's code, so `~`
+    // (missing data) is neither a gap nor a residue and stays in place.
+    let is_text_gap = |c: u8| abc.is_gap(abc.digitize_symbol(c));
+    let is_text_residue = |c: u8| abc.is_residue(abc.digitize_symbol(c));
 
     let mut aseq_bytes = aseq.as_bytes().to_vec();
     let mut pp_bytes = ppline.as_bytes().to_vec();
@@ -696,7 +722,7 @@ fn rejustify_insertions_text(
         let start = matmap[k];
         let end = matmap[k + 1] - usize::from(matuse[k + 1]);
         let mut nins = (start..end)
-            .filter(|&apos| aseq_bytes[apos].is_ascii_alphabetic())
+            .filter(|&apos| is_text_residue(aseq_bytes[apos]))
             .count();
         if k == 0 {
             nins = 0;

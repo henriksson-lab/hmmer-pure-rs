@@ -431,8 +431,8 @@ fn load_hmmdb(hmmdb: &Path) -> ServerState {
 /// the sanity-check lines C prints on stdout.
 ///
 /// The database is the hmmpgmd format: a `#<residues> <sequences> <dbs>
-/// <count> <K>... <id>` line, then FASTA. A plain FASTA file without the
-/// header line is also accepted (a Rust extension; C rejects it).
+/// <count> <K>... <id>` line, then FASTA. A file without the header line
+/// fails with `eslEFORMAT` (cachedb.c:88), as in C.
 fn load_seqdb(seqdb: &PathBuf) -> ServerState {
     logsum::p7_flogsuminit();
 
@@ -461,22 +461,20 @@ fn load_seqdb(seqdb: &PathBuf) -> ServerState {
         let db_cnt = nums.next().unwrap_or(0);
         (res_cnt, seq_cnt, db_cnt)
     });
-    if let Some((_, _, db_cnt)) = header {
-        if db_cnt > 32 {
-            fail(7);
-        }
-    }
-    let format = if header.is_some() {
-        sequence::SequenceFormat::Hmmpgmd
-    } else {
-        sequence::SequenceFormat::Fasta
+    // cachedb.c:87-95: no `#` line, or more databases than C indexes.
+    let Some((res_cnt, seq_cnt, db_cnt)) = header else {
+        fail(7)
     };
+    if db_cnt > 32 {
+        fail(7);
+    }
+    let format = sequence::SequenceFormat::Hmmpgmd;
     let mut sqf =
         sequence::SeqFile::open_digital(seqdb, Some(format), &abc).unwrap_or_else(|e| match e {
             hmmer_pure_rs::errors::HmmerError::SeqFile(se) => fail(se.exit_status()),
             e => crate::subcmd::exit_on_error(e),
         });
-    let mut res_size = header.map_or(i64::MAX, |(r, n, _)| r + n + 1);
+    let mut res_size = res_cnt + seq_cnt + 1;
     let mut sequences = Vec::new();
     let mut sq = Sequence::new();
     loop {
@@ -494,43 +492,39 @@ fn load_seqdb(seqdb: &PathBuf) -> ServerState {
             Err(e) => crate::subcmd::exit_on_error(e),
         }
         let inx = sequences.len();
-        if let Some((_, seq_cnt, db_cnt)) = header {
-            // cachedb.c:157-179: the sanity checks.
-            if inx as i64 >= seq_cnt {
-                println!("inx: {inx}");
-                fail(7);
-            }
-            let n1 = sq.n as i64 + 1;
-            if n1 > res_size {
-                println!("inx: {inx} size {n1} {res_size}");
-                fail(7);
-            }
-            let key_word = sq.desc.split(' ').next().unwrap_or("");
-            let mut db_key: i64 = 0;
-            for (bit, c) in key_word.bytes().enumerate() {
-                if c == b'1' && bit < 62 {
-                    db_key += 1 << bit;
-                }
-            }
-            if db_cnt < 62 && db_key >= (1i64 << (db_cnt + 1)) {
-                println!("inx: {inx} db {db_key} {key_word}");
-                fail(7);
-            }
-            res_size -= n1;
+        // cachedb.c:157-179: the sanity checks.
+        if inx as i64 >= seq_cnt {
+            println!("inx: {inx}");
+            fail(7);
         }
+        let n1 = sq.n as i64 + 1;
+        if n1 > res_size {
+            println!("inx: {inx} size {n1} {res_size}");
+            fail(7);
+        }
+        let key_word = sq.desc.split(' ').next().unwrap_or("");
+        let mut db_key: i64 = 0;
+        for (bit, c) in key_word.bytes().enumerate() {
+            if c == b'1' && bit < 62 {
+                db_key += 1 << bit;
+            }
+        }
+        if db_cnt < 62 && db_key >= (1i64 << (db_cnt + 1)) {
+            println!("inx: {inx} db {db_key} {key_word}");
+            fail(7);
+        }
+        res_size -= n1;
         sequences.push(sq.clone());
     }
-    if let Some((_, seq_cnt, _)) = header {
-        // cachedb.c:210-214.
-        let inx = sequences.len();
-        if inx as i64 != seq_cnt {
-            println!("inx:: {inx} {seq_cnt}");
-            fail(7);
-        }
-        if res_size != 1 {
-            println!("inx:: {inx} size 1 {res_size}");
-            fail(7);
-        }
+    // cachedb.c:210-214.
+    let inx = sequences.len();
+    if inx as i64 != seq_cnt {
+        println!("inx:: {inx} {seq_cnt}");
+        fail(7);
+    }
+    if res_size != 1 {
+        println!("inx:: {inx} size 1 {res_size}");
+        fail(7);
     }
     if sequences.is_empty() {
         eprintln!("Error: no sequences found in {}", seqdb.display());
@@ -4149,8 +4143,56 @@ mod tests {
         out
     }
 
+    /// `text` (FASTA) as an hmmpgmd database (cachedb.c): the `#` line, and
+    /// a database key opening each description. Returns the file's directory
+    /// guard and path.
+    fn pgmd_db(text: &str) -> (tempfile::TempDir, PathBuf) {
+        let mut body = String::new();
+        let (mut nseq, mut nres) = (0usize, 0usize);
+        for line in text.lines() {
+            if let Some(header) = line.strip_prefix('>') {
+                nseq += 1;
+                let (name, desc) = header.split_once(' ').unwrap_or((header, ""));
+                body.push_str(&format!(">{name} 1 {desc}\n"));
+            } else {
+                nres += line.trim().len();
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.fa");
+        std::fs::write(&path, format!("#{nres} {nseq} 1 {nseq} {nseq} t\n{body}")).unwrap();
+        (dir, path)
+    }
+
     fn test_seqdb() -> ServerState {
-        load_seqdb(&PathBuf::from("hmmer/testsuite/20aa-alitest.fa"))
+        let text = std::fs::read_to_string("hmmer/testsuite/20aa-alitest.fa").unwrap();
+        let (_dir, path) = pgmd_db(&text);
+        load_seqdb(&path)
+    }
+
+    /// A sequence query finds the database's sequences, as C's daemon does.
+    #[test]
+    fn seqdb_sequence_query_finds_its_targets() {
+        let (_dir, path) = pgmd_db(
+            ">target1 first target\nACDEFGHIKLMNPQRSTVWY\n>target2\nACDEFGHIKLMNPQRSTVWW\n",
+        );
+        let ServerState::Seq(db) = load_seqdb(&path) else {
+            panic!("not a sequence database");
+        };
+        let options = SearchOptions::default();
+        let hits = run_seqdb_sequence_query(
+            &db,
+            "q",
+            "ACDEFGHIKLMNPQRSTVWY",
+            &options,
+            None,
+            SearchRuntime::default(),
+        )
+        .unwrap();
+        let names: Vec<&str> = hits.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
     }
 
     fn test_hmmdb() -> ServerState {

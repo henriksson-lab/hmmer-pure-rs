@@ -111,9 +111,32 @@ impl Daemon {
     }
 }
 
+/// `hmmer/testsuite/20aa-alitest.fa` in the hmmpgmd database format
+/// (cachedb.c): a `#<residues> <seqs> <dbs> <count> <K> <id>` line, and a
+/// database-membership key opening each description.
+fn pgmd_seqdb(dir: &tempfile::TempDir) -> String {
+    let fasta = std::fs::read_to_string("hmmer/testsuite/20aa-alitest.fa").unwrap();
+    let mut body = String::new();
+    let (mut nseq, mut nres) = (0usize, 0usize);
+    for line in fasta.lines() {
+        if line.starts_with('>') {
+            nseq += 1;
+            body.push_str(&format!("{line} 1\n"));
+        } else {
+            nres += line.trim().len();
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    let path = dir.path().join("20aa-alitest.pgmd.fa");
+    std::fs::write(&path, format!("#{nres} {nseq} 1 {nseq} {nseq} t\n{body}")).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
 #[test]
 fn hmmpgmd_answers_malformed_client_requests_with_errors() {
-    let mut daemon = Daemon::start("--seqdb", "hmmer/testsuite/20aa-alitest.fa");
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = Daemon::start("--seqdb", &pgmd_seqdb(&dir));
     let good = b"@--seqdb 1\n>q\nACDEFGHIKLMNPQRSTVWY\n//\n";
 
     for (request, message) in [
@@ -184,7 +207,8 @@ fn hmmpgmd_answers_malformed_client_requests_with_errors() {
 
 #[test]
 fn hmmpgmd_drops_a_worker_that_sends_garbage() {
-    let daemon = Daemon::start("--seqdb", "hmmer/testsuite/20aa-alitest.fa");
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start("--seqdb", &pgmd_seqdb(&dir));
     let good = b"@--seqdb 1\n>q\nACDEFGHIKLMNPQRSTVWY\n//\n";
     let (code, expected) = daemon.request(good);
     assert_eq!(code, 0);

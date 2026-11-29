@@ -10190,7 +10190,7 @@ fn hmmpgmd_serves_sequence_hits_over_tcp() {
     let seqdb = dir.path().join("targets.fa");
     std::fs::write(
         &seqdb,
-        ">target1\nACDEFGHIKLMNPQRSTVWY\n>target2\nYYYYYYYYYYYYYYYYYYYY\n",
+        "#40 2 1 2 2 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n>target2 1\nYYYYYYYYYYYYYYYYYYYY\n",
     )
     .unwrap();
 
@@ -10335,7 +10335,7 @@ fn hmmpgmd_master_applies_listener_backlog_sizing_options() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -10438,7 +10438,7 @@ fn hmmpgmd_master_accepts_c_framed_hmm_query_for_seqdb() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
 
     let listener = bind_hmmpgmd_listener();
     let cport = listener.local_addr().unwrap().port();
@@ -10532,7 +10532,7 @@ fn hmmpgmd_worker_accepts_master_init_frame() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -10605,8 +10605,16 @@ fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
     let dir = tempfile::tempdir().unwrap();
     let master_seqdb = dir.path().join("master-targets.fa");
     let worker_seqdb = dir.path().join("worker-targets.fa");
-    std::fs::write(&master_seqdb, ">master_only\nYYYYYYYYYYYYYYYYYYYY\n").unwrap();
-    std::fs::write(&worker_seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(
+        &master_seqdb,
+        "#20 1 1 1 1 t\n>master_only 1\nYYYYYYYYYYYYYYYYYYYY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &worker_seqdb,
+        "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n",
+    )
+    .unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -10729,7 +10737,7 @@ fn hmmpgmd_master_assigns_seqdb_shards_to_workers() {
     let seqdb = dir.path().join("master-targets.fa");
     std::fs::write(
         &seqdb,
-        ">master_a\nACDEFGHIKLMNPQRSTVWY\n>master_b\nYYYYYYYYYYYYYYYYYYYY\n",
+        "#40 2 1 2 2 t\n>master_a 1\nACDEFGHIKLMNPQRSTVWY\n>master_b 1\nYYYYYYYYYYYYYYYYYYYY\n",
     )
     .unwrap();
 
@@ -10917,7 +10925,7 @@ fn hmmpgmd_master_splits_requested_seqdb_range_across_workers() {
     let seqdb = dir.path().join("range-targets.fa");
     std::fs::write(
         &seqdb,
-        ">target1\nACDEFGHIKLMNPQRSTVWY\n>target2\nACDEFGHIKLMNPQRSTVWY\n",
+        "#40 2 1 2 2 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n>target2 1\nACDEFGHIKLMNPQRSTVWY\n",
     )
     .unwrap();
 
@@ -11009,7 +11017,11 @@ fn hmmpgmd_master_falls_back_after_partial_worker_search_failure() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("partial-targets.fa");
-    std::fs::write(&seqdb, ">fallback_target\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(
+        &seqdb,
+        "#20 1 1 1 1 t\n>fallback_target 1\nACDEFGHIKLMNPQRSTVWY\n",
+    )
+    .unwrap();
 
     let cport = reserve_c_hmmpgmd_port(50000);
     let wport = reserve_c_hmmpgmd_port(cport.saturating_add(1));
@@ -12034,12 +12046,12 @@ fn hmmpgmd_capture_seqdb_init_body(rust_master: bool, seqdb: &std::path::Path) -
 fn hmmpgmd_capture_seqdb_hmm_worker_request(rust_master: bool, option_suffix: &str) -> Vec<u8> {
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    let seqdb_contents = if rust_master {
-        ">worker_target\nACDEFGHIKLMNPQRSTVWY\n".to_string()
-    } else {
-        "#20 1 1 1 1 parity\n>worker_target 1\nACDEFGHIKLMNPQRSTVWY\n".to_string()
-    };
-    std::fs::write(&seqdb, seqdb_contents).unwrap();
+    // Both masters read the hmmpgmd database format (cachedb.c).
+    std::fs::write(
+        &seqdb,
+        "#20 1 1 1 1 parity\n>worker_target 1\nACDEFGHIKLMNPQRSTVWY\n",
+    )
+    .unwrap();
 
     let cport = reserve_c_hmmpgmd_port(50000);
     let wport = reserve_c_hmmpgmd_port(cport.saturating_add(1));
@@ -12225,7 +12237,11 @@ fn hmmpgmd_master_drops_malformed_worker_payload_and_falls_back() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("master-targets.fa");
-    std::fs::write(&seqdb, ">fallback_target\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(
+        &seqdb,
+        "#20 1 1 1 1 t\n>fallback_target 1\nACDEFGHIKLMNPQRSTVWY\n",
+    )
+    .unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -12327,7 +12343,11 @@ fn hmmpgmd_master_drops_worker_payload_with_malformed_alignment() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("master-targets.fa");
-    std::fs::write(&seqdb, ">fallback_target\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(
+        &seqdb,
+        "#20 1 1 1 1 t\n>fallback_target 1\nACDEFGHIKLMNPQRSTVWY\n",
+    )
+    .unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -12429,7 +12449,7 @@ fn hmmpgmd_master_recovers_from_unknown_control_before_shutdown() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -12510,7 +12530,11 @@ fn hmmpgmd_master_uses_reconnected_worker_after_failed_search() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let master_seqdb = dir.path().join("master-targets.fa");
-    std::fs::write(&master_seqdb, ">master_only\nYYYYYYYYYYYYYYYYYYYY\n").unwrap();
+    std::fs::write(
+        &master_seqdb,
+        "#20 1 1 1 1 t\n>master_only 1\nYYYYYYYYYYYYYYYYYYYY\n",
+    )
+    .unwrap();
 
     let client_listener = bind_hmmpgmd_listener();
     let cport = client_listener.local_addr().unwrap().port();
@@ -12798,7 +12822,7 @@ fn hmmpgmd_worker_executes_seqdb_search_frame() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
 
     let listener = bind_hmmpgmd_listener();
     let wport = listener.local_addr().unwrap().port();
@@ -12973,7 +12997,7 @@ fn hmmpgmd_worker_binary_seqdb_search_honors_slice() {
     let seqdb = dir.path().join("targets.fa");
     std::fs::write(
         &seqdb,
-        ">target1\nACDEFGHIKLMNPQRSTVWY\n>target2\nACDEFGHIKLMNPQRSTVWY\n",
+        "#40 2 1 2 2 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n>target2 1\nACDEFGHIKLMNPQRSTVWY\n",
     )
     .unwrap();
 
@@ -13064,7 +13088,7 @@ fn hmmpgmd_worker_seqdb_hmm_model_cutoffs_error_when_absent_and_succeed_when_pre
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
     let seqdb = dir.path().join("targets.fa");
-    std::fs::write(&seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(&seqdb, "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
 
     let listener = bind_hmmpgmd_listener();
     let wport = listener.local_addr().unwrap().port();
@@ -14532,8 +14556,16 @@ fn hmmpgmd_master_registers_a_worker_while_a_client_is_silent() {
     let dir = tempfile::tempdir().unwrap();
     let master_seqdb = dir.path().join("master-targets.fa");
     let worker_seqdb = dir.path().join("worker-targets.fa");
-    std::fs::write(&master_seqdb, ">master_only\nYYYYYYYYYYYYYYYYYYYY\n").unwrap();
-    std::fs::write(&worker_seqdb, ">target1\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+    std::fs::write(
+        &master_seqdb,
+        "#20 1 1 1 1 t\n>master_only 1\nYYYYYYYYYYYYYYYYYYYY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &worker_seqdb,
+        "#20 1 1 1 1 t\n>target1 1\nACDEFGHIKLMNPQRSTVWY\n",
+    )
+    .unwrap();
     let mut master =
         ConcurrentHmmpgmdMaster::start(&["--seqdb", master_seqdb.to_str().unwrap()], dir);
     let silent = master.connect();
@@ -14707,4 +14739,62 @@ fn hmmbuild_singlemx_compo_matches_c_to_the_last_digit() {
             .join("\n")
     };
     assert_eq!(body(&r_hmm), body(&c_hmm));
+}
+
+/// Gap (`.`, `_`) and missing-data (`~`) characters in a sequence are kept
+/// by C's readers and searched (the profile scores them -inf); hmmalign
+/// prints `~` as itself, not as a gap.
+#[test]
+fn sequences_with_gap_and_missing_characters_match_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project_root();
+    let hbb = std::fs::read_to_string(format!("{root}/hmmer/tutorial/HBB_HUMAN")).unwrap();
+    let seq: String = hbb.lines().skip(1).collect();
+    let (head, tail) = seq.split_at(60);
+    let targets = dir.path().join("gapped.fa");
+    std::fs::write(
+        &targets,
+        format!(">gapped\n{head}..{tail}\n>tilde\n{head}~~{tail}\n>under\n{head}__{tail}\n"),
+    )
+    .unwrap();
+    let hmm = format!("{root}/hmmer/tutorial/globins4.hmm");
+    let hmmdb = dir.path().join("globins4.hmm");
+    std::fs::copy(&hmm, &hmmdb).unwrap();
+    assert!(Command::new(c_hmmpress())
+        .arg(hmmdb.to_str().unwrap())
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let t = targets.to_str().unwrap();
+    let hbb_path = format!("{root}/hmmer/tutorial/HBB_HUMAN");
+    let cases: Vec<(&str, &str, Vec<&str>)> = vec![
+        ("hmmsearch", "search", vec![&hmm, t]),
+        ("phmmer", "phmmer", vec![&hbb_path, t]),
+        ("phmmer", "phmmer", vec![t, &hbb_path]),
+        ("hmmscan", "scan", vec![hmmdb.to_str().unwrap(), t]),
+        ("hmmalign", "align", vec![&hmm, t]),
+        ("hmmalign", "align", vec!["--outformat", "afa", &hmm, t]),
+    ];
+    let untimed = |out: &[u8]| -> String {
+        String::from_utf8_lossy(out)
+            .lines()
+            .filter(|l| !l.starts_with("# CPU time") && !l.starts_with("# Mc/sec"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for (c_prog, sub, args) in cases {
+        let c = Command::new(format!("{root}/hmmer/src/{c_prog}"))
+            .args(&args)
+            .output()
+            .unwrap();
+        let r = Command::new(hmmer()).arg(sub).args(&args).output().unwrap();
+        assert!(c.status.success(), "{c_prog} {args:?}");
+        assert!(
+            r.status.success(),
+            "{sub} {args:?}: {}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert_eq!(untimed(&r.stdout), untimed(&c.stdout), "{sub} {args:?}");
+    }
 }
