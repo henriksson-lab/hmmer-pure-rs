@@ -14,16 +14,15 @@ use clap::Parser;
 use socket2::{Domain as SocketDomain, Protocol, SockAddr, Socket, Type};
 
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
-use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::hmm::{Hmm, P7H_CA, P7H_CONS, P7H_CS, P7H_MAP, P7H_MMASK, P7H_RF};
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
-use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, Pipeline, PipelineOptions, Threshold};
-use hmmer_pure_rs::profile::{self, Profile, P7_LOCAL};
-use hmmer_pure_rs::seqmodel;
+use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::sequence::{self, Sequence};
-use hmmer_pure_rs::simd::oprofile::OProfile;
-use hmmer_pure_rs::tophits::{AliDisplay, Domain, Hit, TopHits};
+use hmmer_pure_rs::tophits::{AliDisplay, Domain, Hit};
+use hmmer_pure_rs::{
+    HmmDatabase, ScanOptions, Scanner, Searcher, SequenceModelBuilder, SequenceScoring,
+};
 
 #[derive(Parser)]
 #[command(name = "hmmpgmd", about = "HMMER search daemon")]
@@ -283,18 +282,13 @@ struct SearchRuntime<'a> {
     thread_pool: Option<&'a rayon::ThreadPool>,
 }
 
-impl SearchRuntime<'_> {
-    fn is_parallel(self) -> bool {
-        self.thread_pool.is_some()
-    }
-}
-
 struct HmmDbState {
     path: PathBuf,
-    hmms: Vec<Hmm>,
-    abc: Alphabet,
-    bg: Bg,
-    profiles: Vec<(Profile, OProfile)>,
+    /// The served models, prepared once; each request sets its options.
+    scanner: std::sync::Mutex<Scanner>,
+    models: usize,
+    /// Runs searches serially when the request has no worker pool.
+    serial_pool: rayon::ThreadPool,
 }
 
 struct SeqDbState {
@@ -302,7 +296,20 @@ struct SeqDbState {
     cache_id: String,
     sequences: Vec<Sequence>,
     abc: Alphabet,
-    bg: Bg,
+    /// Runs searches serially when the request has no worker pool.
+    serial_pool: rayon::ThreadPool,
+}
+
+/// A one-thread pool: searches run inside it are serial.
+fn serial_pool() -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
+        .build()
+        .unwrap_or_else(|e| {
+            eprintln!("Error creating a thread pool: {e}");
+            std::process::exit(1);
+        })
 }
 
 /// Entry point for `hmmpgmd`: HMMER search daemon.
@@ -395,27 +402,25 @@ fn load_hmmdb(hmmdb: &Path) -> ServerState {
     });
     eprintln!("Loaded {} HMMs", hmms.len());
 
-    let abc = Alphabet::amino();
-    let bg = Bg::new(&abc);
-
-    // Pre-build profiles
-    let profiles: Vec<(Profile, OProfile)> = hmms
-        .iter()
-        .map(|hmm| {
-            let mut gm = Profile::new(hmm.m, &abc);
-            profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-            let om = OProfile::convert(&gm);
-            (gm, om)
+    let models = hmms.len();
+    let scanner = HmmDatabase::press(hmms)
+        .and_then(|db| {
+            let mut options = ScanOptions::default();
+            // Scans run inside the request's pool (or a one-thread pool).
+            options.threads = 0;
+            Scanner::with_options(db, options)
         })
-        .collect();
+        .unwrap_or_else(|e| {
+            eprintln!("Error loading HMMs: {}", crate::subcmd::error_detail(&e));
+            std::process::exit(1);
+        });
     eprintln!("Profiles built");
 
     ServerState::Hmm(HmmDbState {
         path: hmmdb.to_path_buf(),
-        hmms,
-        abc,
-        bg,
-        profiles,
+        scanner: std::sync::Mutex::new(scanner),
+        models,
+        serial_pool: serial_pool(),
     })
 }
 
@@ -423,7 +428,6 @@ fn load_seqdb(seqdb: &PathBuf) -> ServerState {
     logsum::p7_flogsuminit();
 
     let abc = Alphabet::amino();
-    let bg = Bg::new(&abc);
 
     eprintln!("Loading sequence database: {}", seqdb.display());
     let mut sqf = sequence::SeqFile::new(
@@ -454,7 +458,7 @@ fn load_seqdb(seqdb: &PathBuf) -> ServerState {
         cache_id: seqdb_cache_id(seqdb),
         sequences,
         abc,
-        bg,
+        serial_pool: serial_pool(),
     })
 }
 
@@ -685,6 +689,8 @@ fn run_query(
     .map_err(std::io::Error::other)
 }
 
+/// C: scan_thread (hmmer/src/hmmdwrkr.c): the query sequence against the
+/// served models in `db_slice`.
 fn run_hmmdb_sequence_query(
     db: &HmmDbState,
     query_name: &str,
@@ -694,112 +700,55 @@ fn run_hmmdb_sequence_query(
     db_slice: Option<DbSlice>,
     runtime: SearchRuntime<'_>,
 ) -> Result<Vec<SearchHit>, String> {
-    let dsq = db
-        .abc
-        .digitize_checked(seq_text.as_bytes())
+    let mut scanner = db
+        .scanner
+        .lock()
+        .map_err(|_| "HMM database is unavailable".to_string())?;
+    let query = Sequence::from_text(query_name, seq_text.as_bytes(), scanner.alphabet())
         .map_err(|e| e.to_string())?;
-    let l = dsq.len() - 2;
-
-    if l == 0 {
+    if query.n == 0 {
         return Err("empty sequence".to_string());
     }
-
-    if runtime.is_parallel() {
-        use rayon::prelude::*;
-        let partials = runtime.thread_pool.unwrap().install(|| {
-            db.profiles
-                .par_iter()
-                .enumerate()
-                .map(|(i, (gm, om))| {
-                    if !db_index_is_in_slice(i, db_slice) {
-                        return Ok(Vec::new());
-                    }
-                    score_hmmdb_sequence_model(
-                        db, i, gm, om, query_name, query_desc, &dsq, l, options,
-                    )
-                })
-                .collect::<Vec<_>>()
-        });
-        return flatten_search_results(partials);
-    }
-
-    let mut results = Vec::new();
-    for (i, (gm, om)) in db.profiles.iter().enumerate() {
-        if !db_index_is_in_slice(i, db_slice) {
-            continue;
+    let mut query = query;
+    query.desc = query_desc.to_string();
+    scanner
+        .set_pipeline_options(hmmpgmd_pipeline_options(options))
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    let models = match db_slice {
+        Some(slice) => {
+            slice.start.min(db.models)..slice.start.saturating_add(slice.count).min(db.models)
         }
-        results.extend(score_hmmdb_sequence_model(
-            db, i, gm, om, query_name, query_desc, &dsq, l, options,
-        )?);
-    }
-
-    Ok(results)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn score_hmmdb_sequence_model(
-    db: &HmmDbState,
-    index: usize,
-    gm: &Profile,
-    om: &OProfile,
-    query_name: &str,
-    query_desc: &str,
-    dsq: &[u8],
-    l: usize,
-    options: &SearchOptions,
-) -> Result<Vec<SearchHit>, String> {
-    let mut local_bg = db.bg.clone();
-    local_bg.set_length(l);
-    let mut local_gm = gm.clone();
-    let mut local_om = om.clone();
-    let sq = Sequence {
-        name: query_name.to_string(),
-        acc: String::new(),
-        desc: query_desc.to_string(),
-        dsq: dsq.to_vec(),
-        n: l,
-        l,
-        taxid: -1,
+        None => 0..db.models,
     };
-
-    let mut pli = hmmpgmd_pipeline(options, &db.hmms[index])?;
-    pli.new_model(&local_gm);
-    let mut th = TopHits::new();
-    if !pli.run(
-        &mut local_gm,
-        &mut local_om,
-        &local_bg,
-        &db.hmms[index],
-        &sq,
-        &mut th,
-    ) {
-        return Ok(Vec::new());
-    }
-
-    Ok(th
+    let pool = runtime.thread_pool.unwrap_or(&db.serial_pool);
+    let scanner: &mut Scanner = &mut scanner;
+    let shard = pool
+        .install(|| scanner.scan_shard(&query, models))
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    let hmms = scanner.database().hmms();
+    Ok(shard
+        .hits()
         .hits
         .iter()
-        .map(|hit| {
-            SearchHit::from_pipeline_hit(
+        .filter_map(|hit| {
+            let index = usize::try_from(hit.seqidx).ok()?;
+            let hmm = hmms.get(index)?;
+            Some(SearchHit::from_pipeline_hit(
                 hit,
-                db.hmms[index].name.clone(),
-                &db.hmms[index],
+                hmm.name.clone(),
+                hmm,
                 &format!("{:09}", index + 1),
                 query_name,
                 "",
                 query_desc,
-                l,
-            )
+                query.n,
+            ))
         })
         .collect())
 }
 
-fn db_index_is_in_slice(index: usize, db_slice: Option<DbSlice>) -> bool {
-    db_slice
-        .map(|slice| index >= slice.start && index < slice.start.saturating_add(slice.count))
-        .unwrap_or(true)
-}
-
+/// C: search_thread (hmmer/src/hmmdwrkr.c) for a sequence query: the model
+/// from p7_SingleBuilder (BLOSUM62, gap open 0.02, extend 0.4, seed 42).
 fn run_seqdb_sequence_query(
     db: &SeqDbState,
     query_name: &str,
@@ -808,53 +757,21 @@ fn run_seqdb_sequence_query(
     seqdb_ranges: Option<&[DbRange]>,
     runtime: SearchRuntime<'_>,
 ) -> Result<Vec<SearchHit>, String> {
-    let dsq = db
-        .abc
-        .digitize_checked(seq_text.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let l = dsq.len() - 2;
-    if l == 0 {
+    let query =
+        Sequence::from_text(query_name, seq_text.as_bytes(), &db.abc).map_err(|e| e.to_string())?;
+    if query.n == 0 {
         return Err("empty sequence".to_string());
     }
-
-    let hmm = seqmodel::build_single_seq_hmm(query_name, &dsq, l, &db.abc, &db.bg, 0.02, 0.4);
-    let mut model_bg = db.bg.clone();
-    model_bg.set_filter(hmm.m, &hmm.compo);
-
-    let mut gm = Profile::new(hmm.m, &db.abc);
-    profile::profile_config(&hmm, &model_bg, &mut gm, 400, P7_LOCAL);
-    let om = OProfile::convert(&gm);
-
-    if runtime.is_parallel() {
-        use rayon::prelude::*;
-        let partials = runtime.thread_pool.unwrap().install(|| {
-            db.sequences
-                .par_iter()
-                .enumerate()
-                .map(|(target_idx, target)| {
-                    if !db_index_is_in_ranges(target_idx + 1, seqdb_ranges) {
-                        return Ok(Vec::new());
-                    }
-                    score_seqdb_target(db, &hmm, &model_bg, &gm, &om, target, options)
-                })
-                .collect::<Vec<_>>()
-        });
-        return flatten_search_results(partials);
-    }
-
-    let mut results = Vec::new();
-    for (target_idx, target) in db.sequences.iter().enumerate() {
-        if !db_index_is_in_ranges(target_idx + 1, seqdb_ranges) {
-            continue;
-        }
-        results.extend(score_seqdb_target(
-            db, &hmm, &model_bg, &gm, &om, target, options,
-        )?);
-    }
-
-    Ok(results)
+    let builder = SequenceModelBuilder::new(AlphabetType::Amino, &SequenceScoring::protein(), 42)
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    let pool = runtime.thread_pool.unwrap_or(&db.serial_pool);
+    let searcher = pool
+        .install(|| Searcher::for_sequence(&query, &builder, seqdb_search_options(options)))
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    search_seqdb(db, searcher, options, seqdb_ranges, pool)
 }
 
+/// C: search_thread (hmmer/src/hmmdwrkr.c) for an HMM query.
 fn run_seqdb_hmm_query(
     db: &SeqDbState,
     hmm: &Hmm,
@@ -865,77 +782,48 @@ fn run_seqdb_hmm_query(
     if hmm.abc_type != AlphabetType::Amino {
         return Err("Only amino HMM queries can search a protein sequence database".to_string());
     }
-
-    let mut model_bg = db.bg.clone();
-    model_bg.set_filter(hmm.m, &hmm.compo);
-
-    let mut gm = Profile::new(hmm.m, &db.abc);
-    profile::profile_config(hmm, &model_bg, &mut gm, 400, P7_LOCAL);
-    let om = OProfile::convert(&gm);
-
-    if runtime.is_parallel() {
-        use rayon::prelude::*;
-        let partials = runtime.thread_pool.unwrap().install(|| {
-            db.sequences
-                .par_iter()
-                .enumerate()
-                .map(|(target_idx, target)| {
-                    if !db_index_is_in_ranges(target_idx + 1, seqdb_ranges) {
-                        return Ok(Vec::new());
-                    }
-                    score_seqdb_target(db, hmm, &model_bg, &gm, &om, target, options)
-                })
-                .collect::<Vec<_>>()
-        });
-        return flatten_search_results(partials);
-    }
-
-    let mut results = Vec::new();
-    for (target_idx, target) in db.sequences.iter().enumerate() {
-        if !db_index_is_in_ranges(target_idx + 1, seqdb_ranges) {
-            continue;
-        }
-        results.extend(score_seqdb_target(
-            db, hmm, &model_bg, &gm, &om, target, options,
-        )?);
-    }
-
-    Ok(results)
+    let pool = runtime.thread_pool.unwrap_or(&db.serial_pool);
+    let searcher = Searcher::with_options(hmm, seqdb_search_options(options))
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    search_seqdb(db, searcher, options, seqdb_ranges, pool)
 }
 
-fn score_seqdb_target(
-    _db: &SeqDbState,
-    hmm: &Hmm,
-    model_bg: &Bg,
-    gm: &Profile,
-    om: &OProfile,
-    target: &Sequence,
-    options: &SearchOptions,
+/// Search options for one request; searches run in the request's pool.
+fn seqdb_search_options(options: &SearchOptions) -> hmmer_pure_rs::SearchOptions {
+    let mut search = hmmer_pure_rs::SearchOptions::default();
+    search.pipeline = hmmpgmd_pipeline_options(options);
+    search.threads = 0;
+    search
+}
+
+/// The served sequences in `seqdb_ranges` (1-based positions) against the
+/// searcher's model; hits before the master's final thresholds.
+fn search_seqdb(
+    db: &SeqDbState,
+    mut searcher: Searcher,
+    _options: &SearchOptions,
+    seqdb_ranges: Option<&[DbRange]>,
+    pool: &rayon::ThreadPool,
 ) -> Result<Vec<SearchHit>, String> {
-    let mut local_bg = model_bg.clone();
-    let mut local_gm = gm.clone();
-    let mut local_om = om.clone();
-    let mut pli = hmmpgmd_pipeline(options, hmm)?;
-    pli.new_model(&local_gm);
-    local_bg.set_length(target.n);
-
-    let mut th = TopHits::new();
-    if !pli.run(
-        &mut local_gm,
-        &mut local_om,
-        &local_bg,
-        hmm,
-        target,
-        &mut th,
-    ) {
-        return Ok(Vec::new());
-    }
-
-    Ok(th
+    let targets = db
+        .sequences
+        .iter()
+        .enumerate()
+        .map(|(i, sq)| (i as u64 + 1, sq))
+        .filter(|&(index, _)| db_index_is_in_ranges(index as usize, seqdb_ranges));
+    let shard = pool
+        .install(|| searcher.search_shard(targets))
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    let hmm = searcher.hmm();
+    Ok(shard
+        .hits()
         .hits
         .iter()
-        .map(|hit| {
-            SearchHit::from_pipeline_hit(
+        .filter_map(|hit| {
+            let target = db
+                .sequences
+                .get(usize::try_from(hit.seqidx).ok()?.checked_sub(1)?)?;
+            Some(SearchHit::from_pipeline_hit(
                 hit,
                 target.name.clone(),
                 hmm,
@@ -944,19 +832,9 @@ fn score_seqdb_target(
                 &target.acc,
                 &target.desc,
                 target.n,
-            )
+            ))
         })
         .collect())
-}
-
-fn flatten_search_results(
-    partials: Vec<Result<Vec<SearchHit>, String>>,
-) -> Result<Vec<SearchHit>, String> {
-    let mut results = Vec::new();
-    for partial in partials {
-        results.extend(partial?);
-    }
-    Ok(results)
 }
 
 /// The search options of one hmmpgmd request as pipeline options (C: the
@@ -986,17 +864,6 @@ fn hmmpgmd_pipeline_options(options: &SearchOptions) -> PipelineOptions {
     opts
 }
 
-/// A pipeline for one request against `hmm`, with the model's cutoffs loaded
-/// when the request asks for them.
-fn hmmpgmd_pipeline(options: &SearchOptions, hmm: &Hmm) -> Result<Pipeline, String> {
-    let mut pli = Pipeline::from_options(&hmmpgmd_pipeline_options(options), false);
-    if pli.use_bit_cutoffs != BitCutoff::None {
-        pli.new_model_thresholds(&hmm.cutoff)
-            .map_err(|e| crate::subcmd::error_detail(&e))?;
-    }
-    Ok(pli)
-}
-
 fn db_index_is_in_ranges(index: usize, ranges: Option<&[DbRange]>) -> bool {
     ranges
         .map(|ranges| {
@@ -1009,8 +876,8 @@ fn db_index_is_in_ranges(index: usize, ranges: Option<&[DbRange]>) -> bool {
 
 fn searched_counts(state: &ServerState, query: &ClientQuery) -> (u64, u64) {
     match (state, query) {
-        (ServerState::Hmm(db), ClientQuery::Sequence { .. }) => (db.hmms.len() as u64, 1),
-        (ServerState::Hmm(db), ClientQuery::Hmm(_)) => (db.hmms.len() as u64, 0),
+        (ServerState::Hmm(db), ClientQuery::Sequence { .. }) => (db.models as u64, 1),
+        (ServerState::Hmm(db), ClientQuery::Hmm(_)) => (db.models as u64, 0),
         (ServerState::Seq(db), ClientQuery::Sequence { .. })
         | (ServerState::Seq(db), ClientQuery::Hmm(_)) => (1, db.sequences.len() as u64),
     }
@@ -2656,7 +2523,7 @@ fn master_init_body(state: &ServerState) -> Vec<u8> {
             let path = db.path.to_string_lossy();
             write_u32_ne(&mut body, 68, 0);
             write_u32_ne(&mut body, 80, 1);
-            write_u32_ne(&mut body, 84, db.hmms.len().min(u32::MAX as usize) as u32);
+            write_u32_ne(&mut body, 84, db.models.min(u32::MAX as usize) as u32);
             data.extend_from_slice(path.as_bytes());
             data.push(0);
         }

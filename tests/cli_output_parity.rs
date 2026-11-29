@@ -12866,13 +12866,13 @@ fn hmmpgmd_worker_executes_seqdb_search_frame() {
     let (strict_t_code, strict_t_payload) =
         hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " -T 9999");
     let (strict_e_code, strict_e_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " -E 0");
+        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " -E 1e-300");
     let (strict_dom_e_code, strict_dom_e_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --domE 0");
+        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --domE 1e-300");
     let (strict_dom_t_code, strict_dom_t_payload) =
         hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --domT 9999");
     let (strict_inc_e_code, strict_inc_e_payload) =
-        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --incE 0");
+        hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --incE 1e-300");
     let (strict_inc_t_code, strict_inc_t_payload) =
         hmmpgmd_worker_ascii_seqdb_search(&mut stream, &hmm, " --incT 9999");
     let (filter_flags_code, filter_flags_payload) =
