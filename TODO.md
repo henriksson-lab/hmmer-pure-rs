@@ -60,11 +60,11 @@ Resolved 2026-11-29:
   `--dna`/`--rna` alignments build in that alphabet; `--singlemx` one-sequence
   alignments are named after the sequence; option header in C's order.
 
-Open:
+Fixed: hmmbuild `--singlemx` COMPO differed from C in the last printed digit;
+`esl_vec_FNorm`/`DNorm` divide by the sum, the port multiplied by its
+reciprocal.
 
-- **hmmbuild `--singlemx`: COMPO can differ from C in the last printed
-  digit** (one sequence, `-n`: C 3.93347, Rust 3.93348 for one residue).
-  Same in the baseline binary, so not from the refactor.
+Open:
 
 - **hmmbuild reading an unnamed non-Stockholm alignment from stdin** names
   it `alignment`; C (no file name) fails with "Failed to set model name".

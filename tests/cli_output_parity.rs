@@ -14670,3 +14670,51 @@ fn hmmpgmd_master_drops_a_queued_search_when_its_client_hangs_up() {
     assert_eq!(hmmpgmd_search(&master, &globin), expected);
     master.shutdown();
 }
+
+/// esl_vec_FNorm divides by the sum; multiplying by the reciprocal changed the
+/// last printed COMPO digit of this single-sequence model.
+#[test]
+fn hmmbuild_singlemx_compo_matches_c_to_the_last_digit() {
+    let dir = tempfile::tempdir().unwrap();
+    let fasta =
+        std::fs::read_to_string(format!("{}/hmmer/tutorial/globins45.fa", project_root())).unwrap();
+    let record = fasta
+        .split('>')
+        .find(|r| r.starts_with("HBA_PAGLA"))
+        .unwrap();
+    let seq: String = record.lines().skip(1).collect();
+    let msa = dir.path().join("one.sto");
+    std::fs::write(&msa, format!("# STOCKHOLM 1.0\nHBA_PAGLA {seq}\n//\n")).unwrap();
+    let c_hmm = dir.path().join("c.hmm");
+    let r_hmm = dir.path().join("r.hmm");
+    let c = Command::new(format!("{}/hmmer/src/hmmbuild", project_root()))
+        .args([
+            "--amino",
+            "--singlemx",
+            c_hmm.to_str().unwrap(),
+            msa.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(c.status.success());
+    let r = Command::new(hmmer())
+        .args([
+            "build",
+            "--amino",
+            "--singlemx",
+            r_hmm.to_str().unwrap(),
+            msa.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let body = |p: &std::path::Path| -> String {
+        std::fs::read_to_string(p)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("DATE") && !l.starts_with("COM"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&r_hmm), body(&c_hmm));
+}

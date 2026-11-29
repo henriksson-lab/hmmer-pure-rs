@@ -214,7 +214,9 @@ pub fn i_reverse(vec: &[i32], rev: &mut [i32]) {
 pub fn d_norm(vec: &mut [f64]) {
     let sum = d_sum(vec);
     if sum != 0.0 {
-        d_scale(vec, 1.0 / sum);
+        // C divides each element by the sum; multiplying by its reciprocal
+        // rounds differently in the last bit.
+        vec.iter_mut().for_each(|v| *v /= sum);
     } else if !vec.is_empty() {
         d_set(vec, 1.0 / vec.len() as f64);
     }
@@ -227,7 +229,9 @@ pub fn d_norm(vec: &mut [f64]) {
 pub fn f_norm(vec: &mut [f32]) {
     let sum = f_sum(vec);
     if sum != 0.0 {
-        f_scale(vec, 1.0 / sum);
+        // C divides each element by the sum; multiplying by its reciprocal
+        // rounds differently in the last bit.
+        vec.iter_mut().for_each(|v| *v /= sum);
     } else if !vec.is_empty() {
         f_set(vec, 1.0 / vec.len() as f32);
     }
