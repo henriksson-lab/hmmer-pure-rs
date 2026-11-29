@@ -49,7 +49,7 @@ fn sequence_constructor_validates_and_sets_lengths() {
 #[test]
 fn checked_profile_matches_existing_configuration_in_every_mode() {
     let hmm = model();
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap();
     let bg = Bg::new(&abc);
     for (mode, legacy) in [
         (SearchMode::LocalMultihit, P7_LOCAL),
@@ -59,7 +59,7 @@ fn checked_profile_matches_existing_configuration_in_every_mode() {
     ] {
         let checked = Profile::from_hmm(&hmm, &bg, 123, mode).unwrap();
         let mut old = Profile::new(hmm.m, &abc);
-        profile_config(&hmm, &bg, &mut old, 123, legacy);
+        profile_config(&hmm, &bg, &mut old, 123, legacy).unwrap();
         assert_eq!(i32::from(mode), legacy);
         assert_eq!(checked.mode, legacy);
         assert_eq!(checked.l, 123);
@@ -196,18 +196,20 @@ fn convenience_search_matches_manual_pipeline_setup() {
     let mut searcher = Searcher::new(&hmm).unwrap();
     let targets = targets(searcher.alphabet());
     let results = searcher.search(&targets).unwrap();
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap();
     let mut bg = Bg::new(&abc);
     bg.set_filter(hmm.m, &hmm.compo);
     let mut gm = Profile::new(hmm.m, &abc);
-    profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL);
+    profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
     let mut om = OProfile::convert(&gm);
     let mut pipeline = Pipeline::new();
     pipeline.new_model(&gm);
     let mut hits = TopHits::new();
     for target in &targets {
         bg.set_length(target.n);
-        pipeline.run(&mut gm, &mut om, &bg, &hmm, target, &mut hits);
+        pipeline
+            .run(&mut gm, &mut om, &bg, &hmm, target, &mut hits)
+            .unwrap();
     }
     let z = targets.len() as f64;
     hits.sort_by_sortkey();

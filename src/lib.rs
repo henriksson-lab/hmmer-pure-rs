@@ -103,8 +103,7 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 // The library reports failures as `HmmerError`; it must not panic on any input.
-// Remaining legacy sites carry `#[allow(..., reason = "TODO(no-panic): ...")]`
-// and are removed as each module is refactored (REFACTOR_PLAN.md).
+// Only the CLI subcommand modules (`src/subcmd`) may still opt out.
 #![cfg_attr(
     not(test),
     deny(

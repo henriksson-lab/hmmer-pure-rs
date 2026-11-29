@@ -758,7 +758,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         if let (Some(f), Some(path)) = (ali_file.as_mut(), args.ali_outfile.as_ref()) {
             // nhmmer.c:1181-1182: Stockholm (200-column blocks) when textw > 0,
             // Pfam (one unwrapped block) under --notextw.
-            let line = match results.included_alignment() {
+            let line = match results
+                .included_alignment()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_error(e))
+            {
                 Some(msa) => {
                     crate::report::write_tophits_alignment_msa_stockholm(f, &msa, linewidth)
                         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
@@ -1254,7 +1257,7 @@ fn read_query_sequence_hmms(
         );
     }
 
-    let abc = Alphabet::new(abc_type);
+    let abc = Alphabet::new(abc_type).map_err(|e| e.to_string())?;
     let mut sqf = sequence::SeqFile::new(std::io::Cursor::new(bytes), abc.clone());
     if let Some(format) = format {
         sqf = sqf.with_format(format);
@@ -1376,7 +1379,7 @@ fn read_query_msa_hmms(args: &Args) -> Result<Vec<hmmer_pure_rs::Hmm>, String> {
             "Error: Invalid alphabet type in query for nhmmer. Expect DNA or RNA.".to_string(),
         );
     }
-    let abc = Alphabet::new(abc_type);
+    let abc = Alphabet::new(abc_type).map_err(|e| e.to_string())?;
     let bg = nhmmer_query_bg(args, &abc)?;
     // nhmmer.c:887-894 sets the score system whenever a single sequence may
     // need it: --qsingle_seqs, or an MSA of one sequence under --singlemx.
@@ -2258,7 +2261,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_create_candidate_windows() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTACAA";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let mut seq = Sequence::new();
@@ -2434,7 +2437,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_ssv_length_changes_candidate_window_span() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"ACGTTGCAACGATCGTACGAGTCCATGCTAGGATCCGTAACGTTG";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let mut seq = Sequence::new();
@@ -2532,7 +2535,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_use_configured_consensus_match_run() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTACGTACAA";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let mut seq = Sequence::new();
@@ -2603,7 +2606,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_consensus_trie_reaches_late_capped_seed() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let motif = b"CCGTAACGTTAC";
         let text = [b"GG".as_slice(), motif, b"GG".as_slice()].concat();
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
@@ -2662,7 +2665,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_consensus_trie_augments_materialized_seed_hits() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let early_motif = b"CCCCCCCCCCCC";
         let late_motif = b"CCGTAACGTTAC";
         let text = [
@@ -2738,7 +2741,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_consensus_trie_ranks_before_source_cap() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let low_motif = b"AAAAAAAAAAAA";
         let high_motif = b"CCGTAACGTTAC";
         let text = [b"GG".as_slice(), low_motif, b"GG".as_slice(), high_motif].concat();
@@ -2783,7 +2786,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_extension_scores_diagonal_flanks() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTAA";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -2824,7 +2827,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_extension_selects_best_bounded_subdiagonal_like_c() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"ACGT";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -2864,7 +2867,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_window_emission_filters_nonpositive_extended_diagonal() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"ACGT";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -2966,7 +2969,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_windows_merge_close_same_diagonal_runs() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTAC";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -3037,7 +3040,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_use_score_threshold_seed_strings() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let seed_text = b"ACGTACGTACGTACG";
         let text = b"TTACGTACGTACGTACGAA";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
@@ -3101,7 +3104,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_score_trie_reaches_target_pruned_late_model_seed() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let motif = b"CCGTAACGTTACGTA";
         let text = [b"GG".as_slice(), motif, b"GG".as_slice()].concat();
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
@@ -3171,7 +3174,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_score_trie_augments_existing_consensus_windows() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let early_motif = b"ACGTACGTACGT";
         let late_motif = b"CCGTAACGTTACGTA";
         let text = [
@@ -3261,7 +3264,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_score_trie_ranks_starts_before_source_cap() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let weak_motif = b"ACGTACGTACGTACG";
         let strong_motif = b"CCGTAACGTTACGTA";
         let text = [
@@ -3313,7 +3316,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_final_windows_keep_more_than_4096_plausible_seed_windows() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let window_count = NHMMER_FM_WINDOW_LIMIT_REGRESSION_SIZE + 2;
         let text = vec![b'A'; window_count];
         let mut seq = Sequence::new();
@@ -3353,7 +3356,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_consensus_trie_ranks_short_suffix_starts_before_source_cap() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let bg = Bg::new(&abc);
         let early_seed = b"ACGTACGTAC";
         let late_seed = b"CCGTAACGTT";
@@ -3405,7 +3408,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_model_score_reverse_trie_locates_target_supported_seed() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let motif = b"CCGTAACGTTACGTA";
         let text = [b"GG".as_slice(), motif, b"TT".as_slice()].concat();
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
@@ -3479,7 +3482,7 @@ mod tests {
 
     #[test]
     fn nhmmer_score_threshold_seed_strings_include_reverse_model_direction() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let motif = b"CCGTAACGTTACGTA";
         let mut hmm = Hmm::new(motif.len(), AlphabetType::Dna, abc.k);
         hmm.name = "query".to_string();
@@ -3521,7 +3524,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_score_trie_prunes_nonpositive_prefixes_like_c() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let motif = b"ACCGTAACGTTACGT";
         let mut hmm = Hmm::new(motif.len(), AlphabetType::Dna, abc.k);
         hmm.name = "query".to_string();
@@ -3592,7 +3595,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_score_trie_prunes_low_density_unless_consensus_supported() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let motif = b"ACGTAACGTTACGTA";
 
         let mut low_density_hmm = Hmm::new(motif.len(), AlphabetType::Dna, abc.k);
@@ -3712,7 +3715,7 @@ mod tests {
             model_end: 4,
         };
         let seeds = vec![seed_a, seed_b, seed_c];
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let hmm = Hmm::new(4, AlphabetType::Dna, abc.k);
         let bg = Bg::new(&abc);
         let record = NhmmerFmIndexRecord {
@@ -3753,7 +3756,7 @@ mod tests {
         let text = b"ACGTACGT";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let fm = FmIndex::build(&reversed_text);
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let bg = Bg::new(&abc);
         let mut hmm = Hmm::new(8, AlphabetType::Dna, abc.k);
         for node in 1..=hmm.m {
@@ -3811,7 +3814,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_skip_ambiguous_spans() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTACAA";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let mut seq = Sequence::new();
@@ -3857,7 +3860,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_include_block_text_start() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTACAA";
         let block_text = &text[2..];
         let reversed_block_text: Vec<u8> = block_text.iter().rev().copied().collect();
@@ -3914,7 +3917,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_use_block_local_ambiguity_coordinates() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTACAA";
         let block_text = &text[2..];
         let reversed_block_text: Vec<u8> = block_text.iter().rev().copied().collect();
@@ -3961,7 +3964,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_skip_wholly_overlapped_block_prefix() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"ACGTACAA";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let mut seq = Sequence::new();
@@ -4007,7 +4010,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_seed_hits_keep_boundary_spanning_overlap_hits() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TACGTCAA";
         let reversed_text: Vec<u8> = text.iter().rev().copied().collect();
         let mut seq = Sequence::new();
@@ -4063,7 +4066,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_reverse_seed_hits_create_crick_candidate_windows() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"AACCTTAC";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -4119,7 +4122,7 @@ mod tests {
 
     #[test]
     fn nhmmer_raw_c_stream_records_create_seed_indexes() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"TTACGTACAA";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -4180,7 +4183,7 @@ mod tests {
 
     #[test]
     fn nhmmer_raw_c_stream_reverse_record_creates_crick_seed_windows() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = b"AACCTTAC";
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
@@ -4371,7 +4374,7 @@ mod tests {
 
     #[test]
     fn nhmmer_fm_empty_window_list_does_not_fallback_to_full_sequence_scan() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let mut seq = Sequence::new();
         seq.name = "target".to_string();
         seq.dsq = abc.digitize(b"ACGTACGTACGT");
@@ -4393,7 +4396,7 @@ mod tests {
         let mut bg = Bg::new(&abc);
         bg.set_filter(hmm.m, &hmm.compo);
         let mut gm = Profile::new(hmm.m, &abc);
-        profile::profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL);
+        profile::profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
         let om = OProfile::convert(&gm);
         let cfg = LongTargetConfig {
             max_length: 20,
@@ -4415,7 +4418,8 @@ mod tests {
         };
         let counters = LongTargetCounters::default();
 
-        let hits = p7_pipeline_longtarget(&seq, &model, &cfg, false, &counters, Some(&[]), None);
+        let hits =
+            p7_pipeline_longtarget(&seq, &model, &cfg, false, &counters, Some(&[]), None).unwrap();
 
         assert!(
             hits.is_empty(),

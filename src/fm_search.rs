@@ -2337,7 +2337,10 @@ pub(crate) fn fm_seed_model_lod_bits(hmm: &Hmm, bg: &Bg, seed: &NhmmerConsensusS
         return 0.0;
     }
 
-    let abc = Alphabet::new(hmm.abc_type);
+    // Seeds come from a nucleotide model; no alphabet scores nothing.
+    let Ok(abc) = Alphabet::new(hmm.abc_type) else {
+        return 0.0;
+    };
     let mut score = 0.0_f32;
     for (offset, &base) in seed.bases.iter().enumerate() {
         let Some(x) = abc.inmap.get(base as usize).copied() else {
@@ -2819,11 +2822,14 @@ pub(crate) fn nhmmer_fm_lod_tables(
     Vec<Vec<f32>>,
     Vec<Option<usize>>,
 )> {
-    if !matches!(hmm.abc_type, AlphabetType::Dna | AlphabetType::Rna) || hmm.m == 0 {
+    if hmm.m == 0 {
         return None;
     }
-
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = match hmm.abc_type {
+        AlphabetType::Dna => Alphabet::dna(),
+        AlphabetType::Rna => Alphabet::rna(),
+        _ => return None,
+    };
     let max_depth = hmm.m.min(config.max_depth);
     if max_depth == 0 {
         return None;
@@ -3444,7 +3450,8 @@ pub(crate) fn nhmmer_consensus_bytes(hmm: &Hmm) -> Vec<u8> {
         }
     }
 
-    let abc = Alphabet::new(hmm.abc_type);
+    // Without a known alphabet, read the most probable residue as DNA.
+    let abc = Alphabet::new(hmm.abc_type).unwrap_or_else(|_| Alphabet::dna());
     (1..=hmm.m)
         .map(|node| {
             let best = hmm.mat[node]

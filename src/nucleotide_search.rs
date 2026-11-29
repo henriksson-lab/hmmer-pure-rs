@@ -348,7 +348,7 @@ impl NucleotideSearcher {
 
         crate::util::simd_env::init();
 
-        let alphabet = Alphabet::new(hmm.abc_type);
+        let alphabet = Alphabet::new(hmm.abc_type)?;
         let mut background = match &options.background {
             Some(bg) => {
                 if bg.f.len() < alphabet.k {
@@ -371,7 +371,7 @@ impl NucleotideSearcher {
         // Same setup order as nhmmer.c: profiles come from the model as read,
         // then the search copy gets its window length.
         let mut profile = Profile::new(hmm.m, &alphabet);
-        profile::profile_config(hmm, &background, &mut profile, 400, P7_LOCAL);
+        profile::profile_config(hmm, &background, &mut profile, 400, P7_LOCAL)?;
         let optimized = OProfile::convert(&profile);
 
         let max_length = nhmmer_max_length(hmm, options.window_length, options.window_beta);
@@ -690,7 +690,7 @@ impl NucleotideSearcher {
             hits.extend(fwd);
         }
         if self.options.strands.reverse() {
-            self.alphabet.revcomp(&mut window.dsq, window.n);
+            self.alphabet.revcomp(&mut window.dsq, window.n)?;
             let mut rev = search_sequence(&window, &model, cfg, true, &counters, None, None)
                 .map_err(HmmerError::General)?;
             // Back to the window's forward coordinates, then the sequence's;
@@ -1050,7 +1050,7 @@ impl NucleotideSearchResults {
             &self.query.name,
             &self.hits,
             &self.profile,
-            &Alphabet::new(self.query.abc_type),
+            &Alphabet::new(self.query.abc_type).map_err(io::Error::other)?,
         )
     }
 
@@ -1059,22 +1059,26 @@ impl NucleotideSearchResults {
     /// The alignment of every included hit to the model, as `nhmmer -A`
     /// saves it (consensus columns no hit uses are dropped; author
     /// `nhmmer (HMMER 3.4)`), or `None` when no hit is included. Write it
-    /// with [`crate::msa::write_msa`].
-    pub fn included_alignment(&self) -> Option<Msa> {
-        let abc = Alphabet::new(self.query.abc_type);
+    /// with [`crate::msa::write_msa`]. Returns an error if the query
+    /// alphabet is unknown.
+    pub fn included_alignment(&self) -> HmmerResult<Option<Msa>> {
+        let abc = Alphabet::new(self.query.abc_type)?;
         // p7_DEFAULT (nhmmer.c): unused consensus columns are dropped.
-        let mut msa = crate::tophits::included_alignment(
+        let Some(mut msa) = crate::tophits::included_alignment(
             &self.hits,
             &abc,
             self.query.m,
             None,
             false,
             &self.query.name,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         msa.acc = self.query.acc.clone();
         msa.desc = self.query.desc.clone();
         msa.author = Some("nhmmer (HMMER 3.4)".to_string());
-        Some(msa)
+        Ok(Some(msa))
     }
 }
 

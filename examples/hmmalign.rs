@@ -33,7 +33,7 @@ fn main() -> HmmerResult<()> {
         .ok_or_else(|| HmmerError::InvalidArg(format!("unknown format {format_name}")))?;
 
     let hmm = hmmfile::read_first_hmm_file_auto(Path::new(hmm_path))?;
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap();
     let mut file = open_seq_file(Path::new(seq_path), &abc)?;
     let (mut sq, mut sequences) = (Sequence::new(), Vec::new());
     while file.read(&mut sq)? {

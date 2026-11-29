@@ -45,7 +45,7 @@ fn outputs(results: &NucleotideSearchResults) -> [String; 5] {
     results.write_tblout(&mut out[1], true).unwrap();
     results.write_dfamtblout(&mut out[2]).unwrap();
     results.write_aliscoresout(&mut out[3]).unwrap();
-    if let Some(msa) = results.included_alignment() {
+    if let Some(msa) = results.included_alignment().unwrap() {
         write_msa(&mut out[4], &msa, MsaFormat::Stockholm, false).unwrap();
     }
     out.map(|b| String::from_utf8(b).unwrap())

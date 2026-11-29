@@ -774,7 +774,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             // C phmmer.c:620-638: build the included-domain MSA (named after the
             // model/query, with the query's acc/desc when present), write it,
             // then echo the confirmation line carrying the MSA's nseq.
-            let line = match results.included_alignment() {
+            let line = match results
+                .included_alignment()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_error(e))
+            {
                 Some(msa) => {
                     crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)
                         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));

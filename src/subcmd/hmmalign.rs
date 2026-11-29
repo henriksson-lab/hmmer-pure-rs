@@ -134,7 +134,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     }
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
 
     let mut sequences = Vec::new();
     let mut sqf = open_seq_file_maybe_stdin(&args.seqfile, &abc, informat).unwrap_or_else(|e| {

@@ -38,7 +38,7 @@ fn written(msa: &msa::Msa, format: MsaFormat) -> String {
 fn targets(hmm: &hmmer_pure_rs::Hmm) -> Vec<Sequence> {
     read_seqs(
         &root().join("hmmer/tutorial/globins45.fa"),
-        &hmmer_pure_rs::Alphabet::new(hmm.abc_type),
+        &hmmer_pure_rs::Alphabet::new(hmm.abc_type).unwrap(),
     )
 }
 

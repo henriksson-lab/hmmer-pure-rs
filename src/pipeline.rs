@@ -2,6 +2,7 @@
 
 use crate::bg::Bg;
 use crate::dp::gmx::Gmx;
+use crate::errors::HmmerResult;
 use crate::profile::*;
 use crate::sequence::Sequence;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -515,7 +516,7 @@ impl Pipeline {
             ))]
             msv_dp: Vec::new(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            fwd_pmx: crate::simd::probmx::ProbMx::new(0),
+            fwd_pmx: crate::simd::probmx::ProbMx::empty(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             domain_scratch: crate::domaindef::DomainSimdScratch::new(),
         }
@@ -807,7 +808,7 @@ impl Pipeline {
         hmm: &crate::hmm::Hmm,
         sq: &Sequence,
         th: &mut TopHits,
-    ) -> bool {
+    ) -> HmmerResult<bool> {
         let mut gm = gm.clone();
         let mut om = om.clone();
         self.run(&mut gm, &mut om, bg, hmm, sq, th)
@@ -833,10 +834,8 @@ impl Pipeline {
     /// target, a filtered target, or a comparison that did not produce a
     /// stored hit. Final reporting/inclusion flags and counts can be
     /// applied with [`TopHits::threshold`].
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
+    /// Returns an error only if a DP matrix for this target cannot be sized
+    /// (size overflow) or the model alphabet is unknown.
     pub fn run(
         &mut self,
         gm: &mut Profile,
@@ -845,10 +844,10 @@ impl Pipeline {
         hmm: &crate::hmm::Hmm,
         sq: &Sequence,
         th: &mut TopHits,
-    ) -> bool {
+    ) -> HmmerResult<bool> {
         let l = sq.n;
         if l == 0 {
-            return false;
+            return Ok(false);
         }
 
         self.n_targets += 1;
@@ -916,7 +915,7 @@ impl Pipeline {
                         true,
                         false,
                     );
-                    return false;
+                    return Ok(false);
                 }
                 filter_p = msv_pval;
             }
@@ -951,7 +950,7 @@ impl Pipeline {
                         true,
                         false,
                     );
-                    return false;
+                    return Ok(false);
                 }
                 filter_p = bias_pval;
             }
@@ -1024,7 +1023,7 @@ impl Pipeline {
                             vit_ran,
                             false,
                         );
-                        return false;
+                        return Ok(false);
                     }
                 }
             }
@@ -1073,7 +1072,7 @@ impl Pipeline {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             if crate::simd::sse::available() {
-                self.fwd_pmx.resize_parser(l);
+                self.fwd_pmx.resize_parser(l)?;
                 fwd_sc = unsafe {
                     crate::simd::fwd_filter::forward_parser_pmx(&sq.dsq, l, om, &mut self.fwd_pmx)
                 };
@@ -1091,7 +1090,7 @@ impl Pipeline {
 
         let fwd_pval = forward_pvalue(fwd_sc, filtersc, &self.evparam);
         if !self.do_max && fwd_pval > self.f3 {
-            return false;
+            return Ok(false);
         }
         self.n_past_fwd += 1;
 
@@ -1117,7 +1116,7 @@ impl Pipeline {
                 self.do_alignment_display,
                 self.long_target,
                 self.do_null2,
-            );
+            )?;
         #[cfg(not(feature = "tracehash"))]
         let _ = seq_correction_sum;
         if self.long_target {
@@ -1131,7 +1130,7 @@ impl Pipeline {
             });
         }
         if domains.is_empty() {
-            return false;
+            return Ok(false);
         }
 
         // Sequence-level scoring
@@ -1270,11 +1269,14 @@ impl Pipeline {
         // Mirrors C p7_pipeline.c:1462 `hit->sum_score = hit->score = dom_score`.
         let mut long_target_best_domain_idx = None;
         let (hit_score, hit_pre_score, hit_bias, hit_lnp, hit_pre_lnp) = if self.long_target {
-            let (best_idx, best) = domains
+            // `domains` is non-empty here (checked above).
+            let Some((best_idx, best)) = domains
                 .iter()
                 .enumerate()
                 .min_by(|a, b| a.1.lnp.total_cmp(&b.1.lnp))
-                .expect("long_target hit must have at least one domain");
+            else {
+                return Ok(false);
+            };
             long_target_best_domain_idx = Some(best_idx);
             let best_bitscore = best.bitscore;
             // dom.dombias is already in bits (see domaindef.rs). C does not clamp
@@ -1300,7 +1302,7 @@ impl Pipeline {
         let apply_early_storage_gate =
             !(self.long_target && self.use_bit_cutoffs == BitCutoff::None);
         if apply_early_storage_gate && !self.target_reportable(hit_score, hit_lnp) {
-            return false;
+            return Ok(false);
         }
 
         let hit = th.create_next_hit();
@@ -1371,7 +1373,7 @@ impl Pipeline {
             }
         }
 
-        true
+        Ok(true)
     }
 }
 
@@ -1463,10 +1465,10 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let mut bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
-        profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL);
+        profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
         let mut om = OProfile::convert(&gm);
 
         let mut pli = Pipeline::new();
@@ -1488,7 +1490,7 @@ mod tests {
 
         // For this short perfectly-matching sequence, use --max to bypass filters
         pli.do_max = true;
-        let hit = pli.run(&mut gm, &mut om, &bg, &hmm, &sq, &mut th);
+        let hit = pli.run(&mut gm, &mut om, &bg, &hmm, &sq, &mut th).unwrap();
         assert!(hit, "Pipeline should find a hit for matching sequence");
         assert_eq!(th.hits.len(), 1);
         assert!(th.hits[0].score > 0.0);

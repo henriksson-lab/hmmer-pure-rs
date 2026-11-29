@@ -1451,11 +1451,11 @@ mod tests {
     }
 
     fn oprofile_for_press(hmm: &Hmm) -> OProfile {
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let mut bg = Bg::new(&abc);
         bg.set_length(400);
         let mut gm = Profile::new(hmm.m, &abc);
-        profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
+        profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
         OProfile::convert(&gm)
     }
 

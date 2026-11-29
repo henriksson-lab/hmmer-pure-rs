@@ -168,7 +168,7 @@ impl ModelBuilder {
         if alphabet == AlphabetType::Unknown {
             return Err(HmmerError::Alphabet("alphabet is unknown".into()));
         }
-        let abc = Alphabet::new(alphabet);
+        let abc = Alphabet::new(alphabet)?;
         let bg = match &options.background {
             Some(bg) if bg.f.len() != abc.k => {
                 return Err(HmmerError::Alphabet(
@@ -365,7 +365,7 @@ impl ModelBuilder {
         let fragthresh = self.options.fragment_threshold;
         let model_mask =
             builder::model_mask_from_msa(msa, abc, self.symfrac(), fragthresh, hand, weighting);
-        let (rf, aseq) = builder::tracealigned_post_msa_rows(msa, abc, &model_mask, fragthresh);
+        let (rf, aseq) = builder::tracealigned_post_msa_rows(msa, abc, &model_mask, fragthresh)?;
         let wgt = match weighting {
             RelativeWeighting::None => None,
             RelativeWeighting::PositionBased => Some(builder::pb_weights(msa, abc, !hand)),

@@ -82,7 +82,7 @@ impl Scanner {
                 "pressed HMM database contains no models".into(),
             ));
         };
-        let alphabet = Alphabet::new(first.abc_type);
+        let alphabet = Alphabet::new(first.abc_type)?;
         let pipeline = scan_pipeline(&db, &options.pipeline)?;
         let background = Bg::new(&alphabet);
         let profiles = db
@@ -90,10 +90,10 @@ impl Scanner {
             .iter()
             .map(|hmm| {
                 let mut gm = Profile::new(hmm.m, &alphabet);
-                profile::profile_config(hmm, &background, &mut gm, 100, P7_LOCAL);
-                gm
+                profile::profile_config(hmm, &background, &mut gm, 100, P7_LOCAL)?;
+                Ok(gm)
             })
-            .collect();
+            .collect::<HmmerResult<_>>()?;
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
@@ -154,9 +154,9 @@ impl Scanner {
         &mut self,
         query: &Sequence,
         models: std::ops::Range<usize>,
-    ) -> (TopHits, [u64; 4]) {
+    ) -> HmmerResult<(TopHits, [u64; 4])> {
         crate::util::simd_env::init();
-        let scored: Vec<(Option<Hit>, [u64; 4])> = if self.options.threads == 1 {
+        let scored: HmmerResult<Vec<(Option<Hit>, [u64; 4])>> = if self.options.threads == 1 {
             let (hmms, oprofiles) = self.db.parts_mut();
             hmms.iter()
                 .zip(oprofiles.iter_mut())
@@ -193,7 +193,7 @@ impl Scanner {
         };
         let mut th = TopHits::new();
         let mut past = [0u64; 4];
-        th.hits = scored
+        th.hits = scored?
             .into_iter()
             .filter_map(|(hit, counts)| {
                 for (total, n) in past.iter_mut().zip(counts) {
@@ -202,7 +202,7 @@ impl Scanner {
                 hit
             })
             .collect();
-        (th, past)
+        Ok((th, past))
     }
 
     /// C: none (Rust-only); what each hmmpgmd worker computes for its share
@@ -232,7 +232,7 @@ impl Scanner {
             .map(|h| h.m as u64)
             .sum();
         let count = models.len() as u64;
-        let (hits, past) = self.score_models(query, models);
+        let (hits, past) = self.score_models(query, models)?;
         Ok(crate::search::ShardHits::new(
             hits,
             ScanStats {
@@ -254,7 +254,7 @@ impl Scanner {
     /// C: the per-query body of `serial_master` (hmmer/src/hmmscan.c).
     pub fn scan(&mut self, query: &Sequence) -> HmmerResult<ScanResults> {
         crate::search::validate_target(query, &self.alphabet)?;
-        let (mut th, past) = self.score_models(query, 0..self.db.len());
+        let (mut th, past) = self.score_models(query, 0..self.db.len())?;
         let pipeline = self.pipeline.worker();
         let z = match pipeline.z_setby {
             ZSetBy::Option => pipeline.z,
@@ -335,7 +335,7 @@ fn score_model(
     sq: &Sequence,
     base_pli: &Pipeline,
     model_idx: usize,
-) -> (Option<Hit>, [u64; 4]) {
+) -> HmmerResult<(Option<Hit>, [u64; 4])> {
     let mut local_bg = bg.clone();
     local_bg.set_filter(hmm.m, &hmm.compo);
     local_bg.set_length(sq.n);
@@ -343,12 +343,12 @@ fn score_model(
     let mut pli = base_pli.worker();
     pli.new_model(gm);
     if pli.use_bit_cutoffs != BitCutoff::None && pli.new_model_thresholds(&hmm.cutoff).is_err() {
-        return (None, [0; 4]);
+        return Ok((None, [0; 4]));
     }
     pli.n_targets = model_idx as u64;
 
     let mut th = TopHits::new();
-    let hit = if pli.run(gm, om, &local_bg, hmm, sq, &mut th) {
+    let hit = if pli.run(gm, om, &local_bg, hmm, sq, &mut th)? {
         th.hits.into_iter().next().map(|mut hit| {
             hit.name = hmm.name.clone();
             hit.acc = hmm.acc.clone().unwrap_or_default();
@@ -360,7 +360,7 @@ fn score_model(
     } else {
         None
     };
-    (
+    Ok((
         hit,
         [
             pli.n_past_msv,
@@ -368,7 +368,7 @@ fn score_model(
             pli.n_past_vit,
             pli.n_past_fwd,
         ],
-    )
+    ))
 }
 
 /// Counts for one scan; filter counts are models passing each stage.
@@ -861,7 +861,7 @@ impl NucleotideScanner {
         bg.set_filter(hmm.m, &hmm.compo);
         bg.set_length(sq.n);
         let mut gm = Profile::new(hmm.m, abc);
-        profile::profile_config(hmm, &bg, &mut gm, sq.n as i32, P7_LOCAL);
+        profile::profile_config(hmm, &bg, &mut gm, sq.n as i32, P7_LOCAL)?;
         let Some(om) = self.db.profiles().get(idx) else {
             return Err(HmmerError::Internal("model without a profile".into()));
         };
@@ -893,7 +893,7 @@ impl NucleotideScanner {
         let mut hits = Vec::new();
         if strands != crate::Strands::Forward {
             let mut rc = sq.clone();
-            abc.revcomp(&mut rc.dsq, rc.n);
+            abc.revcomp(&mut rc.dsq, rc.n)?;
             rc.taxid = -1;
             let mut rc_hits = search_sequence(&rc, &model, &cfg, true, &counters, None, None)
                 .map_err(HmmerError::General)?;

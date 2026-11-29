@@ -122,14 +122,20 @@ impl ScoreMatrix {
                     .iter()
                     .position(|n| *n == name)
                     .ok_or_else(|| ScoreMatrixError::NotFound(name.to_string()))?;
-                (&aa_preloads()[which], AA_PRELOAD_OUTORDER)
+                (
+                    &builtin_preloads(aa_preloads())?[which],
+                    AA_PRELOAD_OUTORDER,
+                )
             }
             AlphabetType::Dna | AlphabetType::Rna => {
                 let which = NT_PRELOAD_NAMES
                     .iter()
                     .position(|n| *n == name)
                     .ok_or_else(|| ScoreMatrixError::NotFound(name.to_string()))?;
-                (&nt_preloads()[which], NT_PRELOAD_OUTORDER)
+                (
+                    &builtin_preloads(nt_preloads())?[which],
+                    NT_PRELOAD_OUTORDER,
+                )
             }
             // C: "no DNA matrices are built in yet!" — eslENOTFOUND for any
             // other alphabet type (esl_scorematrix.c:856).
@@ -291,23 +297,15 @@ impl ScoreMatrix {
     }
 
     /// BLOSUM62 over the amino alphabet.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn blosum62() -> Self {
-        let abc = Alphabet::new(AlphabetType::Amino);
-        ScoreMatrix::builtin_for_alphabet("BLOSUM62", &abc).expect("BLOSUM62 is a built-in")
+    pub fn blosum62() -> Result<Self, ScoreMatrixError> {
+        let abc = Alphabet::amino();
+        ScoreMatrix::builtin_for_alphabet("BLOSUM62", &abc)
     }
 
     /// DNA1 over the DNA alphabet.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn dna1() -> Self {
-        let abc = Alphabet::new(AlphabetType::Dna);
-        ScoreMatrix::builtin_for_alphabet("DNA1", &abc).expect("DNA1 is a built-in")
+    pub fn dna1() -> Result<Self, ScoreMatrixError> {
+        let abc = Alphabet::dna();
+        ScoreMatrix::builtin_for_alphabet("DNA1", &abc)
     }
 
     /// `S->name`, or the empty string if unset.
@@ -551,32 +549,36 @@ fn matrix_line_tokens(line: &str) -> Option<Vec<String>> {
     (!line.is_empty()).then(|| line.split_whitespace().map(str::to_string).collect())
 }
 
-#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
-fn aa_preloads() -> &'static Vec<Vec<Vec<i32>>> {
-    static TABLES: OnceLock<Vec<Vec<Vec<i32>>>> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        AA_PRELOAD_NAMES
-            .iter()
-            .map(|name| {
-                parse_builtin_matrix(name, ESL_AADIM)
-                    .unwrap_or_else(|| panic!("bundled Easel source is missing preload {name}"))
-            })
-            .collect()
+/// Preload tables parsed from the bundled Easel source: `Ok(tables)`, or
+/// `Err(name)` of the first table that could not be parsed.
+type PreloadTables = Result<Vec<Vec<Vec<i32>>>, &'static str>;
+
+/// Unwrap parsed preload tables, reporting a missing table as an internal
+/// error (the bundled source is fixed at build time).
+fn builtin_preloads(tables: &PreloadTables) -> Result<&Vec<Vec<Vec<i32>>>, ScoreMatrixError> {
+    tables.as_ref().map_err(|name| {
+        ScoreMatrixError::Invalid(format!(
+            "internal error: bundled Easel source is missing preload {name}"
+        ))
     })
 }
 
-#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
-fn nt_preloads() -> &'static Vec<Vec<Vec<i32>>> {
-    static TABLES: OnceLock<Vec<Vec<Vec<i32>>>> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        NT_PRELOAD_NAMES
-            .iter()
-            .map(|name| {
-                parse_builtin_matrix(name, ESL_NTDIM)
-                    .unwrap_or_else(|| panic!("bundled Easel source is missing preload {name}"))
-            })
-            .collect()
-    })
+/// Parse every named preload of dimension `dim`.
+fn parse_preloads(names: &[&'static str], dim: usize) -> PreloadTables {
+    names
+        .iter()
+        .map(|&name| parse_builtin_matrix(name, dim).ok_or(name))
+        .collect()
+}
+
+fn aa_preloads() -> &'static PreloadTables {
+    static TABLES: OnceLock<PreloadTables> = OnceLock::new();
+    TABLES.get_or_init(|| parse_preloads(AA_PRELOAD_NAMES, ESL_AADIM))
+}
+
+fn nt_preloads() -> &'static PreloadTables {
+    static TABLES: OnceLock<PreloadTables> = OnceLock::new();
+    TABLES.get_or_init(|| parse_preloads(NT_PRELOAD_NAMES, ESL_NTDIM))
 }
 
 /// Scrape one `dim x dim` preload table out of the vendored Easel source.
@@ -676,7 +678,7 @@ mod tests {
     /// matching C driver; every value below is required to match C bit-for-bit,
     /// not approximately.
     fn conditionals(abc_type: AlphabetType, mxname: &str) -> (f64, Vec<Vec<f64>>, ScoreMatrix) {
-        let abc = Alphabet::new(abc_type);
+        let abc = Alphabet::new(abc_type).unwrap();
         let bg = Bg::new(&abc);
         let mut s = ScoreMatrix::create(&abc);
         s.set(mxname, &abc).expect("built-in should exist");
@@ -765,7 +767,7 @@ mod tests {
 
     #[test]
     fn unknown_builtin_is_not_found() {
-        let abc = Alphabet::new(AlphabetType::Amino);
+        let abc = Alphabet::amino();
         let mut s = ScoreMatrix::create(&abc);
         assert!(matches!(
             s.set("NOSUCHMATRIX", &abc),
@@ -777,7 +779,7 @@ mod tests {
             Err(ScoreMatrixError::NotFound(_))
         ));
         // ...and BLOSUM62 is not available for DNA.
-        let dna = Alphabet::new(AlphabetType::Dna);
+        let dna = Alphabet::dna();
         let mut s = ScoreMatrix::create(&dna);
         assert!(matches!(
             s.set("BLOSUM62", &dna),
@@ -789,7 +791,7 @@ mod tests {
     /// matrix-file form and reading it back must reproduce those scores.
     #[test]
     fn read_parses_labelled_matrix_file() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = "# a comment\n\
                     \x20  A   C   G   T\n\
                     A  41 -32 -26 -26\n\
@@ -808,7 +810,7 @@ mod tests {
 
     #[test]
     fn read_rejects_missing_canonical_column() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let text = "  A   C   G\nA 1 0 0\nC 0 1 0\nG 0 0 1\n";
         let err = ScoreMatrix::read(text, None, &abc).unwrap_err();
         assert!(

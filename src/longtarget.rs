@@ -185,7 +185,7 @@ pub(crate) fn search_sequence(
     ensure_nhmmer_longtarget_accel_available()?;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        return Ok(p7_pipeline_longtarget(
+        return p7_pipeline_longtarget(
             sq,
             model,
             cfg,
@@ -193,7 +193,8 @@ pub(crate) fn search_sequence(
             counters,
             initial_windows,
             fm_context,
-        ));
+        )
+        .map_err(|e| e.to_string());
     }
     #[allow(unreachable_code)]
     Err(nhmmer_longtarget_unsupported_message())
@@ -301,7 +302,7 @@ pub(crate) fn p7_pipeline_longtarget(
     counters: &LongTargetCounters,
     initial_windows: Option<&[NhmmerCandidateWindow]>,
     fm_context: Option<NhmmerSearchFmContext<'_>>,
-) -> Vec<crate::tophits::Hit> {
+) -> crate::errors::HmmerResult<Vec<crate::tophits::Hit>> {
     use crate::simd::ssv_longtarget;
 
     // Unpack into the names the body uses (kept close to the C variables).
@@ -365,7 +366,7 @@ pub(crate) fn p7_pipeline_longtarget(
     // single full-sequence window and skipped the stages, which both lost C's
     // multi-window hits and left pos_past_msv/bias/vit at 0.)
     if windows.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Extend and merge overlapping windows. C uses pct_overlap = 0 for the
@@ -710,7 +711,7 @@ pub(crate) fn p7_pipeline_longtarget(
         // (matching C p7_pipeline.c:1614). Just aggregate them.
         windows = vit_windows;
         if windows.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
     }
 
@@ -798,7 +799,7 @@ pub(crate) fn p7_pipeline_longtarget(
         // per window so we don't emit one Hit for every SSV candidate.
 
         let mut lth = TopHits::new();
-        let ran = lpli.run(&mut lgm, &mut lom, &lb, hmm, &win_sq, &mut lth);
+        let ran = lpli.run(&mut lgm, &mut lom, &lb, hmm, &win_sq, &mut lth)?;
         // msv/bias/vit counters already updated upstream. fwd_counter
         // += win_len - fwd_overlap (C p7_pipeline.c:1335). On F3 pass, carry
         // overlap with NEXT window; on F3 fail, reset fwd_overlap to 0.
@@ -843,7 +844,7 @@ pub(crate) fn p7_pipeline_longtarget(
         }
     }
 
-    all_hits
+    Ok(all_hits)
 }
 
 pub(crate) fn longtarget_domain_hit(

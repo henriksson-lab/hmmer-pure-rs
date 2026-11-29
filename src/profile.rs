@@ -185,7 +185,7 @@ impl Profile {
         if hmm.abc_type == crate::alphabet::AlphabetType::Unknown {
             return Err(HmmerError::InvalidArg("model alphabet is unknown".into()));
         }
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type)?;
         if hmm.abc_k != abc.k || bg.abc_type != abc.abc_type || bg.k != abc.k {
             return Err(HmmerError::InvalidArg(
                 "model and background alphabets must match".into(),
@@ -223,7 +223,7 @@ impl Profile {
             ));
         }
         let mut profile = Self::new(hmm.m, &abc);
-        profile_config(hmm, bg, &mut profile, length, mode.into());
+        profile_config(hmm, bg, &mut profile, length, mode.into())?;
         Ok(profile)
     }
 
@@ -433,13 +433,16 @@ fn f_expect_sc_vec(abc: &Alphabet, sc: &mut [f32], p: &[f32]) {
 /// background length separately with [`Bg::set_length`]; this function does
 /// not change `bg` or an already converted optimized profile.
 ///
+/// Returns [`HmmerError::Alphabet`], leaving `gm` unchanged, if the HMM's
+/// alphabet type is unknown.
+///
 /// # Panics
 ///
 /// Panics if the output score buffers are too small or the HMM has no nodes.
 /// Alphabet compatibility and valid mode/length values are caller prerequisites
 /// and are not checked.
-pub fn profile_config(hmm: &Hmm, bg: &Bg, gm: &mut Profile, l: i32, mode: i32) {
-    let abc = Alphabet::new(hmm.abc_type);
+pub fn profile_config(hmm: &Hmm, bg: &Bg, gm: &mut Profile, l: i32, mode: i32) -> HmmerResult<()> {
+    let abc = Alphabet::new(hmm.abc_type)?;
 
     gm.m = hmm.m;
     gm.max_length = hmm.max_length;
@@ -555,6 +558,7 @@ pub fn profile_config(hmm: &Hmm, bg: &Bg, gm: &mut Profile, l: i32, mode: i32) {
     // Configure length model
     gm.l = 0;
     reconfig_length(gm, l);
+    Ok(())
 }
 
 /// Reset the target-length component of a configured profile to mean `L`
@@ -638,11 +642,11 @@ mod tests {
     #[test]
     fn test_profile_config_basic() {
         let hmm = load_test_hmm();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
 
-        profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL);
+        profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
 
         assert_eq!(gm.m, 20);
         assert_eq!(gm.mode, P7_LOCAL);

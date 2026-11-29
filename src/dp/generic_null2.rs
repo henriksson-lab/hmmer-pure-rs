@@ -194,10 +194,10 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
         let mut gm = crate::profile::Profile::new(hmm.m, &abc);
-        profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL);
+        profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
         reconfig_unihit(&mut gm, 20);
 
         let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWY");
@@ -235,10 +235,10 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
         let mut gm = crate::profile::Profile::new(hmm.m, &abc);
-        profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL);
+        profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
         reconfig_unihit(&mut gm, 20);
 
         let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWY");
@@ -258,10 +258,10 @@ mod tests {
         use crate::simd::oprofile::{OProfile, P7O_C, P7O_J, P7O_LOOP, P7O_N};
         use crate::simd::probmx::{p_null2_from_pmx, ProbMx};
         let om = OProfile::convert(&gm);
-        let mut fwd_pmx = ProbMx::new_full(gm.m, l);
+        let mut fwd_pmx = ProbMx::new_full(gm.m, l).unwrap();
         let fwd_sc =
             unsafe { crate::simd::fwd_filter::forward_parser_pmx(&dsq, l, &om, &mut fwd_pmx) };
-        let mut bck_pmx = ProbMx::new_full(gm.m, l);
+        let mut bck_pmx = ProbMx::new_full(gm.m, l).unwrap();
         unsafe {
             crate::simd::bck_filter::backward_parser_pmx(&dsq, l, &om, fwd_sc, &mut bck_pmx);
         };

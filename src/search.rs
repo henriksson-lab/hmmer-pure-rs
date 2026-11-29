@@ -240,7 +240,7 @@ impl Searcher {
         if hmm.abc_type == AlphabetType::Unknown {
             return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
         }
-        let alphabet = Alphabet::new(hmm.abc_type);
+        let alphabet = Alphabet::new(hmm.abc_type)?;
         let mut background = Bg::new(&alphabet);
         let profile = Profile::from_hmm(&hmm, &background, 0, SearchMode::LocalMultihit)?;
         let composition = if hmm.compo[..alphabet.k].iter().all(|v| *v == COMPO_UNSET) {
@@ -373,7 +373,7 @@ impl Searcher {
             batch.push((index, target));
         }
         let template = self.pipeline.worker();
-        let scored = self.score_batch(&template, &batch);
+        let scored = self.score_batch(&template, &batch)?;
         let mut hits = TopHits::new();
         let mut past = [0u64; 4];
         for (h, counts) in scored {
@@ -404,7 +404,7 @@ impl Searcher {
         &self,
         template: &Pipeline,
         batch: &[(u64, &Sequence)],
-    ) -> Vec<(Vec<Hit>, [u64; 4])> {
+    ) -> HmmerResult<Vec<(Vec<Hit>, [u64; 4])>> {
         let init = || {
             crate::util::simd_env::init();
             (
@@ -420,11 +420,11 @@ impl Searcher {
             pli.reset_counts();
             bg.set_length(sq.n);
             let mut th = TopHits::new();
-            pli.run(gm, om, bg, &self.hmm, sq, &mut th);
+            pli.run(gm, om, bg, &self.hmm, sq, &mut th)?;
             for hit in &mut th.hits {
                 hit.seqidx = index as i64;
             }
-            (
+            Ok((
                 th.hits,
                 [
                     pli.n_past_msv,
@@ -432,14 +432,15 @@ impl Searcher {
                     pli.n_past_vit,
                     pli.n_past_fwd,
                 ],
-            )
+            ))
         };
         if self.options.threads == 1 {
             let mut state = init();
             return batch.iter().map(|item| run(&mut state, item)).collect();
         }
-        let score =
-            || -> Vec<(Vec<Hit>, [u64; 4])> { batch.par_iter().map_init(init, run).collect() };
+        let score = || -> HmmerResult<Vec<(Vec<Hit>, [u64; 4])>> {
+            batch.par_iter().map_init(init, run).collect()
+        };
         match &self.pool {
             Some(pool) => pool.install(score),
             None => score(),
@@ -548,26 +549,26 @@ impl SearchSession<'_> {
                 &s.hmm,
                 target,
                 &mut self.hits,
-            );
+            )?;
             for hit in &mut self.hits.hits[before..] {
                 hit.seqidx = index as i64;
             }
         } else {
             self.batch.push((index, target.clone()));
             if self.batch.len() >= self.searcher.options.batch_size {
-                self.flush();
+                self.flush()?;
             }
         }
         Ok(())
     }
 
     /// Score the buffered batch in parallel, appending hits in target order.
-    fn flush(&mut self) {
+    fn flush(&mut self) -> HmmerResult<()> {
         if self.batch.is_empty() {
-            return;
+            return Ok(());
         }
         let batch: Vec<(u64, &Sequence)> = self.batch.iter().map(|(i, sq)| (*i, sq)).collect();
-        let results = self.searcher.score_batch(&self.pipeline, &batch);
+        let results = self.searcher.score_batch(&self.pipeline, &batch)?;
         for (hits, [msv, bias, vit, fwd]) in results {
             self.pipeline.n_past_msv += msv;
             self.pipeline.n_past_bias += bias;
@@ -576,6 +577,7 @@ impl SearchSession<'_> {
             self.hits.hits.extend(hits);
         }
         self.batch.clear();
+        Ok(())
     }
 
     /// Score any buffered targets, finalize database sizes, apply the
@@ -588,7 +590,7 @@ impl SearchSession<'_> {
     /// when that differs. Explicit sizes in [`PipelineOptions`] override
     /// both counts.
     pub fn finish(mut self) -> HmmerResult<SearchResults> {
-        self.flush();
+        self.flush()?;
         let mut pipeline = self.pipeline;
         pipeline.n_targets = self.targets;
         let z = match pipeline.z_setby {
@@ -928,19 +930,23 @@ impl SearchResults {
     /// accession and description of the sequence and author
     /// `phmmer (HMMER 3.4)`), or `None` when no domain satisfies the
     /// inclusion thresholds. Write it with [`crate::msa::write_msa`].
+    /// Returns an error if the query alphabet is unknown.
     ///
     /// C: the `-A` block of `serial_master` (hmmer/src/hmmsearch.c and
     /// phmmer.c), which calls `p7_tophits_Alignment`.
-    pub fn included_alignment(&self) -> Option<Msa> {
-        let abc = Alphabet::new(self.query.abc_type);
-        let mut msa = crate::tophits::included_alignment(
+    pub fn included_alignment(&self) -> HmmerResult<Option<Msa>> {
+        let abc = Alphabet::new(self.query.abc_type)?;
+        let Some(mut msa) = crate::tophits::included_alignment(
             &self.hits,
             &abc,
             self.query.m,
             None,
             true,
             &self.query.name,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         let (acc, desc, author) = match &self.query.sequence {
             Some(sq) => (Some(sq.acc.clone()), Some(sq.desc.clone()), "phmmer"),
             None => (self.query.acc.clone(), self.query.desc.clone(), "hmmsearch"),
@@ -948,6 +954,6 @@ impl SearchResults {
         msa.acc = acc.filter(|s| !s.is_empty());
         msa.desc = desc.filter(|s| !s.is_empty());
         msa.author = Some(format!("{author} (HMMER 3.4)"));
-        Some(msa)
+        Ok(Some(msa))
     }
 }

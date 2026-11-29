@@ -19,7 +19,7 @@ fn main() -> HmmerResult<()> {
         .get(1)
         .map_or("hmmer/tutorial/MADE1.hmm", String::as_str);
     let hmm = hmmfile::read_first_hmm_file_auto(Path::new(path))?;
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap();
     let logo = logo_data(&hmm, LogoHeight::RelentAll)?;
     println!("max height {:.2} bits", logo.max_height);
     for (i, pos) in logo.positions.iter().enumerate() {

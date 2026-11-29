@@ -1,6 +1,8 @@
 //! Biological sequence alphabets (DNA, RNA, amino acid).
 //! Direct port of Easel's esl_alphabet.
 
+use crate::errors::{HmmerError, HmmerResult};
+
 /// Digital sequence residue type (unsigned 8-bit).
 pub type Dsq = u8;
 
@@ -54,32 +56,32 @@ impl Alphabet {
     /// Create one of the standard bio alphabets (DNA, RNA, or Amino).
     /// Counterpart to Easel's `esl_alphabet_Create()`.
     ///
-    /// # Panics
-    ///
-    /// Panics for [`AlphabetType::Unknown`].
-    #[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
-    pub fn new(abc_type: AlphabetType) -> Self {
+    /// Returns [`HmmerError::Alphabet`] for [`AlphabetType::Unknown`]. Use
+    /// [`Self::dna`], [`Self::rna`] or [`Self::amino`] when the type is known.
+    pub fn new(abc_type: AlphabetType) -> HmmerResult<Self> {
         match abc_type {
-            AlphabetType::Dna => Self::create_dna(),
-            AlphabetType::Rna => Self::create_rna(),
-            AlphabetType::Amino => Self::create_amino(),
-            AlphabetType::Unknown => panic!("Cannot create unknown alphabet"),
+            AlphabetType::Dna => Ok(Self::create_dna()),
+            AlphabetType::Rna => Ok(Self::create_rna()),
+            AlphabetType::Amino => Ok(Self::create_amino()),
+            AlphabetType::Unknown => Err(HmmerError::Alphabet(
+                "cannot create an alphabet of unknown type".to_string(),
+            )),
         }
     }
 
     /// Convenience constructor for the standard DNA alphabet.
     pub fn dna() -> Self {
-        Self::new(AlphabetType::Dna)
+        Self::create_dna()
     }
 
     /// Convenience constructor for the standard RNA alphabet.
     pub fn rna() -> Self {
-        Self::new(AlphabetType::Rna)
+        Self::create_rna()
     }
 
     /// Convenience constructor for the standard amino acid alphabet.
     pub fn amino() -> Self {
-        Self::new(AlphabetType::Amino)
+        Self::create_amino()
     }
 
     /// Build the standard DNA alphabet (4 canonical + IUPAC degeneracies + complement).
@@ -441,20 +443,19 @@ impl Alphabet {
     }
 
     /// Reverse-complement a 1-based digital sequence in place (DNA/RNA only).
-    /// Counterpart to Easel's `esl_abc_revcomp()`. Panics if the alphabet has no complement table.
+    /// Counterpart to Easel's `esl_abc_revcomp()`.
     ///
     /// `n` is the residue count, excluding sentinels. Only indices `1..=n`
-    /// are modified; sentinel bytes stay in place. Panics if this is an amino
-    /// alphabet, the buffer is too short, or a residue code has no table entry.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn revcomp(&self, dsq: &mut [Dsq], n: usize) {
-        let comp = self
-            .complement
-            .as_ref()
-            .expect("revcomp requires DNA/RNA alphabet");
+    /// are modified; sentinel bytes stay in place. Returns
+    /// [`HmmerError::Alphabet`] (leaving `dsq` unchanged) if this alphabet has
+    /// no complement table (amino). Panics if the buffer is too short or a
+    /// residue code has no table entry.
+    pub fn revcomp(&self, dsq: &mut [Dsq], n: usize) -> HmmerResult<()> {
+        let Some(comp) = self.complement.as_ref() else {
+            return Err(HmmerError::Alphabet(
+                "can't reverse complement a sequence in a non-nucleic alphabet".to_string(),
+            ));
+        };
         // Reverse the sequence portion [1..=n]
         let mut i = 1;
         let mut j = n;
@@ -468,6 +469,7 @@ impl Alphabet {
         if i == j {
             dsq[i] = comp[dsq[i] as usize];
         }
+        Ok(())
     }
 }
 
@@ -604,7 +606,7 @@ mod tests {
     fn test_revcomp() {
         let abc = Alphabet::dna();
         let mut dsq = abc.digitize(b"ACGT");
-        abc.revcomp(&mut dsq, 4);
+        abc.revcomp(&mut dsq, 4).unwrap();
         let text = abc.textize(&dsq, 4);
         assert_eq!(text, "ACGT"); // ACGT revcomp is ACGT
     }
@@ -613,9 +615,25 @@ mod tests {
     fn test_revcomp2() {
         let abc = Alphabet::dna();
         let mut dsq = abc.digitize(b"AACG");
-        abc.revcomp(&mut dsq, 4);
+        abc.revcomp(&mut dsq, 4).unwrap();
         let text = abc.textize(&dsq, 4);
         assert_eq!(text, "CGTT");
+    }
+
+    #[test]
+    fn unknown_alphabet_and_amino_revcomp_are_errors() {
+        assert!(matches!(
+            Alphabet::new(AlphabetType::Unknown),
+            Err(HmmerError::Alphabet(_))
+        ));
+        let abc = Alphabet::amino();
+        let mut dsq = abc.digitize(b"ACDE");
+        let before = dsq.clone();
+        assert!(matches!(
+            abc.revcomp(&mut dsq, 4),
+            Err(HmmerError::Alphabet(_))
+        ));
+        assert_eq!(dsq, before);
     }
 
     #[test]

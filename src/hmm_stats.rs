@@ -53,7 +53,7 @@ fn background(hmm: &Hmm) -> HmmerResult<Bg> {
     if hmm.abc_type == AlphabetType::Unknown {
         return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
     }
-    Ok(Bg::new(&Alphabet::new(hmm.abc_type)))
+    Ok(Bg::new(&Alphabet::new(hmm.abc_type)?))
 }
 
 /// How `hmmlogo` sizes the letters of each position.
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn position_relative_entropy_is_not_plain_match_average_when_transitions_matter() {
-        let abc = Alphabet::new(AlphabetType::Amino);
+        let abc = Alphabet::amino();
         let bg = Bg::new(&abc);
         let h = two_node_hmm();
 
@@ -370,7 +370,7 @@ mod tests {
 
     #[test]
     fn composition_kld_recomputes_occupancy_weighted_match_composition() {
-        let abc = Alphabet::new(AlphabetType::Amino);
+        let abc = Alphabet::amino();
         let bg = Bg::new(&abc);
         let h = two_node_hmm();
 
@@ -384,7 +384,7 @@ mod tests {
     /// modes keep the p<=0 guard and leave the height at 0.0, matching C.
     #[test]
     fn hmmlogo_score_mode_zero_emission_is_neg_inf() {
-        let abc = Alphabet::new(AlphabetType::Amino);
+        let abc = Alphabet::amino();
         let bg = Bg::new(&abc);
         let k = abc.k;
 

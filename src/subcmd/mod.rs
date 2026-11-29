@@ -45,6 +45,13 @@ pub(crate) fn exit_on_write_error(e: std::io::Error) -> ! {
     std::process::exit(1);
 }
 
+/// Report a library error and exit, as the subcommands do for failures that
+/// valid input cannot cause.
+pub(crate) fn exit_on_error(e: hmmer_pure_rs::errors::HmmerError) -> ! {
+    eprintln!("Error: {e}");
+    std::process::exit(1);
+}
+
 /// The message of a library error without its category prefix, for CLI
 /// messages that predate `HmmerError` (e.g. "GA cutoff not set in model").
 pub(crate) fn error_detail(e: &hmmer_pure_rs::errors::HmmerError) -> String {

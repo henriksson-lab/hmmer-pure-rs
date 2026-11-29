@@ -12,10 +12,10 @@ fn configured_profile(
     )))
     .unwrap();
     let hmm = &hmms[0];
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap();
     let bg = Bg::new(&abc);
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg, &mut gm, seq_len as i32, profile::P7_LOCAL);
+    profile::profile_config(hmm, &bg, &mut gm, seq_len as i32, profile::P7_LOCAL).unwrap();
 
     let motif = b"MQLVETKGGTFGKVYKARDLKSEMEVAIKQIEHPNVVKLLGACTQGGPLYVLMEYAAKGSLRDLVRR";
     let mut seq = Vec::with_capacity(seq_len);
@@ -90,10 +90,10 @@ fn resized_probmx_overwrites_poisoned_storage() {
 
     let seq_len = 257;
     let (dsq, om) = configured_profile(seq_len);
-    let mut clean_fwd = simd::probmx::ProbMx::new_full(om.m, seq_len);
-    let mut reused_fwd = simd::probmx::ProbMx::new_full(om.m, 7);
+    let mut clean_fwd = simd::probmx::ProbMx::new_full(om.m, seq_len).unwrap();
+    let mut reused_fwd = simd::probmx::ProbMx::new_full(om.m, 7).unwrap();
     reused_fwd.striped_dp.fill(12345.5);
-    reused_fwd.resize_full(om.m, seq_len);
+    reused_fwd.resize_full(om.m, seq_len).unwrap();
 
     let mut clean_dp = Vec::new();
     let mut reused_dp = Vec::new();
@@ -121,10 +121,10 @@ fn resized_probmx_overwrites_poisoned_storage() {
     assert_f32_exact("forward_score", reused_sc, clean_sc);
     assert_probmx_equal("forward", &reused_fwd, &clean_fwd);
 
-    let mut clean_bck = simd::probmx::ProbMx::new_full(om.m, seq_len);
-    let mut reused_bck = simd::probmx::ProbMx::new_full(om.m, 11);
+    let mut clean_bck = simd::probmx::ProbMx::new_full(om.m, seq_len).unwrap();
+    let mut reused_bck = simd::probmx::ProbMx::new_full(om.m, 11).unwrap();
     reused_bck.striped_dp.fill(-7777.25);
-    reused_bck.resize_full(om.m, seq_len);
+    reused_bck.resize_full(om.m, seq_len).unwrap();
 
     let mut clean_prev = Vec::new();
     let mut clean_cur = Vec::new();

@@ -96,7 +96,7 @@ fn model_alphabet(hmm: &Hmm, sequences: &[Sequence]) -> HmmerResult<Alphabet> {
     if hmm.abc_type == crate::alphabet::AlphabetType::Unknown {
         return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
     }
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type)?;
     for sq in sequences {
         crate::search::validate_target(sq, &abc)?;
     }
@@ -136,7 +136,7 @@ fn align_traces(
     abc: &Alphabet,
     bg: &Bg,
     sequences: &[Sequence],
-) -> Vec<AlignedTrace> {
+) -> HmmerResult<Vec<AlignedTrace>> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
         return align_traces_optimized(hmm, abc, bg, sequences);
@@ -153,23 +153,23 @@ fn align_traces_optimized(
     abc: &Alphabet,
     bg: &Bg,
     sequences: &[Sequence],
-) -> Vec<AlignedTrace> {
+) -> HmmerResult<Vec<AlignedTrace>> {
     let mut gm = Profile::new(hmm.m, abc);
-    profile::profile_config(hmm, bg, &mut gm, 100, P7_UNILOCAL);
+    profile::profile_config(hmm, bg, &mut gm, 100, P7_UNILOCAL)?;
     let mut om = OProfile::convert(&gm);
-    let mut fwd = ProbMx::new_full(hmm.m, 0);
-    let mut bck = ProbMx::new_full(hmm.m, 0);
-    let mut pp = ProbMx::new_full(hmm.m, 0);
-    let mut oa = ProbMx::new_full(hmm.m, 0);
+    let mut fwd = ProbMx::new_full(hmm.m, 0)?;
+    let mut bck = ProbMx::new_full(hmm.m, 0)?;
+    let mut pp = ProbMx::new_full(hmm.m, 0)?;
+    let mut oa = ProbMx::new_full(hmm.m, 0)?;
     let mut pp_gmx = Gmx::new(hmm.m, 0);
 
     let mut out = Vec::with_capacity(sequences.len());
     for sq in sequences {
         om.reconfig_length(sq.n as i32);
-        fwd.resize_full(hmm.m, sq.n);
-        bck.resize_full(hmm.m, sq.n);
-        pp.resize_full(hmm.m, sq.n);
-        oa.resize_full(hmm.m, sq.n);
+        fwd.resize_full(hmm.m, sq.n)?;
+        bck.resize_full(hmm.m, sq.n)?;
+        pp.resize_full(hmm.m, sq.n)?;
+        oa.resize_full(hmm.m, sq.n)?;
         pp_gmx.grow_to(hmm.m, sq.n);
 
         let fwd_sc =
@@ -189,7 +189,7 @@ fn align_traces_optimized(
         let pp_z = trace_posteriors(&tr, &pp_gmx);
         out.push((tr, pp_z));
     }
-    out
+    Ok(out)
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -198,12 +198,12 @@ fn align_traces_generic(
     abc: &Alphabet,
     bg: &Bg,
     sequences: &[Sequence],
-) -> Vec<AlignedTrace> {
+) -> HmmerResult<Vec<AlignedTrace>> {
     // Configure the (L-independent) profile scores ONCE; only the length model
     // is updated per sequence via reconfig_length. Mirrors C p7_tracealign_Seqs,
     // which calls p7_ProfileConfig once and p7_ReconfigLength per target.
     let mut gm = Profile::new(hmm.m, abc);
-    profile::profile_config(hmm, bg, &mut gm, 100, P7_UNILOCAL);
+    profile::profile_config(hmm, bg, &mut gm, 100, P7_UNILOCAL)?;
     let mut fwd = Gmx::new(hmm.m, 0);
     let mut bck = Gmx::new(hmm.m, 0);
     let mut pp = Gmx::new(hmm.m, 0);
@@ -225,7 +225,7 @@ fn align_traces_generic(
         let pp_z = trace_posteriors(&tr, &pp);
         out.push((tr, pp_z));
     }
-    out
+    Ok(out)
 }
 
 /// Extract the per-residue posterior probability at each trace position, while
@@ -251,7 +251,7 @@ fn build_text_msa(
     sequences: &[Sequence],
     trim: bool,
 ) -> HmmerResult<TextMsa> {
-    let traces = align_traces(hmm, abc, bg, sequences);
+    let traces = align_traces(hmm, abc, bg, sequences)?;
 
     let (inscount, matuse, matmap, alen) = map_new_msa(hmm.m, &traces, trim)?;
     let mut rows = Vec::with_capacity(sequences.len());
@@ -340,7 +340,7 @@ fn build_text_msa_with_mapali(
         ));
     };
     let mapped_pairs = faux_from_mapped_msa(mapped, map, abc, hmm.m);
-    let traces = align_traces(hmm, abc, bg, sequences);
+    let traces = align_traces(hmm, abc, bg, sequences)?;
 
     let mut all_traces = Vec::with_capacity(mapped_pairs.len() + traces.len());
     all_traces.extend(mapped_pairs.iter().map(|(_, tr)| (tr.clone(), Vec::new())));

@@ -4,6 +4,7 @@
 #![allow(clippy::doc_lazy_continuation)]
 
 use crate::alphabet::Alphabet;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::msa::Msa;
 use crate::sequence::Sequence;
 use crate::trace::{State, Trace};
@@ -282,11 +283,8 @@ impl TopHits {
 
     /// Append a fresh zero-initialized `Hit` and return a mutable reference for
     /// the caller to fill in. Port of `p7_tophits_CreateNextHit()`.
-    #[allow(
-        clippy::unwrap_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
     pub fn create_next_hit(&mut self) -> &mut Hit {
+        let idx = self.hits.len();
         self.hits.push(Hit {
             name: String::new(),
             acc: String::new(),
@@ -314,7 +312,7 @@ impl TopHits {
             subseq_start: 0,
         });
         self.is_sorted = false;
-        self.hits.last_mut().unwrap()
+        &mut self.hits[idx]
     }
 
     /// Remove duplicate hits produced by overlapping long-target windows
@@ -695,6 +693,8 @@ fn normalized_domain_span(dom: Option<&Domain>) -> (i64, i64, i32) {
 /// (hmmsearch, phmmer, jackhmmer); when clear (`p7_DEFAULT`, as nhmmer.c:1174
 /// passes), match columns with no residues are dropped (tracealign.c:212-213).
 /// Returns `None` if no included domains and no `extra` were supplied.
+/// Returns `HmmerError::InvalidArg` if a trace (e.g. `extra`) contains a J
+/// state; only single-domain traces can be aligned.
 /// `model_len` is the number of match states, not the desired text width.
 /// `abc` must match every included sequence, and an `extra` trace must use
 /// that same model's 1-based node coordinates. `msa_name` names the returned
@@ -707,7 +707,7 @@ pub fn included_alignment(
     extra: Option<(&Sequence, &Trace)>,
     all_consensus_cols: bool,
     msa_name: &str,
-) -> Option<Msa> {
+) -> HmmerResult<Option<Msa>> {
     let ndom = th
         .hits
         .iter()
@@ -724,9 +724,9 @@ pub fn included_alignment(
 
     if ndom == 0 {
         if sequences.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let (inscount, matuse, matmap, alen) = map_new_msa(model_len, &traces, all_consensus_cols);
+        let (inscount, matuse, matmap, alen) = map_new_msa(model_len, &traces, all_consensus_cols)?;
         let mut aseq = Vec::with_capacity(sequences.len());
         let mut pp = Vec::with_capacity(sequences.len());
         let mut sqname = Vec::with_capacity(sequences.len());
@@ -756,7 +756,7 @@ pub fn included_alignment(
             }
         }
 
-        return Some(Msa {
+        return Ok(Some(Msa {
             name: msa_name.to_string(),
             acc: None,
             desc: None,
@@ -775,7 +775,7 @@ pub fn included_alignment(
             sa_cons: None,
             pp_cons: pp_consensus(&pp_totals, &pp_counts),
             cutoffs: crate::msa::StockholmCutoffs::default(),
-        });
+        }));
     }
 
     for hit in &th.hits {
@@ -786,7 +786,9 @@ pub fn included_alignment(
             if !dom.is_included {
                 continue;
             }
-            let ad = dom.ad.as_ref()?;
+            let Some(ad) = dom.ad.as_ref() else {
+                return Ok(None);
+            };
             let (sq, tr) = alidisplay_backconvert(hit, ad, abc);
             sequences.push(sq);
             traces.push(tr);
@@ -794,10 +796,10 @@ pub fn included_alignment(
     }
 
     if sequences.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    let (inscount, matuse, matmap, alen) = map_new_msa(model_len, &traces, all_consensus_cols);
+    let (inscount, matuse, matmap, alen) = map_new_msa(model_len, &traces, all_consensus_cols)?;
     let mut aseq = Vec::with_capacity(sequences.len());
     let mut pp = Vec::with_capacity(sequences.len());
     let mut sqname = Vec::with_capacity(sequences.len());
@@ -826,7 +828,7 @@ pub fn included_alignment(
         }
     }
 
-    Some(Msa {
+    Ok(Some(Msa {
         name: msa_name.to_string(),
         acc: None,
         desc: None,
@@ -845,17 +847,13 @@ pub fn included_alignment(
         sa_cons: None,
         pp_cons: pp_consensus(&pp_totals, &pp_counts),
         cutoffs: crate::msa::StockholmCutoffs::default(),
-    })
+    }))
 }
 
 /// Reconstruct a `(Sequence, Trace)` pair from a printable `AliDisplay`.
 /// Walks the alignment columns, dropping gap columns and emitting M/I/D states
 /// with sequence indices. Port of `p7_alidisplay_Backconvert()`
 /// (hmmer/src/p7_alidisplay.c:1233).
-#[allow(
-    clippy::unreachable,
-    reason = "TODO(no-panic): return an error instead"
-)]
 fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequence, Trace) {
     let sub_l = ad.aseq.bytes().filter(|&c| c != b'.' && c != b'-').count();
 
@@ -889,15 +887,16 @@ fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequen
     for a in 0..ad.model.len() {
         let model_gap = model[a] == b'.' || model[a] == b'-';
         let aseq_gap = aseq[a] == b'.' || aseq[a] == b'-';
-        let state = if !model_gap {
+        // (state, emits a residue)
+        let (state, emits) = if !model_gap {
             k += 1;
             if !aseq_gap {
-                State::M
+                (State::M, true)
             } else {
-                State::D
+                (State::D, false)
             }
         } else {
-            State::I
+            (State::I, true)
         };
         let pp = ad
             .ppline
@@ -907,14 +906,10 @@ fn alidisplay_backconvert(hit: &Hit, ad: &AliDisplay, abc: &Alphabet) -> (Sequen
             .map(decode_postprob)
             .unwrap_or(0.0);
         tr.append_with_pp(state, k, i, pp);
-        match state {
-            State::M | State::I => {
-                sq.dsq
-                    .push(abc.digitize_symbol(aseq[a].to_ascii_uppercase()));
-                i += 1;
-            }
-            State::D => {}
-            _ => unreachable!(),
+        if emits {
+            sq.dsq
+                .push(abc.digitize_symbol(aseq[a].to_ascii_uppercase()));
+            i += 1;
         }
     }
     tr.append_with_pp(State::E, 0, 0, 0.0);
@@ -969,6 +964,10 @@ fn pp_consensus(pp_totals: &[f64], pp_counts: &[usize]) -> Option<Vec<u8>> {
     )
 }
 
+/// `(inscount, matuse, matmap, alen)`: an MSA column layout for a set of
+/// traces (see `map_new_msa`).
+pub(crate) type MsaLayout = (Vec<usize>, Vec<bool>, Vec<usize>, usize);
+
 /// Plan an MSA layout from a set of traces against a model of length `m`.
 /// Returns `(inscount[k], matuse[k], matmap[k], alen)`: per-column max insert
 /// length, which match columns are used by at least one trace, the mapping
@@ -976,12 +975,8 @@ fn pp_consensus(pp_totals: &[f64], pp_counts: &[usize]) -> Option<Vec<u8>> {
 /// alignment width. Mirrors C `map_new_msa()` in `tracealign.c`. With
 /// `all_consensus_cols` every match column is used up front
 /// (`p7_ALL_CONSENSUS_COLS`); otherwise only match states some trace visits.
-#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
-fn map_new_msa(
-    m: usize,
-    traces: &[Trace],
-    all_consensus_cols: bool,
-) -> (Vec<usize>, Vec<bool>, Vec<usize>, usize) {
+/// A J state (multi-domain trace) is rejected, as C's `ESL_EXCEPTION` does.
+fn map_new_msa(m: usize, traces: &[Trace], all_consensus_cols: bool) -> HmmerResult<MsaLayout> {
     let mut inscount = vec![0usize; m + 1];
     let mut matuse = vec![all_consensus_cols; m + 1];
     matuse[0] = false;
@@ -995,7 +990,11 @@ fn map_new_msa(
                 State::N if tr.st[z - 1] == State::N => insnum[0] += 1,
                 State::C if tr.st[z - 1] == State::C => insnum[m] += 1,
                 State::M => matuse[tr.k[z]] = true,
-                State::J => panic!("J state unsupported in TopHits alignment"),
+                State::J => {
+                    return Err(HmmerError::InvalidArg(
+                        "J state unsupported in TopHits alignment".to_string(),
+                    ))
+                }
                 _ => {}
             }
         }
@@ -1016,7 +1015,7 @@ fn map_new_msa(
         }
     }
 
-    (inscount, matuse, matmap, alen)
+    Ok((inscount, matuse, matmap, alen))
 }
 
 /// Render one aligned sequence row for `sq`/`tr` into the MSA layout produced

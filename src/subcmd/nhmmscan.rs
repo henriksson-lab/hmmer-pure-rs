@@ -284,7 +284,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     // --bgfile is read with the database's alphabet.
     let background = args.bgfile.as_ref().and_then(|path| {
         let abc_type = db.hmms().first()?.abc_type;
-        let abc = Alphabet::new(abc_type);
+        let abc = Alphabet::new(abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
         let mut bg = Bg::new(&abc);
         if let Err(e) = bg.read_file(&abc, path) {
             eprintln!("Error: {}", e);

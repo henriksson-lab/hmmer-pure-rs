@@ -4,6 +4,7 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use crate::dp::gmx::*;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::simd::oprofile::nqf;
 use crate::util::cmath::{c_expf_to_f32, c_logf_to_f32};
 
@@ -30,41 +31,91 @@ fn aligned_f32_offset(v: &[f32]) -> usize {
 
 /// Allocate a `Vec<f32>` of at least `len` usable elements plus 4 cells of
 /// slack so the returned offset gives a 16-byte aligned interior pointer.
-#[allow(
-    clippy::expect_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
+/// `len + 4` must not overflow (see [`ProbMxShape`]).
 fn aligned_striped_storage(len: usize) -> (Vec<f32>, usize) {
     if len == 0 {
         return (Vec::new(), 0);
     }
-    let storage_len = len
-        .checked_add(4)
-        .expect("ProbMx striped storage length overflow");
-    let v = vec![0.0; storage_len];
+    let v = vec![0.0; len + 4];
     let offset = aligned_f32_offset(&v);
     (v, offset)
 }
 
-#[allow(
-    clippy::expect_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
-fn checked_probmx_shape(m: usize, l: usize) -> (usize, usize, usize, usize, usize) {
-    let rows = l.checked_add(1).expect("ProbMx row count overflow");
-    let nodes = m.checked_add(1).expect("ProbMx node count overflow");
-    let row_width = nodes
-        .checked_mul(DP_CELLS_PER_K)
-        .expect("ProbMx row width overflow");
-    let q = nqf(m);
-    let striped_row_width = q
-        .checked_mul(DP_CELLS_PER_K)
-        .and_then(|v| v.checked_mul(4))
-        .expect("ProbMx striped row width overflow");
-    let striped_cells = rows
-        .checked_mul(striped_row_width)
-        .expect("ProbMx striped matrix size overflow");
-    (rows, row_width, q, striped_row_width, striped_cells)
+fn shape_overflow(what: &str) -> HmmerError {
+    HmmerError::Range(format!("ProbMx {what} overflows usize"))
+}
+
+/// Matrix dimensions for a model of `m` nodes and a target of `l` residues,
+/// with every derived size checked for overflow once.
+#[derive(Clone, Copy)]
+struct ProbMxShape {
+    rows: usize,
+    xcells: usize,
+    row_width: usize,
+    q: usize,
+    striped_row_width: usize,
+    striped_cells: usize,
+}
+
+impl ProbMxShape {
+    /// Parser shape: specials and scales only.
+    fn parser(l: usize) -> HmmerResult<Self> {
+        let rows = l
+            .checked_add(1)
+            .ok_or_else(|| shape_overflow("row count"))?;
+        let xcells = rows
+            .checked_mul(NXCELLS)
+            .ok_or_else(|| shape_overflow("special-state matrix size"))?;
+        Ok(ProbMxShape {
+            rows,
+            xcells,
+            row_width: 0,
+            q: 0,
+            striped_row_width: 0,
+            striped_cells: 0,
+        })
+    }
+
+    /// Full shape: specials, scales and striped DP rows. The striped
+    /// storage length `striped_cells + 4` is also checked.
+    fn full(m: usize, l: usize) -> HmmerResult<Self> {
+        let parser = Self::parser(l)?;
+        let nodes = m
+            .checked_add(1)
+            .ok_or_else(|| shape_overflow("node count"))?;
+        let row_width = nodes
+            .checked_mul(DP_CELLS_PER_K)
+            .ok_or_else(|| shape_overflow("row width"))?;
+        let q = nqf(m);
+        let striped_row_width = q
+            .checked_mul(DP_CELLS_PER_K)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| shape_overflow("striped row width"))?;
+        let striped_cells = parser
+            .rows
+            .checked_mul(striped_row_width)
+            .filter(|cells| cells.checked_add(4).is_some())
+            .ok_or_else(|| shape_overflow("striped matrix size"))?;
+        Ok(ProbMxShape {
+            row_width,
+            q,
+            striped_row_width,
+            striped_cells,
+            ..parser
+        })
+    }
+
+    /// The shape `pmx` currently has (already validated when it was sized).
+    fn of(pmx: &ProbMx) -> Self {
+        ProbMxShape {
+            rows: pmx.scale.len(),
+            xcells: pmx.xmx.len(),
+            row_width: pmx.row_width,
+            q: pmx.q,
+            striped_row_width: pmx.striped_row_width,
+            striped_cells: pmx.striped_dp.len().saturating_sub(4),
+        }
+    }
 }
 
 /// Probability-space DP matrix for SIMD Forward/Backward.
@@ -101,21 +152,36 @@ impl ProbMx {
     /// `l` counts target residues, excluding sentinel/boundary row 0, which
     /// is included automatically. Parser storage cannot support core-state
     /// posterior decoding or traceback; use [`Self::new_full`] for those tasks.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn new(l: usize) -> Self {
-        let rows = l.checked_add(1).expect("ProbMx row count overflow");
-        let xcells = rows
-            .checked_mul(NXCELLS)
-            .expect("ProbMx special-state matrix size overflow");
-        ProbMx {
+    ///
+    /// Returns [`HmmerError::Range`] if the matrix size overflows `usize`.
+    pub fn new(l: usize) -> HmmerResult<Self> {
+        let shape = ProbMxShape::parser(l)?;
+        Ok(ProbMx {
             m: 0,
             l,
-            xmx: vec![0.0; xcells],
-            scale: vec![0.0; rows],
-            row_scale: vec![1.0; rows],
+            xmx: vec![0.0; shape.xcells],
+            scale: vec![0.0; shape.rows],
+            row_scale: vec![1.0; shape.rows],
+            dp: Vec::new(),
+            striped_dp: Vec::new(),
+            striped_dp_offset: 0,
+            row_width: 0,
+            striped_row_width: 0,
+            q: 0,
+            has_dp: false,
+            has_own_scales: false,
+        })
+    }
+
+    /// An empty parser-mode matrix (target length 0), for scratch storage
+    /// that is resized before use. Same as `new(0)`, which cannot fail.
+    pub fn empty() -> Self {
+        ProbMx {
+            m: 0,
+            l: 0,
+            xmx: vec![0.0; NXCELLS],
+            scale: vec![0.0; 1],
+            row_scale: vec![1.0; 1],
             dp: Vec::new(),
             striped_dp: Vec::new(),
             striped_dp_offset: 0,
@@ -133,29 +199,43 @@ impl ProbMx {
     ///
     /// `m` is the number of model match states; `l` is the number of target
     /// residues. Boundary row and column 0 and SIMD padding are included
-    /// automatically. Shape arithmetic overflow panics.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn new_full(m: usize, l: usize) -> Self {
-        let (rows, row_width, q, striped_row_width, striped_cells) = checked_probmx_shape(m, l);
-        let xcells = rows
-            .checked_mul(NXCELLS)
-            .expect("ProbMx special-state matrix size overflow");
-        let (striped_dp, striped_dp_offset) = aligned_striped_storage(striped_cells);
+    /// automatically. Returns [`HmmerError::Range`] if the matrix size
+    /// overflows `usize`.
+    pub fn new_full(m: usize, l: usize) -> HmmerResult<Self> {
+        Ok(Self::with_full_shape(m, l, ProbMxShape::full(m, l)?))
+    }
+
+    /// An empty full-mode matrix (model and target length 0), for scratch
+    /// storage that is resized before use. Same as `new_full(0, 0)`, which
+    /// cannot fail.
+    pub fn empty_full() -> Self {
+        let q = nqf(0);
+        let striped_row_width = q * DP_CELLS_PER_K * 4;
+        let shape = ProbMxShape {
+            rows: 1,
+            xcells: NXCELLS,
+            row_width: DP_CELLS_PER_K,
+            q,
+            striped_row_width,
+            striped_cells: striped_row_width,
+        };
+        Self::with_full_shape(0, 0, shape)
+    }
+
+    fn with_full_shape(m: usize, l: usize, shape: ProbMxShape) -> Self {
+        let (striped_dp, striped_dp_offset) = aligned_striped_storage(shape.striped_cells);
         ProbMx {
             m,
             l,
-            xmx: vec![0.0; xcells],
-            scale: vec![0.0; rows],
-            row_scale: vec![1.0; rows],
+            xmx: vec![0.0; shape.xcells],
+            scale: vec![0.0; shape.rows],
+            row_scale: vec![1.0; shape.rows],
             dp: Vec::new(),
             striped_dp,
             striped_dp_offset,
-            row_width,
-            striped_row_width,
-            q,
+            row_width: shape.row_width,
+            striped_row_width: shape.striped_row_width,
+            q: shape.q,
             has_dp: true,
             has_own_scales: false,
         }
@@ -167,15 +247,11 @@ impl ProbMx {
     /// `l` counts target residues, excluding sentinel/boundary row 0, which
     /// is included automatically. Parser storage cannot support core-state
     /// posterior decoding or traceback; use [`Self::new_full`] for those tasks.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn resize_parser(&mut self, l: usize) {
-        let rows = l.checked_add(1).expect("ProbMx row count overflow");
-        let xcells = rows
-            .checked_mul(NXCELLS)
-            .expect("ProbMx special-state matrix size overflow");
+    ///
+    /// Returns [`HmmerError::Range`] (leaving the matrix unchanged) if the
+    /// matrix size overflows `usize`.
+    pub fn resize_parser(&mut self, l: usize) -> HmmerResult<()> {
+        let ProbMxShape { rows, xcells, .. } = ProbMxShape::parser(l)?;
         self.m = 0;
         self.l = l;
         self.row_width = 0;
@@ -190,6 +266,7 @@ impl ProbMx {
         self.dp.clear();
         self.striped_dp.clear();
         self.striped_dp_offset = 0;
+        Ok(())
     }
 
     /// Reuse this matrix as a full DP matrix sized for `(m, l)`.
@@ -199,16 +276,30 @@ impl ProbMx {
     ///
     /// `m` is the number of model match states; `l` is the number of target
     /// residues. Boundary row and column 0 and SIMD padding are included
-    /// automatically. Shape arithmetic overflow panics.
-    #[allow(
-        clippy::expect_used,
-        reason = "TODO(no-panic): return an error instead"
-    )]
-    pub fn resize_full(&mut self, m: usize, l: usize) {
-        let (rows, row_width, q, striped_row_width, striped_cells) = checked_probmx_shape(m, l);
-        let xcells = rows
-            .checked_mul(NXCELLS)
-            .expect("ProbMx special-state matrix size overflow");
+    /// automatically. Returns [`HmmerError::Range`] (leaving the matrix
+    /// unchanged) if the matrix size overflows `usize`.
+    pub fn resize_full(&mut self, m: usize, l: usize) -> HmmerResult<()> {
+        let shape = ProbMxShape::full(m, l)?;
+        self.resize_full_shape(m, l, shape);
+        Ok(())
+    }
+
+    /// Reuse this matrix as a full DP matrix with the same shape as `other`,
+    /// whose size was validated when it was allocated. Equivalent to
+    /// `resize_full(other.m, other.l)` for a full `other`, but cannot fail.
+    pub fn resize_full_like(&mut self, other: &ProbMx) {
+        self.resize_full_shape(other.m, other.l, ProbMxShape::of(other));
+    }
+
+    fn resize_full_shape(&mut self, m: usize, l: usize, shape: ProbMxShape) {
+        let ProbMxShape {
+            rows,
+            xcells,
+            row_width,
+            q,
+            striped_row_width,
+            striped_cells,
+        } = shape;
 
         self.m = m;
         self.l = l;
@@ -222,9 +313,7 @@ impl ProbMx {
         self.scale.resize(rows, 0.0);
         self.row_scale.resize(rows, 1.0);
         self.dp.clear();
-        let needed = striped_cells
-            .checked_add(4)
-            .expect("ProbMx striped storage length overflow");
+        let needed = striped_cells + 4;
         // Hot Forward/Backward paths overwrite every active DP row. Avoid the
         // full matrix memset on same-size reuse, but preserve Forward's
         // all-zero row-0 invariant below. Newly grown capacity is still
@@ -1804,19 +1893,57 @@ mod tests {
 
     #[test]
     fn full_matrix_shape_uses_minimum_two_simd_stripes() {
-        let mx = ProbMx::new_full(1, 1);
+        let mx = ProbMx::new_full(1, 1).unwrap();
         assert_eq!(mx.striped_row_width(), 2 * DP_CELLS_PER_K * 4);
         assert_eq!(mx.q_count(), 2);
 
-        let mut reused = ProbMx::new(0);
-        reused.resize_full(1, 2);
+        let mut reused = ProbMx::new(0).unwrap();
+        reused.resize_full(1, 2).unwrap();
         assert_eq!(reused.striped_row_width(), 2 * DP_CELLS_PER_K * 4);
         assert_eq!(reused.q_count(), 2);
     }
 
     #[test]
-    #[should_panic(expected = "ProbMx")]
     fn checked_shape_rejects_size_overflow() {
-        let _ = checked_probmx_shape(usize::MAX / 2, usize::MAX / 2);
+        assert!(matches!(
+            ProbMx::new_full(usize::MAX / 2, usize::MAX / 2),
+            Err(HmmerError::Range(_))
+        ));
+        assert!(matches!(ProbMx::new(usize::MAX), Err(HmmerError::Range(_))));
+        let mut pmx = ProbMx::new_full(2, 3).unwrap();
+        assert!(pmx.resize_full(usize::MAX / 2, usize::MAX / 2).is_err());
+        assert_eq!(
+            (pmx.m, pmx.l),
+            (2, 3),
+            "a failed resize leaves the matrix unchanged"
+        );
+    }
+
+    #[test]
+    fn empty_constructors_match_zero_length_shapes() {
+        let a = ProbMx::empty_full();
+        let b = ProbMx::new_full(0, 0).unwrap();
+        assert_eq!(a.striped_row_width(), b.striped_row_width());
+        assert_eq!(a.q_count(), b.q_count());
+        assert_eq!(a.striped_dp.len(), b.striped_dp.len());
+        assert_eq!(a.xmx.len(), b.xmx.len());
+        let p = ProbMx::empty();
+        let q = ProbMx::new(0).unwrap();
+        assert_eq!((p.xmx.len(), p.scale.len()), (q.xmx.len(), q.scale.len()));
+    }
+
+    #[test]
+    fn resize_full_like_matches_resize_full() {
+        let src = ProbMx::new_full(7, 11).unwrap();
+        let mut a = ProbMx::empty();
+        a.resize_full_like(&src);
+        let mut b = ProbMx::empty();
+        b.resize_full(7, 11).unwrap();
+        assert_eq!((a.m, a.l), (b.m, b.l));
+        assert_eq!(a.striped_row_width(), b.striped_row_width());
+        assert_eq!(a.q_count(), b.q_count());
+        assert_eq!(a.striped_dp.len(), b.striped_dp.len());
+        assert_eq!(a.xmx.len(), b.xmx.len());
+        assert_eq!(a.scale.len(), b.scale.len());
     }
 }

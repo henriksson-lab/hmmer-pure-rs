@@ -4,9 +4,11 @@
 use crate::alphabet::{Alphabet, AlphabetType};
 use crate::bg::Bg;
 use crate::calibrate::CalibrationConfig;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::*;
 use crate::msa::{self, Msa};
 use crate::prior::PriorStrategy;
+use crate::tophits::MsaLayout;
 use crate::trace::{State as TraceState, Trace};
 use crate::util::random::{esl_rand64_deal, Rand64};
 use crate::util::scorematrix::{ScoreMatrix, ScoreMatrixError};
@@ -57,10 +59,6 @@ const PB_RNGSEED: u64 = 42;
 /// alignment alphabet. Set `ignore_rf` to `false` to use existing RF
 /// reference annotation for consensus columns, or `true` to infer columns
 /// from the alignment instead.
-#[allow(
-    clippy::unwrap_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 pub fn pb_weights(msa: &Msa, abc: &Alphabet, ignore_rf: bool) -> Vec<f64> {
     let nseq = msa.nseq;
     let alen = msa.alen;
@@ -85,8 +83,8 @@ pub fn pb_weights(msa: &Msa, abc: &Alphabet, ignore_rf: bool) -> Vec<f64> {
     // Determine consensus columns early if we can. RF takes priority; else, on
     // a deep alignment, sample to determine consensus (esl_msaweight.c:205-207).
     // ncons stays 0 if neither path is used or the sample is rejected.
-    if !ignore_rf && msa.rf.is_some() {
-        consensus_by_rf(msa.rf.as_ref().unwrap(), abc, alen, &mut conscols);
+    if let Some(rf) = msa.rf.as_ref().filter(|_| !ignore_rf) {
+        consensus_by_rf(rf, abc, alen, &mut conscols);
     } else if PB_ALLOW_SAMP && nseq > PB_SAMPTHRESH {
         consensus_by_sample(&ax, abc, alen, nseq, &mut ct, &mut conscols);
     }
@@ -824,24 +822,22 @@ pub fn tracealigned_post_msa_rows(
     abc: &Alphabet,
     model_mask: &[u8],
     fragthresh: f32,
-) -> (Vec<u8>, Vec<Vec<u8>>) {
+) -> HmmerResult<(Vec<u8>, Vec<Vec<u8>>)> {
     let mut ax = msa.digitize(abc);
     mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
     let matassign: Vec<bool> = model_mask.iter().map(|&ch| ch == b'x').collect();
     let traces = faux_trace_from_msa(&ax, &matassign, abc);
     let model_len = matassign.iter().filter(|&&is_match| is_match).count();
-    let (inscount, matuse, matmap, alen) = tracealign_map_new_msa(model_len, &traces);
+    let (inscount, matuse, matmap, alen) = tracealign_map_new_msa(model_len, &traces)?;
     let mut rows = tracealign_make_text_rows(abc, &ax, &traces, &matuse, &matmap, model_len, alen);
     tracealign_rejustify_insertions(abc, &mut rows, &inscount, &matmap, &matuse, model_len);
     let rf = tracealign_rf(model_len, alen, &matuse, &matmap);
-    (rf, rows)
+    Ok((rf, rows))
 }
 
-#[allow(clippy::panic, reason = "TODO(no-panic): return an error instead")]
-fn tracealign_map_new_msa(
-    m: usize,
-    traces: &[Trace],
-) -> (Vec<usize>, Vec<bool>, Vec<usize>, usize) {
+/// Faux traces from an MSA are single-domain, so a J state is an internal
+/// error.
+fn tracealign_map_new_msa(m: usize, traces: &[Trace]) -> HmmerResult<MsaLayout> {
     let mut inscount = vec![0usize; m + 1];
     let mut matuse = vec![false; m + 1];
     let mut insnum = vec![0usize; m + 1];
@@ -854,7 +850,11 @@ fn tracealign_map_new_msa(
                 TraceState::N if tr.st[z - 1] == TraceState::N => insnum[0] += 1,
                 TraceState::C if tr.st[z - 1] == TraceState::C => insnum[m] += 1,
                 TraceState::M => matuse[tr.k[z]] = true,
-                TraceState::J => panic!("J state unsupported in builder MSA reconstruction"),
+                TraceState::J => {
+                    return Err(HmmerError::Internal(
+                        "J state unsupported in builder MSA reconstruction".to_string(),
+                    ))
+                }
                 _ => {}
             }
         }
@@ -875,7 +875,7 @@ fn tracealign_map_new_msa(
         }
     }
 
-    (inscount, matuse, matmap, alen)
+    Ok((inscount, matuse, matmap, alen))
 }
 
 fn tracealign_make_text_rows(

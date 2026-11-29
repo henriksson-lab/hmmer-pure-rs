@@ -70,7 +70,7 @@ unsafe fn hmax_ps(v: __m128) -> f32 {
 pub unsafe fn posterior_decoding_pmx(fwd: &ProbMx, bck: &ProbMx, om: &OProfile, pp: &mut ProbMx) {
     let l = fwd.l;
     let m = om.m;
-    pp.resize_full(m, l);
+    pp.resize_full_like(fwd);
 
     let q = fwd.q_count();
     let row_width = fwd.striped_row_width();
@@ -173,9 +173,8 @@ pub unsafe fn posterior_decoding_pmx(fwd: &ProbMx, bck: &ProbMx, om: &OProfile, 
 /// of correct residue assignments, not a score in nats or bits.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub unsafe fn optimal_accuracy_pmx(om: &OProfile, pp: &ProbMx, ox: &mut ProbMx) -> f32 {
-    let m = om.m;
     let l = pp.l;
-    ox.resize_full(m, l);
+    ox.resize_full_like(pp);
 
     let q = pp.q_count();
     let row_width = pp.striped_row_width();

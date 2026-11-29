@@ -478,10 +478,10 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
-        profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL);
+        profile_config(&hmm, &bg, &mut gm, 400, P7_LOCAL).unwrap();
         let om = OProfile::convert(&gm);
 
         // Test with a non-matching sequence

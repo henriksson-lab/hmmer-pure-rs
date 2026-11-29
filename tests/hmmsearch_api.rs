@@ -49,7 +49,7 @@ fn api(models: &[Hmm], targets: &[Sequence], options: &SearchOptions) -> [String
             .unwrap();
         results.write_tblout(&mut tbl, i == 0).unwrap();
         results.write_domtblout(&mut dom, i == 0).unwrap();
-        if let Some(msa) = results.included_alignment() {
+        if let Some(msa) = results.included_alignment().unwrap() {
             let amino = hmm.abc_type == AlphabetType::Amino;
             write_msa(&mut ali, &msa, MsaFormat::Stockholm, amino).unwrap();
         }
@@ -69,7 +69,7 @@ fn tutorial_globins_match_cli() {
     let hmm_path = root().join("hmmer/tutorial/globins4.hmm");
     let seq_path = root().join("hmmer/tutorial/globins45.fa");
     let models = hmmfile::read_hmm_file_auto(&hmm_path).unwrap();
-    let targets = read_targets(&seq_path, &Alphabet::new(models[0].abc_type));
+    let targets = read_targets(&seq_path, &Alphabet::new(models[0].abc_type).unwrap());
 
     let cli_out = cli("globins", &[], &hmm_path, &seq_path);
     assert_same_as_cli(&cli_out, &api(&models, &targets, &SearchOptions::default()));
@@ -89,7 +89,7 @@ fn pfam_models_with_gathering_cutoffs_match_cli() {
     }
     std::fs::write(&hmm_path, text).unwrap();
     let seq_path = root().join("test_data/human_swissprot_2k.fasta");
-    let targets = read_targets(&seq_path, &Alphabet::new(models[0].abc_type));
+    let targets = read_targets(&seq_path, &Alphabet::new(models[0].abc_type).unwrap());
 
     let cli_out = cli("pfam3", &["--cut_ga", "--cpu", "4"], &hmm_path, &seq_path);
     let mut options = SearchOptions::default();
@@ -102,7 +102,7 @@ fn thread_count_and_batch_size_do_not_change_results() {
     let hmm = &hmmfile::read_hmm_file_auto(&root().join("test_data/zf_C2H2_pfam.hmm")).unwrap()[0];
     let targets = read_targets(
         &root().join("test_data/human_swissprot_2k.fasta"),
-        &Alphabet::new(hmm.abc_type),
+        &Alphabet::new(hmm.abc_type).unwrap(),
     );
     let mut expected = None;
     for (threads, batch_size) in [(1, 4096), (0, 4096), (3, 7), (2, 1)] {

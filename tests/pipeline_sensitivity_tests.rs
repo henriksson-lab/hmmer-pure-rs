@@ -41,17 +41,18 @@ fn read_hmm_from_cm(cm_path: &Path) -> hmmer_pure_rs::hmm::Hmm {
 
 fn run_pipeline(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<(usize, usize, f32)> {
     use hmmer_pure_rs::*;
-    let abc = alphabet::Alphabet::new(hmm.abc_type);
+    let abc = alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg_obj = bg::Bg::new(&abc);
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL);
+    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
     let mut om = simd::oprofile::OProfile::convert(&gm);
     let mut pli = pipeline::Pipeline::new();
     pli.new_model(&gm);
     let mut th = tophits::TopHits::new();
     let dsq = abc.digitize(seq);
     let sq = sequence::Sequence::from_digital("target", dsq).unwrap();
-    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th);
+    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th)
+        .unwrap();
     th.hits
         .iter()
         .flat_map(|h| {
@@ -145,10 +146,10 @@ fn ssv_sensitivity_ecoli_genome() {
     }
 
     use hmmer_pure_rs::*;
-    let abc = alphabet::Alphabet::new(hmm.abc_type);
+    let abc = alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg_obj = bg::Bg::new(&abc);
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(&hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL);
+    profile::profile_config(&hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
     let om = simd::oprofile::OProfile::convert(&gm);
     let dsq = abc.digitize(&genome);
 

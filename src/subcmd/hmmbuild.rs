@@ -449,7 +449,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         Alphabet::amino()
     } else {
         match msa::guess_alignment_file_alphabet(&input_text, format) {
-            Some(t) => Alphabet::new(t),
+            Some(t) => Alphabet::new(t).unwrap_or_else(|_| {
+                crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format)
+            }),
             None => crate::subcmd::exit_alphabet_guess_failure(&args.msafile, format),
         }
     };

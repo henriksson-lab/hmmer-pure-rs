@@ -274,7 +274,7 @@ mod tests {
         .next()
         .unwrap();
 
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
 
         let neff = entropy_weight(&mut hmm, &bg, PriorStrategy::Default, None, None);

@@ -73,7 +73,7 @@ impl HmmDatabase {
                 other.name
             )));
         }
-        let abc = Alphabet::new(abc_type);
+        let abc = Alphabet::new(abc_type)?;
         let mut bg = Bg::new(&abc);
         bg.set_length(400);
         crate::util::simd_env::init();
@@ -81,10 +81,10 @@ impl HmmDatabase {
             .iter()
             .map(|hmm| {
                 let mut gm = Profile::new(hmm.m, &abc);
-                profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL);
-                OProfile::convert(&gm)
+                profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL)?;
+                Ok(OProfile::convert(&gm))
             })
-            .collect();
+            .collect::<HmmerResult<_>>()?;
         Ok(Self { hmms, profiles })
     }
 

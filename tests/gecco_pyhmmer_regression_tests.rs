@@ -282,10 +282,11 @@ fn run_api_full_precision(hmm_path: &str, proteins_path: &str) -> Vec<FullPrecis
 
     let mut rows = Vec::new();
     for hmm_profile in &hmms {
-        let abc = hmmer::Alphabet::new(hmm_profile.abc_type);
+        let abc = hmmer::Alphabet::new(hmm_profile.abc_type).unwrap();
         let mut bg = hmmer::Bg::new(&abc);
         let mut gm = hmmer::Profile::new(hmm_profile.m, &abc);
-        hmmer::profile::profile_config(hmm_profile, &bg, &mut gm, 100, hmmer::profile::P7_LOCAL);
+        hmmer::profile::profile_config(hmm_profile, &bg, &mut gm, 100, hmmer::profile::P7_LOCAL)
+            .unwrap();
         bg.set_filter(hmm_profile.m, &hmm_profile.compo);
         let mut om = hmmer::OProfile::convert(&gm);
         let mut pli = hmmer::Pipeline::new();
@@ -306,14 +307,17 @@ fn run_api_full_precision(hmm_path: &str, proteins_path: &str) -> Vec<FullPrecis
             let mut local_bg = bg.clone();
             local_bg.set_length(seq.n);
             let mut local_hits = hmmer::TopHits::new();
-            if pli.run(
-                &mut gm,
-                &mut om,
-                &local_bg,
-                hmm_profile,
-                seq,
-                &mut local_hits,
-            ) {
+            if pli
+                .run(
+                    &mut gm,
+                    &mut om,
+                    &local_bg,
+                    hmm_profile,
+                    seq,
+                    &mut local_hits,
+                )
+                .unwrap()
+            {
                 hits.hits.extend(local_hits.hits.into_iter());
             }
         }

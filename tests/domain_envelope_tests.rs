@@ -54,11 +54,11 @@ struct DomainResult {
 fn run_p7_pipeline_full(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<DomainResult> {
     use hmmer_pure_rs::*;
 
-    let abc = alphabet::Alphabet::new(hmm.abc_type);
+    let abc = alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg_obj = bg::Bg::new(&abc);
 
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL);
+    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
 
     let mut om = simd::oprofile::OProfile::convert(&gm);
 
@@ -69,7 +69,8 @@ fn run_p7_pipeline_full(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<Domain
     let dsq = abc.digitize(seq);
     let sq = sequence::Sequence::from_digital("test", dsq).unwrap();
 
-    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th);
+    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th)
+        .unwrap();
 
     let mut results = Vec::new();
     for h in &th.hits {
@@ -89,11 +90,11 @@ fn run_p7_pipeline_full(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<Domain
 fn run_p7_pipeline(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<(usize, usize, f32)> {
     use hmmer_pure_rs::*;
 
-    let abc = alphabet::Alphabet::new(hmm.abc_type);
+    let abc = alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg_obj = bg::Bg::new(&abc);
 
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL);
+    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
 
     let mut om = simd::oprofile::OProfile::convert(&gm);
 
@@ -104,7 +105,8 @@ fn run_p7_pipeline(hmm: &hmmer_pure_rs::hmm::Hmm, seq: &[u8]) -> Vec<(usize, usi
     let dsq = abc.digitize(seq);
     let sq = sequence::Sequence::from_digital("test", dsq).unwrap();
 
-    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th);
+    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th)
+        .unwrap();
 
     let mut domains = Vec::new();
     for h in &th.hits {

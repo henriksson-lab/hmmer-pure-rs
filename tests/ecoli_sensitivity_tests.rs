@@ -63,7 +63,7 @@ fn ssv_finds_high_scoring_ecoli_trnas() {
     let seq = read_first_fasta_seq(ecoli_path);
     println!("E. coli genome: {} bp", seq.len());
 
-    let abc = hmmer_pure_rs::alphabet::Alphabet::new(hmm.abc_type);
+    let abc = hmmer_pure_rs::alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg = hmmer_pure_rs::bg::Bg::new(&abc);
     let mut gm = hmmer_pure_rs::profile::Profile::new(hmm.m, &abc);
     hmmer_pure_rs::profile::profile_config(
@@ -72,7 +72,8 @@ fn ssv_finds_high_scoring_ecoli_trnas() {
         &mut gm,
         200,
         hmmer_pure_rs::profile::P7_LOCAL,
-    );
+    )
+    .unwrap();
     let om = hmmer_pure_rs::simd::oprofile::OProfile::convert(&gm);
 
     let dsq = abc.digitize(&seq);

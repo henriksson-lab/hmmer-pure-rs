@@ -58,7 +58,7 @@ impl<'h> Emitter<'h> {
         if hmm.abc_type == AlphabetType::Unknown {
             return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
         }
-        let alphabet = Alphabet::new(hmm.abc_type);
+        let alphabet = Alphabet::new(hmm.abc_type)?;
         let background = Bg::new(&alphabet);
         let profile = match source {
             EmitSource::Model => None,
@@ -69,7 +69,7 @@ impl<'h> Emitter<'h> {
                 let length = i32::try_from(target_length)
                     .map_err(|_| HmmerError::InvalidArg("target_length must fit in i32".into()))?;
                 let mut gm = Profile::new(hmm.m, &alphabet);
-                profile_config(hmm, &background, &mut gm, length, mode.into());
+                profile_config(hmm, &background, &mut gm, length, mode.into())?;
                 Some(gm)
             }
         };
@@ -154,7 +154,7 @@ pub fn consensus(hmm: &Hmm) -> HmmerResult<Vec<u8>> {
     if hmm.abc_type == AlphabetType::Unknown {
         return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
     }
-    Ok(simple_consensus(hmm, &Alphabet::new(hmm.abc_type)))
+    Ok(simple_consensus(hmm, &Alphabet::new(hmm.abc_type)?))
 }
 
 /// The consensus of `hmm` with probability-dependent case (`hmmemit -C`):
@@ -169,7 +169,7 @@ pub fn fancy_consensus(hmm: &Hmm, min_lower: f32, min_upper: f32) -> HmmerResult
     }
     Ok(fancy_consensus_text(
         hmm,
-        &Alphabet::new(hmm.abc_type),
+        &Alphabet::new(hmm.abc_type)?,
         min_lower,
         min_upper,
     ))
@@ -640,7 +640,7 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
 
         let cases = [

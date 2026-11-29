@@ -12,6 +12,7 @@ use crate::alphabet::{Alphabet, Dsq};
 use crate::bg::Bg;
 use crate::builder::Builder;
 use crate::calibrate::CalibrationConfig;
+use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::*;
 
 pub use crate::util::scorematrix::{is_known_builtin_score_matrix_name, ScoreMatrix};
@@ -117,13 +118,9 @@ pub fn seqmodel(
 /// `seq_len` counts residues, with `dsq[1..=seq_len]` holding query codes
 /// from `abc`. `bg` must use that alphabet. `popen` and `pextend` are
 /// probabilities, not score penalties (see [`seqmodel`]). Returns an
-/// annotated, calibrated HMM; this convenience wrapper panics if score
-/// system setup or calibration fails. Use the fallible matrix variants
-/// when those errors need to be handled.
-#[allow(
-    clippy::expect_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
+/// annotated, calibrated HMM. Returns [`HmmerError::Alphabet`] if `abc` has
+/// no default score matrix (unknown alphabet type), or
+/// [`HmmerError::General`] if score system setup or calibration fails.
 pub fn build_single_seq_hmm(
     name: &str,
     dsq: &[Dsq],
@@ -132,12 +129,13 @@ pub fn build_single_seq_hmm(
     bg: &Bg,
     popen: f32,
     pextend: f32,
-) -> Hmm {
+) -> HmmerResult<Hmm> {
     let matrix_name = ScoreMatrix::default_builtin_name(abc.abc_type);
-    let matrix = ScoreMatrix::builtin_for_alphabet(matrix_name, abc)
-        .expect("default score matrix should be a built-in for this alphabet");
+    let matrix = ScoreMatrix::builtin_for_alphabet(matrix_name, abc).map_err(|e| {
+        HmmerError::Alphabet(format!("no default score matrix for this alphabet: {e}"))
+    })?;
     build_single_seq_hmm_with_matrix(name, dsq, seq_len, abc, bg, &matrix, popen, pextend)
-        .expect("default score matrix should be valid")
+        .map_err(HmmerError::General)
 }
 
 /// As [`build_single_seq_hmm`], with an explicit score matrix.
@@ -202,7 +200,6 @@ pub fn build_single_seq_hmm_with_matrix_and_calibration(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::alphabet::AlphabetType;
 
     /// F3: single-seq consensus is case-thresholded like C's
     /// `p7_hmm_SetConsensus` (`p7_hmm.c:720-721`): a residue whose own
@@ -210,14 +207,14 @@ mod tests {
     /// lower-cased, otherwise upper-cased.
     #[test]
     fn single_seq_consensus_case_thresholded() {
-        let abc = Alphabet::new(AlphabetType::Amino);
+        let abc = Alphabet::amino();
         let bg = Bg::new(&abc);
         let seq = b"ACDEFGHIKLMNPQRSTVWY";
         let mut dsq = vec![0u8; seq.len() + 2];
         for (i, &c) in seq.iter().enumerate() {
             dsq[i + 1] = abc.digitize_symbol(c);
         }
-        let hmm = build_single_seq_hmm("q", &dsq, seq.len(), &abc, &bg, 0.02, 0.4);
+        let hmm = build_single_seq_hmm("q", &dsq, seq.len(), &abc, &bg, 0.02, 0.4).unwrap();
         let cons = hmm.consensus.as_ref().expect("consensus set");
         for node in 1..=hmm.m {
             let residue = dsq[node] as usize;
@@ -249,14 +246,14 @@ mod tests {
     /// BLOSUM62 and panicked here, and no single-sequence path set `max_length`.
     #[test]
     fn single_seq_dna_builds_and_sets_max_length() {
-        let abc = Alphabet::new(AlphabetType::Dna);
+        let abc = Alphabet::dna();
         let bg = Bg::new(&abc);
         let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT";
         let mut dsq = vec![0u8; seq.len() + 2];
         for (i, &c) in seq.iter().enumerate() {
             dsq[i + 1] = abc.digitize_symbol(c);
         }
-        let hmm = build_single_seq_hmm("q", &dsq, seq.len(), &abc, &bg, 0.03125, 0.75);
+        let hmm = build_single_seq_hmm("q", &dsq, seq.len(), &abc, &bg, 0.03125, 0.75).unwrap();
         assert_eq!(hmm.m, seq.len());
         assert!(
             hmm.max_length > 0,
@@ -269,14 +266,14 @@ mod tests {
     /// `eslDNA || eslRNA` (p7_builder.c:512).
     #[test]
     fn single_seq_amino_leaves_max_length_unset() {
-        let abc = Alphabet::new(AlphabetType::Amino);
+        let abc = Alphabet::amino();
         let bg = Bg::new(&abc);
         let seq = b"ACDEFGHIKLMNPQRSTVWY";
         let mut dsq = vec![0u8; seq.len() + 2];
         for (i, &c) in seq.iter().enumerate() {
             dsq[i + 1] = abc.digitize_symbol(c);
         }
-        let hmm = build_single_seq_hmm("q", &dsq, seq.len(), &abc, &bg, 0.02, 0.4);
+        let hmm = build_single_seq_hmm("q", &dsq, seq.len(), &abc, &bg, 0.02, 0.4).unwrap();
         assert_eq!(hmm.max_length, -1);
     }
 }

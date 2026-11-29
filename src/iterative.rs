@@ -358,7 +358,7 @@ impl Round<'_> {
             Some((&owner.query, &owner.query_trace)),
             true, // p7_ALL_CONSENSUS_COLS (jackhmmer.c)
             &format!("{}-i{}", owner.query.name, self.number),
-        )
+        )?
         .map(|mut msa| {
             if !owner.query.desc.is_empty() {
                 msa.desc = Some(owner.query.desc.clone());

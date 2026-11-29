@@ -596,7 +596,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             // C hmmsearch.c:554-572: after the "//" line, build the
             // included-domain MSA, write it, then echo the confirmation line
             // (carrying the MSA's nseq) to stdout.
-            let line = match results.included_alignment() {
+            let line = match results
+                .included_alignment()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_error(e))
+            {
                 Some(msa) => {
                     crate::report::write_tophits_alignment_msa_stockholm(f, &msa, textw)
                         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));

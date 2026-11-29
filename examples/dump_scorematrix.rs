@@ -5,7 +5,7 @@ use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::util::scorematrix::{joint_to_conditional_on_query, ScoreMatrix};
 
 fn run(abc_type: AlphabetType, mxname: &str) {
-    let abc = Alphabet::new(abc_type);
+    let abc = Alphabet::new(abc_type).unwrap();
     let bg = Bg::new(&abc);
     let mut s = ScoreMatrix::create(&abc);
     s.set(mxname, &abc).expect("set");

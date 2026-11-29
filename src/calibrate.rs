@@ -264,7 +264,7 @@ fn calibrate_msv(
     bg.set_length(l);
 
     let mut gm = Profile::new(hmm.m, abc);
-    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL);
+    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
     let om = OProfile::convert(&gm);
     let maxsc = msv_overflow_maxsc(om.base_b, om.scale_b);
 
@@ -301,7 +301,7 @@ fn calibrate_viterbi(
     bg.set_length(l);
 
     let mut gm = Profile::new(hmm.m, abc);
-    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL);
+    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
     let om = OProfile::convert(&gm);
     let maxsc = viterbi_overflow_maxsc(om.base_w, om.scale_w);
 
@@ -342,7 +342,7 @@ fn calibrate_forward(
     bg.set_length(l);
 
     let mut gm = Profile::new(hmm.m, abc);
-    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL);
+    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
     let om = OProfile::convert(&gm);
 
     let mut scores = Vec::with_capacity(n);
@@ -414,7 +414,7 @@ mod tests {
         .next()
         .unwrap();
 
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
 
         // Save original params
@@ -456,7 +456,7 @@ mod lambda_test {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
 
         // Compute H (mean relative entropy) in bits (log2) to match C

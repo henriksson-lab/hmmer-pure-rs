@@ -71,7 +71,7 @@ pub fn model_columns(
             if alphabet == AlphabetType::Unknown {
                 return Err(HmmerError::Alphabet("alphabet is unknown".into()));
             }
-            let abc = Alphabet::new(alphabet);
+            let abc = Alphabet::new(alphabet)?;
             msa.validate_digitizable(&abc)?;
             builder::model_mask_from_msa(
                 msa,

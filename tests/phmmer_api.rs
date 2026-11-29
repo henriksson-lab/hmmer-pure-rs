@@ -52,7 +52,7 @@ fn api(
         results.write_tblout(&mut out[1], i == 0).unwrap();
         results.write_domtblout(&mut out[2], i == 0).unwrap();
         results.write_pfamtblout(&mut out[3]).unwrap();
-        if let Some(msa) = results.included_alignment() {
+        if let Some(msa) = results.included_alignment().unwrap() {
             write_msa(&mut out[4], &msa, MsaFormat::Stockholm, true).unwrap();
         }
     }

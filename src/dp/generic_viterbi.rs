@@ -133,10 +133,10 @@ mod tests {
         .into_iter()
         .next()
         .unwrap();
-        let abc = Alphabet::new(hmm.abc_type);
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
         let mut gm = Profile::new(hmm.m, &abc);
-        crate::profile::profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL);
+        crate::profile::profile_config(&hmm, &bg, &mut gm, 20, P7_LOCAL).unwrap();
         (hmm, abc, bg, gm)
     }
 

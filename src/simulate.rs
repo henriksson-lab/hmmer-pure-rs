@@ -135,7 +135,7 @@ pub fn simulate(
     let l = options.length;
     let l_i32 =
         i32::try_from(l).map_err(|_| HmmerError::InvalidArg("length must fit in i32".into()))?;
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type)?;
     let mut bg = match options.background {
         SimBackground::Flat => Bg::new_uniform(&abc),
         _ => Bg::new(&abc),
@@ -146,8 +146,8 @@ pub fn simulate(
         bg.fhmm_e1 = bg.f.clone();
     }
     let mut gm = Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg, &mut gm, l_i32, options.mode.into());
-    let expected = calibrated_model_params(options, hmm, &abc, &bg, rng);
+    profile::profile_config(hmm, &bg, &mut gm, l_i32, options.mode.into())?;
+    let expected = calibrated_model_params(options, hmm, &abc, &bg, rng)?;
     if !options.length_model {
         elide_length_model(&mut gm, &mut bg);
     }
@@ -202,19 +202,21 @@ fn calibrated_model_params(
     abc: &Alphabet,
     bg: &Bg,
     rng: &mut Mt19937,
-) -> ExpectedParams {
+) -> HmmerResult<ExpectedParams> {
     let lambda = p7_lambda(hmm, bg) as f64;
     let c = &options.calibration;
     let l = options.length;
     let mu = match options.algorithm {
-        SimAlgorithm::Msv => calibrate_msv_mu(hmm, abc, bg, l, c.em_l, c.em_n, lambda, rng),
-        SimAlgorithm::Viterbi => calibrate_viterbi_mu(hmm, abc, bg, l, c.ev_l, c.ev_n, lambda, rng),
+        SimAlgorithm::Msv => calibrate_msv_mu(hmm, abc, bg, l, c.em_l, c.em_n, lambda, rng)?,
+        SimAlgorithm::Viterbi => {
+            calibrate_viterbi_mu(hmm, abc, bg, l, c.ev_l, c.ev_n, lambda, rng)?
+        }
         SimAlgorithm::Forward => {
-            calibrate_forward_tau(hmm, abc, bg, l, c.ef_l, c.ef_n, c.eft, lambda, rng)
+            calibrate_forward_tau(hmm, abc, bg, l, c.ef_l, c.ef_n, c.eft, lambda, rng)?
         }
         SimAlgorithm::Hybrid => 0.0,
     };
-    ExpectedParams { mu, lambda }
+    Ok(ExpectedParams { mu, lambda })
 }
 
 fn calibrate_msv_mu(
@@ -226,7 +228,7 @@ fn calibrate_msv_mu(
     n: usize,
     lambda: f64,
     rng: &mut Mt19937,
-) -> f64 {
+) -> HmmerResult<f64> {
     let scores = simulate_optimized_calibration_scores(
         hmm,
         abc,
@@ -236,8 +238,8 @@ fn calibrate_msv_mu(
         n,
         rng,
         OptimizedCalibrationMode::Msv,
-    );
-    gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0)
+    )?;
+    Ok(gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0))
 }
 
 fn calibrate_viterbi_mu(
@@ -249,7 +251,7 @@ fn calibrate_viterbi_mu(
     n: usize,
     lambda: f64,
     rng: &mut Mt19937,
-) -> f64 {
+) -> HmmerResult<f64> {
     let scores = simulate_optimized_calibration_scores(
         hmm,
         abc,
@@ -259,8 +261,8 @@ fn calibrate_viterbi_mu(
         n,
         rng,
         OptimizedCalibrationMode::Viterbi,
-    );
-    gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0)
+    )?;
+    Ok(gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0))
 }
 
 fn calibrate_forward_tau(
@@ -273,7 +275,7 @@ fn calibrate_forward_tau(
     tailp: f64,
     lambda: f64,
     rng: &mut Mt19937,
-) -> f64 {
+) -> HmmerResult<f64> {
     let scores = simulate_optimized_calibration_scores(
         hmm,
         abc,
@@ -283,13 +285,13 @@ fn calibrate_forward_tau(
         n,
         rng,
         OptimizedCalibrationMode::Forward,
-    );
+    )?;
     let (gmu, glam) = gumbel::fit_complete(&scores).unwrap_or_else(|_| fallback_gumbel(&scores));
     let tau = gumbel::invcdf(1.0 - tailp, gmu, glam) + c_log_f64(tailp) / lambda;
     if tau.is_finite() {
-        tau
+        Ok(tau)
     } else {
-        fallback_exponential(&scores).0
+        Ok(fallback_exponential(&scores).0)
     }
 }
 
@@ -308,11 +310,11 @@ fn simulate_optimized_calibration_scores(
     n: usize,
     rng: &mut Mt19937,
     mode: OptimizedCalibrationMode,
-) -> Vec<f64> {
+) -> HmmerResult<Vec<f64>> {
     let mut bg = bg.clone();
     bg.set_length(sim_l);
     let mut gm = Profile::new(hmm.m, abc);
-    profile::profile_config(hmm, &bg, &mut gm, sim_l as i32, P7_LOCAL);
+    profile::profile_config(hmm, &bg, &mut gm, sim_l as i32, P7_LOCAL)?;
     let mut om = OProfile::convert(&gm);
     om.reconfig_length(l as i32);
     bg.set_length(l);
@@ -345,7 +347,7 @@ fn simulate_optimized_calibration_scores(
     if scores.is_empty() {
         scores.push(0.0);
     }
-    scores
+    Ok(scores)
 }
 
 fn optimized_msv_filter_score(dsq: &[u8], l: usize, om: &OProfile, maxsc: f32) -> f32 {

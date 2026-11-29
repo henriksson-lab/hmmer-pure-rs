@@ -46,7 +46,7 @@ fn main() -> HmmerResult<()> {
     };
 
     // Read the targets once, in the queries' alphabet.
-    let alphabet = hmmer_pure_rs::Alphabet::new(first.abc_type);
+    let alphabet = hmmer_pure_rs::Alphabet::new(first.abc_type).unwrap();
     let mut file = open_seq_file(Path::new(seq_path), &alphabet)?;
     let mut targets = Vec::new();
     let mut sq = Sequence::new();
@@ -67,7 +67,7 @@ fn main() -> HmmerResult<()> {
 
         results.write_report(&mut out, &report)?;
         results.write_tblout(&mut tblout, i == 0)?;
-        if let Some(msa) = results.included_alignment() {
+        if let Some(msa) = results.included_alignment()? {
             let amino = hmm.abc_type == AlphabetType::Amino;
             write_msa(&mut out, &msa, MsaFormat::Stockholm, amino)?;
         }

@@ -43,11 +43,11 @@ fn run_p7_timed(
 ) -> (Vec<(usize, usize, f32)>, std::time::Duration) {
     use hmmer_pure_rs::*;
 
-    let abc = alphabet::Alphabet::new(hmm.abc_type);
+    let abc = alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg_obj = bg::Bg::new(&abc);
 
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL);
+    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
     let mut om = simd::oprofile::OProfile::convert(&gm);
 
     let mut pli = pipeline::Pipeline::new();
@@ -58,7 +58,8 @@ fn run_p7_timed(
     let sq = sequence::Sequence::from_digital("target", dsq).unwrap();
 
     let start = Instant::now();
-    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th);
+    pli.run(&mut gm, &mut om, &bg_obj, hmm, &sq, &mut th)
+        .unwrap();
     let elapsed = start.elapsed();
 
     let mut domains = Vec::new();
@@ -78,11 +79,11 @@ fn run_p7_longtarget_timed(
 ) -> (Vec<(usize, usize, f32)>, std::time::Duration) {
     use hmmer_pure_rs::*;
 
-    let abc = alphabet::Alphabet::new(hmm.abc_type);
+    let abc = alphabet::Alphabet::new(hmm.abc_type).unwrap();
     let bg_obj = bg::Bg::new(&abc);
 
     let mut gm = profile::Profile::new(hmm.m, &abc);
-    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL);
+    profile::profile_config(hmm, &bg_obj, &mut gm, 200, profile::P7_LOCAL).unwrap();
     let om = simd::oprofile::OProfile::convert(&gm);
     let max_length = (hmm.m * 4) as i32;
 

@@ -32,7 +32,7 @@ fn fasta(name: &str, text: &[u8]) -> String {
 
 fn sequences(source: EmitSource, n: usize, seed: u32) -> String {
     let hmm = fn3();
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type).unwrap();
     let emitter = Emitter::new(&hmm, source).unwrap();
     let mut rng = MersenneTwister::new(seed);
     (1..=n)

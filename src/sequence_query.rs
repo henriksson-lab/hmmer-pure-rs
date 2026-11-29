@@ -124,7 +124,7 @@ impl SequenceModelBuilder {
         if alphabet == AlphabetType::Unknown {
             return Err(HmmerError::Alphabet("query alphabet is unknown".into()));
         }
-        let abc = Alphabet::new(alphabet);
+        let abc = Alphabet::new(alphabet)?;
         let bg = match &scoring.background {
             Some(bg) if bg.f.len() != abc.k => {
                 return Err(HmmerError::Alphabet(

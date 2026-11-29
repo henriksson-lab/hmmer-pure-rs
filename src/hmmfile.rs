@@ -848,7 +848,7 @@ fn read_one_hmm_with_format<B: BufRead>(
         flags |= P7H_STATS;
     }
 
-    let abc = crate::alphabet::Alphabet::new(abc_type);
+    let abc = crate::alphabet::Alphabet::new(abc_type)?;
     let k = abc.k;
 
     // Skip the transition label line ("m->m m->i ...")
@@ -1142,7 +1142,7 @@ fn validate_alphabet_header(line: &str, abc_type: AlphabetType) -> HmmerResult<(
             "HMM alphabet header appeared before ALPH".to_string(),
         ));
     }
-    let abc = Alphabet::new(abc_type);
+    let abc = Alphabet::new(abc_type)?;
     let fields: Vec<&str> = line.split_whitespace().skip(1).collect();
     if fields.len() != abc.k {
         return Err(HmmerError::Format(format!(
@@ -1502,7 +1502,7 @@ pub fn write_hmm_with_format<W: std::io::Write>(
     }
 
     // Alphabet header
-    let abc = crate::alphabet::Alphabet::new(hmm.abc_type);
+    let abc = crate::alphabet::Alphabet::new(hmm.abc_type)?;
     write!(w, "HMM     ").map_err(HmmerError::Io)?;
     for i in 0..k {
         write!(w, "     {}   ", abc.sym[i] as char).map_err(HmmerError::Io)?;
@@ -1602,7 +1602,7 @@ pub fn write_hmm_with_format<W: std::io::Write>(
 /// and may leave partial output; conversion cannot preserve HMMER3-specific
 /// statistics and annotations.
 pub fn write_hmm_h2_ascii<W: std::io::Write>(w: &mut W, hmm: &Hmm) -> HmmerResult<()> {
-    let abc = Alphabet::new(hmm.abc_type);
+    let abc = Alphabet::new(hmm.abc_type)?;
     let bg = crate::bg::Bg::new(&abc);
     let k = hmm.abc_k;
 
@@ -1942,7 +1942,7 @@ mod tests {
     }
 
     fn minimal_hmm(name: &str, abc_type: AlphabetType) -> Hmm {
-        let abc = Alphabet::new(abc_type);
+        let abc = Alphabet::new(abc_type).unwrap();
         let mut hmm = Hmm::new(1, abc_type, abc.k);
         hmm.name = name.to_string();
         hmm
