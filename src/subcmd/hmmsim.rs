@@ -18,24 +18,16 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
-use hmmer_pure_rs::calibrate::p7_lambda;
-use hmmer_pure_rs::dp::generic_fwdback::{g_forward, g_hybrid};
-use hmmer_pure_rs::dp::generic_msv::g_msv;
-use hmmer_pure_rs::dp::generic_viterbi::g_viterbi;
-use hmmer_pure_rs::dp::gmx::Gmx;
-use hmmer_pure_rs::hmm::Hmm;
+use hmmer_pure_rs::calibrate::CalibrationConfig;
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::output::{fmt_fixed4, fmt_fixed6, fmt_g};
-use hmmer_pure_rs::profile::{
-    self, Profile, P7P_C, P7P_J, P7P_LOOP, P7P_MOVE, P7P_N, P7_GLOCAL, P7_LOCAL, P7_UNIGLOCAL,
-    P7_UNILOCAL,
+use hmmer_pure_rs::profile::SearchMode;
+use hmmer_pure_rs::simulate::{
+    fallback_exponential, fallback_gumbel, simulate, ExpectedParams as ModelParams,
+    SimAlgorithm as ScoreMode, SimBackground, SimulateOptions,
 };
-use hmmer_pure_rs::simd::oprofile::OProfile;
 use hmmer_pure_rs::stats::{exponential, gumbel};
-use hmmer_pure_rs::trace::{g_trace, State};
-use hmmer_pure_rs::util::cmath::{c_log_f64, c_logf_to_f32, c_sqrt_f64, ESL_CONST_LOG2};
+use hmmer_pure_rs::util::cmath::{c_log_f64, c_sqrt_f64};
 use hmmer_pure_rs::util::random::Mt19937;
 
 #[derive(Parser)]
@@ -279,39 +271,57 @@ pub fn run(args: Vec<String>) -> ExitCode {
     }
 
     let hmm = &hmms[0];
-    let abc = Alphabet::new(hmm.abc_type);
-    let mut bg = if args.bgflat {
-        Bg::new_uniform(&abc)
+    let score_mode = if args.forward {
+        ScoreMode::Forward
+    } else if args.hybrid {
+        ScoreMode::Hybrid
+    } else if args.msv {
+        ScoreMode::Msv
     } else {
-        Bg::new(&abc)
+        ScoreMode::Viterbi
     };
-    if args.bgcomp {
-        bg.f = profile::hmm_average_match_composition(hmm);
-        bg.fhmm_e0 = bg.f.clone();
-        bg.fhmm_e1 = bg.f.clone();
-    }
+    let mut options = SimulateOptions::default();
+    options.samples = args.n;
+    options.length = args.l;
+    options.algorithm = score_mode;
+    options.msv_nu = nu;
+    options.mode = if args.sw {
+        SearchMode::LocalUnihit
+    } else if args.ls {
+        SearchMode::GlocalMultihit
+    } else if args.s {
+        SearchMode::GlocalUnihit
+    } else {
+        SearchMode::LocalMultihit
+    };
+    options.background = if args.bgcomp {
+        SimBackground::ModelComposition
+    } else if args.bgflat {
+        SimBackground::Flat
+    } else {
+        SimBackground::Default
+    };
+    options.length_model = !args.no_lengthmodel;
+    options.calibration = CalibrationConfig {
+        em_l: args.em_l,
+        em_n: args.em_n,
+        ev_l: args.ev_l,
+        ev_n: args.ev_n,
+        ef_l: args.ef_l,
+        ef_n: args.ef_n,
+        eft: args.eft,
+    };
     // Match C esl_randomness_Create(uint32_t): a negative int seed is
     // reinterpreted as its wrapping u32; only an exact 0 picks an arbitrary
     // clock seed (handled inside Mt19937::new via resolve_seed).
     let mut rng = Mt19937::new(args.seed as u32);
-    let score_mode = score_mode_from_args(&args);
-
-    let mut gm = Profile::new(hmm.m, &abc);
-    let mode = if args.sw {
-        P7_UNILOCAL
-    } else if args.ls {
-        P7_GLOCAL
-    } else if args.s {
-        P7_UNIGLOCAL
-    } else {
-        P7_LOCAL
-    };
-    profile::profile_config(hmm, &bg, &mut gm, args.l as i32, mode);
-    let model_params = calibrated_model_params(score_mode, hmm, &abc, &bg, &args, &mut rng);
-    if args.no_lengthmodel {
-        elide_length_model(&mut gm, &mut bg);
-    }
-    bg.set_length(args.l);
+    let sim = simulate(hmm, &options, &mut rng).unwrap_or_else(|e| {
+        eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+        std::process::exit(1);
+    });
+    let model_params = sim.expected;
+    let scores = sim.scores;
+    let alilens = sim.alignment_lengths;
 
     let mut out: Box<dyn Write> = match args.outfile {
         Some(ref path) => Box::new(std::fs::File::create(path).unwrap_or_else(|e| {
@@ -320,47 +330,9 @@ pub fn run(args: Vec<String>) -> ExitCode {
         })),
         None => Box::new(std::io::stdout()),
     };
-
-    let mut scores = Vec::with_capacity(args.n);
-    let mut alilens = Vec::with_capacity(args.n);
-
-    for _ in 0..args.n {
-        let mut dsq = vec![hmmer_pure_rs::alphabet::DSQ_SENTINEL];
-        for _ in 0..args.l {
-            dsq.push(rng.sample_residue(&bg.f));
-        }
-        dsq.push(hmmer_pure_rs::alphabet::DSQ_SENTINEL);
-
-        let null_sc = bg.null_one(args.l);
-        let mut gx = Gmx::new(gm.m, args.l);
-
-        let bits = if args.forward {
-            let sc = g_forward(&dsq, args.l, &gm, &mut gx);
-            ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32
-        } else if args.hybrid {
-            let sc = g_hybrid(&dsq, args.l, &gm, &mut gx);
-            ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32
-        } else if args.msv {
-            let sc = g_msv(&dsq, args.l, &gm, &mut gx, nu);
-            ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32
-        } else {
-            let sc = g_viterbi(&dsq, args.l, &gm, &mut gx);
-            ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32
-        };
-
-        let alilen = if score_mode == ScoreMode::Viterbi {
-            let tr = g_trace(&dsq, args.l, &gm, &gx);
-            tr.st
-                .iter()
-                .filter(|&&state| matches!(state, State::M | State::D | State::I))
-                .count()
-        } else {
-            args.l
-        };
-        scores.push(bits as f64);
-        alilens.push(alilen);
-        if args.verbose {
-            writeln!(out, "{:.3}", bits as f64).unwrap();
+    if args.verbose {
+        for bits in &scores {
+            writeln!(out, "{:.3}", bits).unwrap();
         }
     }
 
@@ -399,218 +371,6 @@ pub fn run(args: Vec<String>) -> ExitCode {
 fn arg_was_used(args: &[String], flag: &str) -> bool {
     args.iter()
         .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScoreMode {
-    Viterbi,
-    Forward,
-    Hybrid,
-    Msv,
-}
-
-fn score_mode_from_args(args: &Args) -> ScoreMode {
-    if args.forward {
-        ScoreMode::Forward
-    } else if args.hybrid {
-        ScoreMode::Hybrid
-    } else if args.msv {
-        ScoreMode::Msv
-    } else {
-        ScoreMode::Viterbi
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ModelParams {
-    mu: f64,
-    lambda: f64,
-}
-
-fn calibrated_model_params(
-    score_mode: ScoreMode,
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    args: &Args,
-    rng: &mut Mt19937,
-) -> ModelParams {
-    let lambda = p7_lambda(hmm, bg) as f64;
-    match score_mode {
-        ScoreMode::Msv => ModelParams {
-            mu: calibrate_msv_mu(hmm, abc, bg, args.l, args.em_l, args.em_n, lambda, rng),
-            lambda,
-        },
-        ScoreMode::Viterbi => ModelParams {
-            mu: calibrate_viterbi_mu(hmm, abc, bg, args.l, args.ev_l, args.ev_n, lambda, rng),
-            lambda,
-        },
-        ScoreMode::Forward => ModelParams {
-            mu: calibrate_forward_tau(
-                hmm, abc, bg, args.l, args.ef_l, args.ef_n, args.eft, lambda, rng,
-            ),
-            lambda,
-        },
-        ScoreMode::Hybrid => ModelParams { mu: 0.0, lambda },
-    }
-}
-
-fn calibrate_msv_mu(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    lambda: f64,
-    rng: &mut Mt19937,
-) -> f64 {
-    let scores = simulate_optimized_calibration_scores(
-        hmm,
-        abc,
-        bg,
-        sim_l,
-        l,
-        n,
-        rng,
-        OptimizedCalibrationMode::Msv,
-    );
-    gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0)
-}
-
-fn calibrate_viterbi_mu(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    lambda: f64,
-    rng: &mut Mt19937,
-) -> f64 {
-    let scores = simulate_optimized_calibration_scores(
-        hmm,
-        abc,
-        bg,
-        sim_l,
-        l,
-        n,
-        rng,
-        OptimizedCalibrationMode::Viterbi,
-    );
-    gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0)
-}
-
-fn calibrate_forward_tau(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    tailp: f64,
-    lambda: f64,
-    rng: &mut Mt19937,
-) -> f64 {
-    let scores = simulate_optimized_calibration_scores(
-        hmm,
-        abc,
-        bg,
-        sim_l,
-        l,
-        n,
-        rng,
-        OptimizedCalibrationMode::Forward,
-    );
-    let (gmu, glam) = gumbel::fit_complete(&scores).unwrap_or_else(|_| fallback_gumbel(&scores));
-    let tau = gumbel::invcdf(1.0 - tailp, gmu, glam) + c_log_f64(tailp) / lambda;
-    if tau.is_finite() {
-        tau
-    } else {
-        fallback_exponential(&scores).0
-    }
-}
-
-enum OptimizedCalibrationMode {
-    Msv,
-    Viterbi,
-    Forward,
-}
-
-fn simulate_optimized_calibration_scores(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    rng: &mut Mt19937,
-    mode: OptimizedCalibrationMode,
-) -> Vec<f64> {
-    let mut bg = bg.clone();
-    bg.set_length(sim_l);
-    let mut gm = Profile::new(hmm.m, abc);
-    profile::profile_config(hmm, &bg, &mut gm, sim_l as i32, P7_LOCAL);
-    let mut om = OProfile::convert(&gm);
-    om.reconfig_length(l as i32);
-    bg.set_length(l);
-    let msv_maxsc = (255.0 - om.base_b as f32) / om.scale_b;
-    let vit_maxsc = (32767.0 - om.base_w as f32) / om.scale_w;
-    let mut scores = Vec::with_capacity(n);
-
-    for _ in 0..n {
-        let mut dsq = Vec::with_capacity(l + 2);
-        dsq.push(hmmer_pure_rs::alphabet::DSQ_SENTINEL);
-        for _ in 0..l {
-            dsq.push(rng.sample_residue(&bg.f));
-        }
-        dsq.push(hmmer_pure_rs::alphabet::DSQ_SENTINEL);
-
-        let sc = match mode {
-            OptimizedCalibrationMode::Msv => optimized_msv_filter_score(&dsq, l, &om, msv_maxsc),
-            OptimizedCalibrationMode::Viterbi => {
-                optimized_viterbi_filter_score(&dsq, l, &om, vit_maxsc)
-            }
-            OptimizedCalibrationMode::Forward => optimized_forward_parser_score(&dsq, l, &om),
-        };
-        let null_sc = bg.null_one(l);
-        let bits = (sc as f64 - null_sc as f64) / ESL_CONST_LOG2;
-        if bits.is_finite() {
-            scores.push(bits);
-        }
-    }
-
-    if scores.is_empty() {
-        scores.push(0.0);
-    }
-    scores
-}
-
-fn optimized_msv_filter_score(dsq: &[u8], l: usize, om: &OProfile, maxsc: f32) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        match unsafe { hmmer_pure_rs::simd::msv_filter::p7_msv_filter(dsq, l, om) } {
-            hmmer_pure_rs::simd::msv_filter::MsvResult::Ok(s) => s,
-            hmmer_pure_rs::simd::msv_filter::MsvResult::Overflow => maxsc,
-        }
-    }
-}
-
-fn optimized_viterbi_filter_score(dsq: &[u8], l: usize, om: &OProfile, maxsc: f32) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        match unsafe { hmmer_pure_rs::simd::vit_filter::p7_viterbi_filter(dsq, l, om) } {
-            hmmer_pure_rs::simd::vit_filter::VitResult::Ok(s) => s,
-            hmmer_pure_rs::simd::vit_filter::VitResult::Overflow => maxsc,
-        }
-    }
-}
-
-fn optimized_forward_parser_score(dsq: &[u8], l: usize, om: &OProfile) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        unsafe { hmmer_pure_rs::simd::fwd_filter::forward_parser(dsq, l, om) }
-    }
 }
 
 fn write_optional_outputs(
@@ -1100,35 +860,6 @@ fn fit_exponential_tail(scores: &[f64], tail_mass: f64) -> (f64, f64) {
     }
 }
 
-fn fallback_gumbel(scores: &[f64]) -> (f64, f64) {
-    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
-    let var = sample_variance(scores, mean).max(1e-6);
-    let lambda = std::f64::consts::PI / c_sqrt_f64(6.0 * var);
-    let euler_gamma = 0.5772156649015329_f64;
-    (mean - euler_gamma / lambda, lambda)
-}
-
-fn fallback_exponential(scores: &[f64]) -> (f64, f64) {
-    let mu = scores.iter().copied().fold(f64::INFINITY, f64::min);
-    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
-    let lambda = 1.0 / (mean - mu).max(1e-6);
-    (mu, lambda)
-}
-
-fn sample_variance(scores: &[f64], mean: f64) -> f64 {
-    if scores.len() < 2 {
-        return 0.0;
-    }
-    scores
-        .iter()
-        .map(|score| {
-            let delta = score - mean;
-            delta * delta
-        })
-        .sum::<f64>()
-        / (scores.len() - 1) as f64
-}
-
 fn sanitize_model_params(mu: f64, lambda: f64, fit_mu: f64, fit_lambda: f64) -> (f64, f64) {
     if mu.is_finite() && lambda.is_finite() && lambda > 0.0 {
         (mu, lambda)
@@ -1141,18 +872,6 @@ fn ranked_scores(scores: &[f64]) -> Vec<f64> {
     let mut ranked = scores.to_vec();
     ranked.sort_by(|a, b| b.total_cmp(a));
     ranked
-}
-
-fn elide_length_model(gm: &mut Profile, bg: &mut Bg) {
-    bg.p1 = 350.0 / 351.0;
-    let loop_sc = c_logf_to_f32(bg.p1);
-    let move_sc = c_logf_to_f32(1.0 - bg.p1);
-    gm.xsc[P7P_N][P7P_LOOP] = loop_sc;
-    gm.xsc[P7P_C][P7P_LOOP] = loop_sc;
-    gm.xsc[P7P_J][P7P_LOOP] = loop_sc;
-    gm.xsc[P7P_N][P7P_MOVE] = move_sc;
-    gm.xsc[P7P_C][P7P_MOVE] = move_sc;
-    gm.xsc[P7P_J][P7P_MOVE] = move_sc;
 }
 
 #[cfg(test)]

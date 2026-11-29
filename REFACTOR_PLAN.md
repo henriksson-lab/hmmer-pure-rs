@@ -445,6 +445,16 @@ Progress:
   status and message differ: C 7 "Alignment input parse error", Rust 1); one
   test that relied on the old acceptance now uses a DNA alignment.
   `tests/alimask_api.rs`, `examples/alimask.rs`.
+- [x] Row 12 hmmsim (2026-11-29). `simulate.rs`: `SimulateOptions { samples,
+  length, algorithm: SimAlgorithm, msv_nu, mode: SearchMode, background:
+  SimBackground, length_model, calibration }`, `simulate(&Hmm, .., &mut
+  Mt19937) -> Simulation { scores, alignment_lengths, expected:
+  ExpectedParams }`. The simulation and expected-parameter calibration moved
+  from the CLI; the DP matrix is now allocated once rather than per sample
+  (-0.6% instructions). The CLI keeps histogram fitting and its reports
+  (they read many CLI-only options). Output identical to the baseline for all
+  algorithms, modes and backgrounds tested. `tests/hmmsim_api.rs`,
+  `examples/hmmsim.rs`.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|

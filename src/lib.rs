@@ -107,6 +107,7 @@ pub mod seqmodel;
 pub mod sequence;
 pub mod sequence_query;
 pub mod simd;
+pub mod simulate;
 pub mod spensemble;
 pub mod ssi;
 pub mod stats;
