@@ -82,6 +82,7 @@ pub mod dsqdata;
 pub mod emit;
 pub mod errors;
 pub mod eweight;
+pub mod fm_build;
 pub mod fm_index;
 pub(crate) mod fm_search;
 pub mod hmm;

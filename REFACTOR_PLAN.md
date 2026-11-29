@@ -455,6 +455,18 @@ Progress:
   (they read many CLI-only options). Output identical to the baseline for all
   algorithms, modes and backgrounds tested. `tests/hmmsim_api.rs`,
   `examples/hmmsim.rs`.
+- [x] Row 13 makehmmerdb (2026-11-29). `fm_build.rs`: `FmBuildOptions {
+  alphabet, forward_only, block_size, sa_freq, bin_length }` and
+  `build_fm_database(fasta: &[u8], ..) -> Vec<u8>` (C's native stream, byte
+  for byte); with `FmDatabase::from_bytes` and `search_fm` a database is
+  built and searched without touching disk. The whole builder (block
+  windows, suffix arrays, occurrence tables, C records, the Rust container)
+  moved from the CLI; the CLI validates, reads the file, prints progress and
+  chooses native or `--container` output. Bytes identical to the baseline for
+  DNA, protein, `--fwd_only`, 1 Mb blocks, `--container`, stdin; +0.1%
+  instructions. `tests/makehmmerdb_api.rs`, `examples/makehmmerdb.rs`.
+  Follow-up: fm_build.rs has its own `Mt19937`; check it against
+  `util::random::Mt19937` and keep one.
 
 | # | Command | API | Effort | Notes / parity risks |
 |---|---|---|---|---|
