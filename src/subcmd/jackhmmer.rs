@@ -689,12 +689,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         writeln!(out, "# target <seqdb> format asserted:  {format}")
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
-    writeln!(
-        out,
-        "# maximum iterations set to:       {}",
-        args.max_iterations
-    )
-    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    // C: esl_opt_IsUsed(go, "-N"), which is false for the default value.
+    if args.max_iterations != 5 {
+        writeln!(
+            out,
+            "# maximum iterations set to:       {}",
+            args.max_iterations
+        )
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    }
     if let Some(output) = &args.output {
         writeln!(
             out,

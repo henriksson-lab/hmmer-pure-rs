@@ -136,6 +136,15 @@ Also new:
 - An asserted alphabet that differs from the model's is an error, as in C.
 - An empty sequence aligns as an all-gap row, as in C, instead of crashing.
 
+**phmmer and jackhmmer**
+
+- A query containing `*` (such as a translated sequence ending in a stop
+  codon) or made only of `X` is searched as in C. The model checks used to
+  reject the all-zero emission row and the `-inf` Forward location parameter
+  that C produces for them.
+- jackhmmer's header lists `-N` only when it is set to a value other than
+  the default, as in C.
+
 **hmmpgmd**
 
 - Workers give each model C's bias-filter background.

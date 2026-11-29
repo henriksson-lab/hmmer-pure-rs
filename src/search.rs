@@ -228,10 +228,10 @@ impl Searcher {
         if hmm
             .evparam
             .iter()
-            .any(|v| !v.is_finite() || *v == EVPARAM_UNSET)
+            .any(|v| v.is_nan() || *v == f32::INFINITY || *v == EVPARAM_UNSET)
             || [P7_MLAMBDA, P7_VLAMBDA, P7_FLAMBDA]
                 .iter()
-                .any(|&i| hmm.evparam[i] <= 0.0)
+                .any(|&i| !(hmm.evparam[i].is_finite() && hmm.evparam[i] > 0.0))
         {
             return Err(HmmerError::NotCalibrated(
                 "search requires a calibrated HMM; calibrate the model before constructing a Searcher".into(),

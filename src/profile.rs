@@ -208,7 +208,12 @@ impl Profile {
                     "model emission row has wrong alphabet size".into(),
                 ));
             }
-            check_distribution(row, "match emissions")?;
+            // A query residue that is a nonresidue (`*`), gap or missing-data
+            // code gets an all-zero row of Q in p7_Seqmodel (Easel's
+            // set_degenerate_probs), and C searches with it; accept that row.
+            if !row.iter().all(|&p| p == 0.0) {
+                check_distribution(row, "match emissions")?;
+            }
         }
         for row in &hmm.t[..hmm.m] {
             check_distribution(&row[MM..=MD], "match transitions")?;

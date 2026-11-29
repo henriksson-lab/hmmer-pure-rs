@@ -14193,3 +14193,68 @@ fn nhmmer_query_models_and_header_match_c() {
         );
     }
 }
+
+/// Queries with a nonresidue `*` (all-zero emission row in p7_Seqmodel) or of
+/// only `X` (Forward mu = -inf after calibration) are searched by C; the Rust
+/// checks on model shape and calibration must not reject them.
+#[test]
+fn sequence_searches_with_stop_codon_or_all_x_queries_match_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let queries = [
+        ("star", ">q\nACDEF*GHIKLMNPQRSTVWY\n"),
+        ("allx", ">x\nXXXXXXXXXXXXXXXX\n"),
+        (
+            "stop",
+            ">s\nMVHLTPEEKSAVTALWGKVNVDEVGGEALGRLLVVYPWTQRFFESFGDLST*\n",
+        ),
+    ];
+    for (name, text) in queries {
+        let query = dir.path().join(format!("{name}.fa"));
+        std::fs::write(&query, text).unwrap();
+        for program in ["phmmer", "jackhmmer"] {
+            let c_tbl = dir.path().join(format!("{name}.{program}.c.tbl"));
+            let r_tbl = dir.path().join(format!("{name}.{program}.r.tbl"));
+            let c = Command::new(format!("{}/hmmer/src/{program}", project_root()))
+                .args(["--tblout", c_tbl.to_str().unwrap()])
+                .args([query.to_str().unwrap(), "hmmer/tutorial/globins45.fa"])
+                .current_dir(project_root())
+                .output()
+                .unwrap();
+            assert!(c.status.success(), "{}", String::from_utf8_lossy(&c.stderr));
+            let r = Command::new(hmmer())
+                .args([program, "--tblout", r_tbl.to_str().unwrap()])
+                .args([query.to_str().unwrap(), "hmmer/tutorial/globins45.fa"])
+                .current_dir(project_root())
+                .output()
+                .unwrap();
+            assert!(
+                r.status.success(),
+                "{program} {name}: {}",
+                String::from_utf8_lossy(&r.stderr)
+            );
+            let untimed = |out: &[u8]| -> String {
+                stdout_without_cpu_header(&String::from_utf8_lossy(out))
+                    .lines()
+                    .filter(|l| {
+                        !l.starts_with("# CPU time")
+                            && !l.starts_with("# Mc/sec")
+                            && !l.starts_with("# per-seq hits tabular output")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(
+                untimed(&c.stdout),
+                untimed(&r.stdout),
+                "{program} {name}: stdout differs from C"
+            );
+            let c_rows = std::fs::read_to_string(&c_tbl).unwrap();
+            let r_rows = std::fs::read_to_string(&r_tbl).unwrap();
+            assert_eq!(
+                table_data_rows(&c_rows),
+                table_data_rows(&r_rows),
+                "{program} {name}: tblout differs from C"
+            );
+        }
+    }
+}
