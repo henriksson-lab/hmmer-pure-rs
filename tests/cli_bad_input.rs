@@ -86,7 +86,8 @@ impl Daemon {
     fn request(&self, request: &[u8]) -> (u32, Vec<u8>) {
         let mut stream = self.connect().unwrap();
         stream.write_all(request).unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        // Every request ends in `//`, so the write side stays open: like C,
+        // the master drops a queued search once the client's socket reads EOF.
         let mut header = [0u8; 12];
         stream
             .read_exact(&mut header)

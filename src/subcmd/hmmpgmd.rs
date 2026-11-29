@@ -690,24 +690,26 @@ fn handle_client(
                     return Ok(true);
                 }
                 let (nmodels, nseqs) = searched_counts(state, &command.query);
-                let search = dispatch(
-                    jobs,
-                    move |state, worker_pool| match run_worker_pool_search(
+                let client = stream.try_clone()?;
+                let search = dispatch(jobs, move |state, worker_pool| {
+                    if client_has_hung_up(&client) {
+                        eprintln!("Dropping queued search: client hung up");
+                        return None;
+                    }
+                    Some(run_client_search(
+                        state,
                         worker_pool,
                         &request,
                         &command,
                         nmodels,
                         nseqs,
-                    )? {
-                        Some(payload) => Ok(payload),
-                        None => run_query(state, &command, SearchRuntime::default()).map(
-                            |mut results| serialize_c_search_payload(nmodels, nseqs, &mut results),
-                        ),
-                    },
-                )?;
+                    ))
+                })?;
                 let payload = match search {
-                    Ok(payload) => payload,
-                    Err(e) => {
+                    // The client is gone; close the connection quietly.
+                    None => return Ok(true),
+                    Some(Ok(payload)) => payload,
+                    Some(Err(e)) => {
                         write_c_error(stream, &e.to_string())?;
                         stream.flush()?;
                         return Ok(true);
@@ -742,6 +744,55 @@ fn handle_client(
 
     stream.flush()?;
     Ok(true)
+}
+
+/// C: process_search (hmmer/src/hmmdmstr.c): run one C-framed search on the
+/// workers, or locally when none are connected, and serialize the result.
+fn run_client_search(
+    state: &ServerState,
+    worker_pool: &WorkerPool,
+    request: &str,
+    command: &ClientCommand,
+    nmodels: u64,
+    nseqs: u64,
+) -> std::io::Result<Vec<u8>> {
+    match run_worker_pool_search(worker_pool, request, command, nmodels, nseqs)? {
+        Some(payload) => Ok(payload),
+        None => run_query(state, command, SearchRuntime::default())
+            .map(|mut results| serialize_c_search_payload(nmodels, nseqs, &mut results)),
+    }
+}
+
+/// C: clientside_thread and clientside_loop (hmmer/src/hmmdmstr.c). In C a
+/// client's thread keeps reading after it queues a command; when `read()`
+/// returns 0 or fails (`clientside_loop`, lines 1096-1101) the thread calls
+/// `esl_stack_DiscardSelected()` (line 1385) and drops every command that
+/// client still has queued. Here the client thread is waiting for the reply,
+/// so the dispatcher checks the socket instead when it dequeues the search:
+/// end of stream or a socket error means the client hung up.
+///
+/// A client that only shut down its write side cannot be told apart from
+/// one that closed the connection, so its queued search is dropped too, as
+/// C does once its read returns 0.
+fn client_has_hung_up(client: &TcpStream) -> bool {
+    if client.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut byte = [0u8; 1];
+    let peeked = client.peek(&mut byte);
+    // The client thread writes the reply through this socket; if blocking
+    // mode cannot be restored, treat the connection as lost.
+    if client.set_nonblocking(false).is_err() {
+        return true;
+    }
+    match peeked {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+    }
 }
 
 fn handle_control_client(

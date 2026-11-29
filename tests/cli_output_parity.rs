@@ -14588,3 +14588,85 @@ fn hmmpgmd_master_registers_a_worker_while_a_client_is_silent() {
     assert!(worker_status.map(|s| s.success()).unwrap_or(false));
     drop(silent);
 }
+
+/// Stream a child's stderr lines over a channel.
+fn follow_hmmpgmd_stderr(child: &mut std::process::Child) -> std::sync::mpsc::Receiver<String> {
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        use std::io::BufRead;
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Wait for a stderr line containing `needle`. The timeout only bounds a
+/// failure.
+fn wait_for_hmmpgmd_stderr(lines: &std::sync::mpsc::Receiver<String>, needle: &str) {
+    loop {
+        match lines.recv_timeout(Duration::from_secs(60)) {
+            Ok(line) if line.contains(needle) => return,
+            Ok(_) => {}
+            Err(err) => panic!("master never logged {needle:?}: {err}"),
+        }
+    }
+}
+
+#[test]
+fn hmmpgmd_master_drops_a_queued_search_when_its_client_hangs_up() {
+    let _guard = hmmpgmd_test_guard();
+    let mut master = ConcurrentHmmpgmdMaster::start_hmmdb();
+    let stderr = follow_hmmpgmd_stderr(&mut master.child);
+    let globin = hbb_human_request();
+    let expected = hmmpgmd_search(&master, &globin);
+
+    // A fake worker registers, so the next search waits on it.
+    let mut worker = TcpStream::connect(("127.0.0.1", master.wport)).unwrap();
+    worker
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
+    let mut header = [0u8; 12];
+    worker.read_exact(&mut header).unwrap();
+    let len = u32::from_ne_bytes(header[0..4].try_into().unwrap()) as usize;
+    let mut init = vec![0u8; len];
+    worker.read_exact(&mut init).unwrap();
+    let mut response = Vec::new();
+    response.extend_from_slice(&96u32.to_ne_bytes());
+    response.extend_from_slice(&10003u32.to_ne_bytes());
+    response.extend_from_slice(&0u32.to_ne_bytes());
+    response.extend_from_slice(&[0u8; 96]);
+    worker.write_all(&response).unwrap();
+    wait_for_hmmpgmd_stderr(&stderr, "Worker initialized");
+
+    // Client A's search reaches the worker, which holds it: the dispatcher
+    // is now busy with A.
+    let mut client_a = master.connect();
+    client_a.write_all(globin.as_bytes()).unwrap();
+    worker.read_exact(&mut header).unwrap();
+    let len = u32::from_ne_bytes(header[0..4].try_into().unwrap()) as usize;
+    let mut search = vec![0u8; len];
+    worker.read_exact(&mut search).unwrap();
+
+    // Client B sends a search and hangs up before the dispatcher can take
+    // it, so when it is dequeued its socket is already at EOF.
+    let mut client_b = master.connect();
+    client_b.write_all(sevenless_request().as_bytes()).unwrap();
+    drop(client_b);
+
+    // The worker hangs up; the master drops it and runs A itself.
+    drop(worker);
+    assert_eq!(
+        read_hmmpgmd_framed_reply(&mut client_a).unwrap(),
+        (0, expected.clone())
+    );
+
+    // B's search is discarded rather than run, and the next client is served.
+    wait_for_hmmpgmd_stderr(&stderr, "Dropping queued search: client hung up");
+    assert_eq!(hmmpgmd_search(&master, &globin), expected);
+    master.shutdown();
+}
