@@ -2399,10 +2399,6 @@ pub fn read_stockholm_full(path: &Path) -> HmmerResult<Vec<FullStockholm>> {
 /// Consumes the reader and returns alignments in block order. Empty input
 /// returns an empty vector. I/O and parse errors propagate. Residues remain
 /// text; alphabet validation and digital conversion are separate operations.
-#[allow(
-    clippy::unwrap_used,
-    reason = "TODO(no-panic): return an error instead"
-)]
 pub fn read_stockholm_full_from_reader<R: Read>(
     reader: BufReader<R>,
 ) -> HmmerResult<Vec<FullStockholm>> {
@@ -2432,15 +2428,19 @@ pub fn read_stockholm_full_from_reader<R: Read>(
         }
 
         if p == "//" {
-            let mut msa = cur.take().unwrap();
-            finalize_full(&mut msa)?;
-            out.push(msa);
+            if let Some(mut msa) = cur.take() {
+                finalize_full(&mut msa)?;
+                out.push(msa);
+            }
             continue;
         }
         if p.starts_with("# STOCKHOLM") {
             continue;
         }
-        let msa = cur.as_mut().unwrap();
+        // `cur` is set: the header branch above continues or returns otherwise.
+        let Some(msa) = cur.as_mut() else {
+            continue;
+        };
         if p.is_empty() {
             continue;
         }

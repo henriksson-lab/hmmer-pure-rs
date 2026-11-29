@@ -34,16 +34,12 @@ fn read_u32_ne<R: Read>(r: &mut R) -> HmmerResult<u32> {
     Ok(u32::from_ne_bytes(buf))
 }
 
-#[allow(
-    clippy::unreachable,
-    reason = "TODO(no-panic): return an error instead"
-)]
 fn read_record_magic_ne<R: Read>(r: &mut R) -> HmmerResult<Option<u32>> {
     let mut buf = [0u8; 4];
     match r.read(&mut buf[..1]) {
         Ok(0) => return Ok(None),
-        Ok(1) => {}
-        Ok(_) => unreachable!(),
+        // A one-byte buffer reads at most one byte.
+        Ok(_) => {}
         Err(e) => return Err(HmmerError::Io(e)),
     }
     r.read_exact(&mut buf[1..]).map_err(HmmerError::Io)?;

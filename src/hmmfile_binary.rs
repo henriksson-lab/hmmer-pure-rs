@@ -125,17 +125,13 @@ fn read_string_optional<R: Read>(r: &mut R) -> HmmerResult<Option<String>> {
 /// consistency across calls. Unsupported magic, malformed fields, truncated
 /// records, and I/O failures return errors. This reads core HMM records,
 /// not the `.h3f` or `.h3p` optimized-profile companion formats.
-#[allow(
-    clippy::unreachable,
-    reason = "TODO(no-panic): return an error instead"
-)]
 pub fn read_binary_hmm<R: Read>(r: &mut R) -> HmmerResult<Option<Hmm>> {
     // Read magic number
     let mut magic_buf = [0u8; 4];
     match r.read(&mut magic_buf[..1]) {
         Ok(0) => return Ok(None),
-        Ok(1) => {}
-        Ok(_) => unreachable!(),
+        // A one-byte buffer reads at most one byte.
+        Ok(_) => {}
         Err(e) => return Err(HmmerError::Io(e)),
     }
     if let Err(e) = r.read_exact(&mut magic_buf[1..]) {
