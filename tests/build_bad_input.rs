@@ -40,7 +40,11 @@ fn builder(o: BuildOptions) -> ModelBuilder {
 fn msa() -> Msa {
     Msa::from_rows(
         "t",
-        [("a", "ACDEF-GHIK"), ("b", "ACDEFLGHIK"), ("c", "AC-EF-GHIK")],
+        [
+            ("a", "ACDEF-GHIK"),
+            ("b", "ACDEFLGHIK"),
+            ("c", "AC-EF-GHIK"),
+        ],
     )
     .unwrap()
 }
@@ -59,7 +63,10 @@ fn rejected(b: &ModelBuilder, msa: &Msa) {
 fn alignments_whose_fields_disagree_are_rejected() {
     let b = builder(options());
     // A blank inside a row would shift the digitized columns.
-    rejected(&b, &Msa::from_rows("t", [("a", "AC D"), ("b", "ACDD")]).unwrap());
+    rejected(
+        &b,
+        &Msa::from_rows("t", [("a", "AC D"), ("b", "ACDD")]).unwrap(),
+    );
     let mut m = msa();
     m.nseq = 5;
     rejected(&b, &m);
@@ -110,7 +117,9 @@ fn alignments_without_consensus_columns_fail_like_hmmbuild() {
 fn single_residue_alignments_build() {
     let b = builder(options());
     assert!(b.build(&Msa::from_rows("t", [("a", "A")]).unwrap()).is_ok());
-    assert!(b.build(&Msa::from_rows("t", [("a", "A"), ("b", "C")]).unwrap()).is_ok());
+    assert!(b
+        .build(&Msa::from_rows("t", [("a", "A"), ("b", "C")]).unwrap())
+        .is_ok());
 }
 
 #[test]
@@ -166,10 +175,14 @@ fn out_of_range_options_are_rejected() {
         let mut hmm = model();
         let abc = Alphabet::amino();
         let bg = hmmer_pure_rs::Bg::new(&abc);
-        assert!(
-            hmmer_pure_rs::calibrate::calibrate_with_config(&mut hmm, &abc, &bg, 1, o.calibration)
-                .is_err()
-        );
+        assert!(hmmer_pure_rs::calibrate::calibrate_with_config(
+            &mut hmm,
+            &abc,
+            &bg,
+            1,
+            o.calibration
+        )
+        .is_err());
     }
 }
 
@@ -179,13 +192,20 @@ fn sequence_models_reject_empty_queries() {
     s.calibration = quick();
     let b = SequenceModelBuilder::new(AlphabetType::Amino, &s, 42).unwrap();
     let abc = Alphabet::amino();
-    assert!(b.build(&Sequence::from_text("q", b"", &abc).unwrap()).is_err());
-    assert!(b.build(&Sequence::from_text("q", b"A", &abc).unwrap()).is_ok());
+    assert!(b
+        .build(&Sequence::from_text("q", b"", &abc).unwrap())
+        .is_err());
+    assert!(b
+        .build(&Sequence::from_text("q", b"A", &abc).unwrap())
+        .is_ok());
     let mut bld = builder::Builder::new(AlphabetType::Amino);
     let bg = hmmer_pure_rs::Bg::new(&abc);
-    bld.load_score_system("BLOSUM62", 0.02, 0.4, &bg, &abc).unwrap();
+    bld.load_score_system("BLOSUM62", 0.02, 0.4, &bg, &abc)
+        .unwrap();
     // dsq shorter than the claimed length, and a mismatched alphabet.
-    assert!(bld.single_builder("q", &[255, 0, 255], 5, &abc, &bg).is_err());
+    assert!(bld
+        .single_builder("q", &[255, 0, 255], 5, &abc, &bg)
+        .is_err());
     let dna = Alphabet::dna();
     assert!(bld
         .single_builder("q", &[255, 0, 255], 1, &dna, &hmmer_pure_rs::Bg::new(&dna))
@@ -216,8 +236,10 @@ fn inconsistent_models_are_rejected() {
         let seqs = [Sequence::from_text("s", b"ACDE", &abc).unwrap()];
         assert!(align_sequences(hmm, &seqs, &AlignOptions::default()).is_err());
         let mut h = hmm.clone();
-        assert!(hmmer_pure_rs::calibrate::calibrate(&mut h, &abc, &hmmer_pure_rs::Bg::new(&abc))
-            .is_err());
+        assert!(
+            hmmer_pure_rs::calibrate::calibrate(&mut h, &abc, &hmmer_pure_rs::Bg::new(&abc))
+                .is_err()
+        );
     }
     // All-zero probabilities, and an insert state that can never be left.
     assert!(Emitter::new(&Hmm::new(3, AlphabetType::Amino, 20), EmitSource::Model).is_err());
@@ -236,7 +258,12 @@ fn empty_and_short_sequences_align() {
     let hmm = model();
     let abc = Alphabet::amino();
     let none: [Sequence; 0] = [];
-    assert_eq!(align_sequences(&hmm, &none, &AlignOptions::default()).unwrap().nseq, 0);
+    assert_eq!(
+        align_sequences(&hmm, &none, &AlignOptions::default())
+            .unwrap()
+            .nseq,
+        0
+    );
     let seqs = [
         Sequence::from_text("e", b"", &abc).unwrap(),
         Sequence::from_text("w", b"W", &abc).unwrap(),
@@ -273,7 +300,9 @@ fn mapali_inconsistent_with_the_model_is_rejected() {
 
 #[test]
 fn reversed_and_overlong_mask_ranges_are_rejected() {
-    let err = mask::range_mask(10, &[(5, 3)], None).unwrap_err().to_string();
+    let err = mask::range_mask(10, &[(5, 3)], None)
+        .unwrap_err()
+        .to_string();
     assert!(err.contains("<from> can not be larger than <to>"));
     assert!(mask::range_mask(10, &[(5, 30)], None).is_err());
     assert!(mask::model_ranges_to_alignment(&[(5, 3)], &[1, 2, 3, 4, 5, 6]).is_err());

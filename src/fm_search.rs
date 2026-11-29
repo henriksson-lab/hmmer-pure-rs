@@ -193,8 +193,7 @@ pub(crate) fn parse_makehmmerdb_target_database(
     let block_capacity = block_count.min(makehmmerdb_remaining(&payload) / 32);
     let mut records_by_block = Vec::with_capacity(block_capacity);
     let mut reverse_records_by_block = Vec::with_capacity(block_capacity);
-    let mut c_stream_records =
-        Vec::with_capacity(block_capacity * if fwd_only { 1 } else { 2 });
+    let mut c_stream_records = Vec::with_capacity(block_capacity * if fwd_only { 1 } else { 2 });
     for block_id in 0..block_count {
         let record = read_makehmmerdb_c_fm_record(
             &mut payload,
@@ -270,7 +269,9 @@ pub(crate) fn parse_makehmmerdb_target_database(
                         // The C stream reader keeps text packed (`text` is
                         // empty); a short text is never sliced past its end.
                         Arc::<[u8]>::from(
-                            text.get(..record.text_bases_len).unwrap_or_default().to_vec(),
+                            text.get(..record.text_bases_len)
+                                .unwrap_or_default()
+                                .to_vec(),
                         )
                     }
                 })

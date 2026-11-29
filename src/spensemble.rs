@@ -216,10 +216,10 @@ fn trace_cluster_candidate(
     best_m: usize,
 ) {
     let span = |coord: fn(&SegmentPair) -> usize| {
-        members.iter().map(|&idx| coord(&segments[idx])).fold(
-            (usize::MAX, 0usize),
-            |(lo, hi), v| (lo.min(v), hi.max(v)),
-        )
+        members
+            .iter()
+            .map(|&idx| coord(&segments[idx]))
+            .fold((usize::MAX, 0usize), |(lo, hi), v| (lo.min(v), hi.max(v)))
     };
     let (imin, imax) = span(|s| s.i);
     let (jmin, jmax) = span(|s| s.j);
@@ -352,7 +352,12 @@ fn argmax_first(counts: &std::collections::BTreeMap<usize, usize>) -> usize {
 ///
 /// The smallest value whose count reaches `threshold`, else the most common
 /// value.
-fn left_endpoint<F>(members: &[usize], segments: &[SegmentPair], coord: F, threshold: usize) -> usize
+fn left_endpoint<F>(
+    members: &[usize],
+    segments: &[SegmentPair],
+    coord: F,
+    threshold: usize,
+) -> usize
 where
     F: Fn(&SegmentPair) -> usize,
 {
@@ -367,7 +372,12 @@ where
 ///
 /// The largest value whose count reaches `threshold`, else the most common
 /// value.
-fn right_endpoint<F>(members: &[usize], segments: &[SegmentPair], coord: F, threshold: usize) -> usize
+fn right_endpoint<F>(
+    members: &[usize],
+    segments: &[SegmentPair],
+    coord: F,
+    threshold: usize,
+) -> usize
 where
     F: Fn(&SegmentPair) -> usize,
 {

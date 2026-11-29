@@ -14267,7 +14267,11 @@ fn hmmbuild_without_consensus_columns_fails_like_c() {
     let dir = tempfile::tempdir().unwrap();
     let cases = [
         ("gaps", "# STOCKHOLM 1.0\na ----\nb ----\n//\n", false),
-        ("norf", "# STOCKHOLM 1.0\na ACDE\nb ACDE\n#=GC RF ....\n//\n", true),
+        (
+            "norf",
+            "# STOCKHOLM 1.0\na ACDE\nb ACDE\n#=GC RF ....\n//\n",
+            true,
+        ),
     ];
     for (name, text, hand) in cases {
         let msa = dir.path().join(format!("{name}.sto"));

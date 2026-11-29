@@ -184,9 +184,7 @@ fn check_sampling_distributions(hmm: &Hmm) -> HmmerResult<()> {
             let prev = &hmm.t[k - 1];
             delete_reachable = prev[MD] > 0.0 || (delete_reachable && prev[DD] > 0.0);
         }
-        if !ok(&t[MM..=MD])
-            || (k > 0 && !ok(&hmm.mat[k]))
-            || (delete_reachable && !ok(&t[DM..=DD]))
+        if !ok(&t[MM..=MD]) || (k > 0 && !ok(&hmm.mat[k])) || (delete_reachable && !ok(&t[DM..=DD]))
         {
             return Err(HmmerError::InvalidArg(format!(
                 "model parameters at node {k} are not probability distributions"

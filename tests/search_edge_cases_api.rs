@@ -432,8 +432,10 @@ mod low_level {
         let db = m1_and_globin_db();
         let (hmms, mut oms) = (db.hmms().to_vec(), db.profiles().to_vec());
         oms[1].rwv[0].pop();
-        let bad = HmmDatabase::from_pressed_parts(hmms.clone(), oms).unwrap();
-        assert!(Scanner::new(bad).is_err());
+        // Rejected when the parts are joined, or at the latest by the Scanner.
+        if let Ok(bad) = HmmDatabase::from_pressed_parts(hmms.clone(), oms) {
+            assert!(Scanner::new(bad).is_err());
+        }
         let mut oms = db.profiles().to_vec();
         oms[0].abc_kp = 18;
         if let Ok(bad) = HmmDatabase::from_pressed_parts(hmms, oms) {

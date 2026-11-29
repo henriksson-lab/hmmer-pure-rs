@@ -136,6 +136,42 @@ Also new:
 - An asserted alphabet that differs from the model's is an error, as in C.
 - An empty sequence aligns as an all-gap row, as in C, instead of crashing.
 
+**makehmmerdb databases**
+
+- nhmmer reads FM databases built with any `--bin_length`. The reader
+  assumed the default of 256: `--bin_length 4096` panicked, and 32 or 128
+  silently found no hits.
+
+**No panics on bad input**
+
+A fuzzing audit fed truncated and mutated files to every reader and
+degenerate data to every API. These now return `HmmerError` (or, in the
+CLI, print an error and exit) where they used to panic, loop forever or
+allocate from an unchecked size:
+
+- Stockholm files with ragged rows or annotation lines of the wrong length,
+  PHYLIP headers with huge counts, UniProt `AC` lines, corrupt dsqdata
+  packets, and `Alphabet::revcomp`/`textize` on short buffers.
+- HMM, pressed and SSI files whose header sizes are not backed by data.
+  Tables now grow as data arrives. The writers reject models whose fields
+  disagree with their size.
+- Damaged makehmmerdb databases.
+- Alignments whose rows don't match their declared shape, all-gap or empty
+  alignments, zero-length queries, and models that are inconsistent or have
+  no positions, in the builder, hmmalign, hmmemit (an inescapable insert
+  state looped forever), hmmstat, hmmlogo and hmmsim. There is a new
+  `CalibrationConfig::validate`.
+- `Pipeline::run`, `profile_config` and the searchers and scanners when the
+  model, profile, background and target disagree in size or alphabet,
+  residue codes are out of range, or tables are short. Hits with NaN scores
+  sort last instead of breaking the sort. Alignment output handles
+  non-ASCII model annotation and short rows.
+- In the CLI: failed writes (full disk, closed pipe) and zero-length queries
+  to phmmer or jackhmmer, which are skipped as in C. hmmpgmd answers
+  malformed requests with an error instead of dropping the connection,
+  checks the query on the master, caps request size, and keeps a worker
+  that reports a search error.
+
 **phmmer and jackhmmer**
 
 - A query containing `*` (such as a translated sequence ending in a stop
