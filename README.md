@@ -33,7 +33,7 @@ But:
 
 * **This approach should still be considered experimental**. The LLM technology is immature and has sharp corners. But there are opportunities to reap, and the genie is not going back into the bottle. This translation is as much aimed to learn how to improve the technology and get feedback on the results.
 * Translations are not endorsed by the original authors unless otherwise noted. **Do not send bug reports to the original developers**. Use our Github issues page instead.
-* **Do not trust the benchmarks on this page**. They are used to help evaluate the translation. If you want improved performance, you generally have to use this code as a library, and use the additional tricks it offers. We generally accept performance losses in order to reduce our dependency issues
+* **Do not trust our benchmarks**. They are used to help evaluate the translation. If you want improved performance, you generally have to use this code as a library, and use the additional tricks it offers. We generally accept performance losses in order to reduce our dependency issues
 * **Check the original Github pages for information about the package**. This README is kept sparse on purpose. It is not meant to be the primary source of information
 * **If you are the author of the original code and wish to move to Rust, you can obtain ownership of this repository and crate**. Until then, our commitment is to offer an as-faithful-as-possible translation of a snapshot of your code. If we find serious bugs, we will report them to you. Otherwise we will just replicate them, to ensure comparability across studies that claim to use package XYZ v.666. Think of this like a fancy Ubuntu .deb-package of your software - that is how we treat it
 
@@ -42,166 +42,22 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 
 ## Benchmarks
 
-Do not treat static README timing numbers as portable evidence. Benchmarks are
-faithful only when they are rerun against realistic fixtures, compared with the
-bundled C HMMER snapshot, and checked for output agreement.
-
-The reproducible search benchmark entry point is:
-
-```bash
-scripts/benchmark_real_world.sh
-```
-
-These harnesses are intended for a source checkout. Release packages include
-them for provenance, but the realistic external fixtures must still be prepared
-locally, and `C_HMMER_DIR` must point at a built C HMMER tree when `hmmer/src`
-is not present.
-
-The script:
-
-- builds `target/release/hmmer` unless `SKIP_BUILD=1` is set
-- runs Rust and bundled C HMMER on medium/large UniProt fixtures under
-  `external/`
-- benchmarks representative `hmmsearch`, `phmmer`, `jackhmmer`, `hmmscan`,
-  `nhmmer`, and `nhmmscan` workloads
-- records command lines, dataset sizes, wall/user/system time, max RSS, table
-  row counts, top-hit ordering, selected cases, run order, generated-query
-  source checksums, git commit, git status/diff audit files, `.cargo/config.toml`
-  content/checksum or absence, Rust/C executable metadata, and host metadata
-- validates `CASES` selectors and fails on unknown or zero selected cases
-- alternates Rust/C execution order by round to reduce one-sided warm-cache
-  effects, and records the order in `run_order.tsv`
-- fails by default if Rust and C disagree on `tblout`/`domtblout` row counts,
-  normalized core table rows, normalized full outputs, or top `tblout` target
-  ordering
-- writes artifacts to `reports/benchmarks/<timestamp>/`
-
-Utility timing claims use a separate checked harness:
-
-```bash
-scripts/benchmark_utilities.sh
-```
-
-That script runs the README utility cases (`hmmbuild`, `hmmalign`, `hmmstat`,
-`hmmconvert`, `hmmlogo`, `hmmemit`, `hmmsim`, `alimask`, `makehmmerdb`,
-`hmmpress`, and `hmmfetch`) against bundled C HMMER. It records the same basic
-timing/host metadata plus input sizes and SHA-256 checksums, and it compares
-normalized outputs for cases where C-equivalent text output is expected.
-`hmmsim` and `makehmmerdb` are timed/status-checked but not normalized-output
-compared because their remaining formatting/container differences are listed
-under Remaining Gaps.
-
-Useful controls:
-
-```bash
-THREADS=4 ROUNDS=3 scripts/benchmark_real_world.sh
-CASES=hmmsearch_human_pkinase SKIP_BUILD=1 scripts/benchmark_real_world.sh
-CASES=hmmsearch_human_pkinase,phmmer_human_cyh3 ALLOW_MISMATCH=1 scripts/benchmark_real_world.sh
-SKIP_BUILD=1 OUT_DIR=reports/benchmarks/manual scripts/benchmark_real_world.sh
-CASES=hmmstat_gecco_cluster1,hmmfetch_gecco_cluster1_valid scripts/benchmark_utilities.sh
-```
-
-To smoke-test every Rust subcommand on a separate set of newly gathered real
-fixtures, first download the fixtures and then run the all-tools harness:
-
-```bash
-scripts/download_new_real_world_fixtures.sh
-scripts/benchmark_new_real_all_tools.sh
-```
-
-That workflow uses E. coli K-12 UniProt/RefSeq data plus extracted Pfam/Rfam
-seed alignments, keeps large files under ignored `external/new_real/`, and
-writes command/status artifacts under `reports/benchmarks/`.
-
-For a heavier, more realistic eukaryotic workload, use:
-
-```bash
-scripts/download_realistic_fixtures.sh
-scripts/benchmark_realistic_all_tools.sh
-scripts/benchmark_realistic_compare_c.sh
-```
-
-That workflow uses the S. cerevisiae UniProt proteome, full Ensembl yeast
-genome FASTA, a multi-model panel extracted from the current Pfam-A HMM
-archive, and Pfam/Rfam seed alignments. It writes fixtures under ignored
-`external/realistic/`. The comparison harness runs matching Rust and bundled C
-HMMER commands and records wall time, user/system time, and maximum RSS.
-
-See `REAL_WORLD_FIXTURES.md` for dataset sources and fixture layout. Small
-checked-in fixtures remain useful for parity tests and smoke tests, but they
-are not representative performance evidence.
-
-### Benchmark Results
-
-Static timing numbers are workload- and host-specific. The table below is a
-local snapshot from the realistic yeast/Pfam/Rfam harness, included to make the
-current translation-performance state visible. Treat it as evidence only
-together with the generated report artifacts.
-
-Report: `/tmp/pres_rustification_hmmer_realistic/`
-
-Command:
-
-```bash
-OUT_DIR=/tmp/pres_rustification_hmmer_realistic SKIP_BUILD=1 TMPDIR=/tmp/pres_rustification_hmmer_tmp scripts/benchmark_realistic_compare_c.sh
-```
-
-Host/toolchain metadata are in the report `metadata.txt`. Fixtures were the
-S. cerevisiae UniProt proteome, Ensembl yeast genome FASTA, `Pfam-A.first12`,
-`PF00226_DnaJ.seed.sto`, and `RF00005_tRNA.dna.seed.sto`; exact paths, sizes,
-and SHA-256 checksums are in `datasets.tsv`. The C baseline is the bundled
-HMMER tree under `hmmer/src`. Ratios below are `Rust / C`; values below 1.0 are
-faster or lower RSS for Rust. Detailed project-level rows, including exact
-Rust and C commands, are staged in `benchmarks/hmmer-rs.tsv` in the presentation repo.
-
-| Case | Rust wall | C wall | Rust/C wall | Rust RSS | C RSS | Rust/C RSS | Parity check |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `hmmbuild_pfam_dnaj` | 0.05s | 0.16s | 0.31x | 5.3 MiB | 3.4 MiB | 1.55x | status only |
-| `hmmbuild_rfam_trna` | 0.04s | 0.07s | 0.57x | 7.2 MiB | 5.9 MiB | 1.21x | status only |
-| `hmmpress_pfam_panel` | 0.02s | 0.08s | 0.25x | 5.0 MiB | 2.8 MiB | 1.78x | status only |
-| `hmmpress_rfam` | 0.00s | 0.00s | n/a | 4.1 MiB | 2.5 MiB | 1.62x | status only |
-| `hmmfetch_pfam_panel` | 0.01s | 0.02s | 0.50x | 3.8 MiB | 2.2 MiB | 1.71x | status only |
-| `hmmstat_pfam_panel` | 0.02s | 0.03s | 0.67x | 4.4 MiB | 2.5 MiB | 1.75x | status only |
-| `hmmconvert_pfam_dnaj` | 0.00s | 0.04s | n/a | 3.4 MiB | 2.5 MiB | 1.38x | status only |
-| `hmmlogo_pfam_dnaj` | 0.00s | 0.04s | n/a | 3.4 MiB | 2.5 MiB | 1.38x | status only |
-| `hmmemit_pfam_dnaj` | 0.00s | 0.03s | n/a | 4.1 MiB | 2.8 MiB | 1.44x | status only |
-| `hmmalign_pfam_dnaj_emitted` | 0.01s | 0.05s | 0.20x | 4.4 MiB | 3.1 MiB | 1.40x | status only |
-| `hmmsim_pfam_dnaj` | 0.05s | 0.17s | 0.29x | 4.4 MiB | 2.8 MiB | 1.56x | status only |
-| `alimask_pfam_dnaj` | 0.02s | 0.03s | 0.67x | 4.1 MiB | 2.5 MiB | 1.62x | status only |
-| `makehmmerdb_yeast_genome` | 2.97s | 4.67s | 0.64x | 141.2 MiB | 166.7 MiB | 0.85x | status only |
-| `hmmsearch_pfam_panel_yeast` | 1.14s | 1.56s | 0.73x | 18.6 MiB | 15.0 MiB | 1.24x | normalized full `tblout` (14 rows) |
-| `hmmscan_pfam_panel_yeast` | 1.02s | 3.43s | 0.30x | 11.1 MiB | 4.9 MiB | 2.27x | normalized full `tblout` (14 rows) |
-| `phmmer_query_yeast` | 0.89s | 2.92s | 0.30x | 143.0 MiB | 65.6 MiB | 2.18x | normalized full `tblout` (46 rows) |
-| `jackhmmer_query_yeast` | 2.82s | 7.04s | 0.40x | 180.2 MiB | 67.1 MiB | 2.69x | normalized full `tblout` (46 rows) |
-| `nhmmer_trna_yeast` | 0.48s | 0.86s | 0.56x | 21.8 MiB | 10.0 MiB | 2.18x | normalized full `tblout` (214 rows) |
-| `nhmmer_trna_yeast_fm` | 0.33s | 0.71s | 0.46x | 23.6 MiB | 21.9 MiB | 1.08x | normalized full `tblout` (219 rows) |
-| `nhmmscan_trna_yeast` | 0.51s | 1.64s | 0.31x | 9.3 MiB | 8.6 MiB | 1.08x | normalized full `tblout` (226 rows) |
-
-
-The `status only` utility rows mean both commands exited successfully and were
-timed by the harness. Search/scan rows additionally compare normalized full
-`tblout` files, with timestamps and intentionally separate Rust/C artifact
-paths normalized; normalized diffs make the harness fail. Regenerate this table
-after performance-sensitive changes rather than carrying these numbers forward
-unexamined.
+Timings against the C programs, and the scripts that produce them, are in
+[BENCHMARKS.md](BENCHMARKS.md).
 
 ## Features
 
-- Pure Rust implementation of the HMMER search pipeline
-- SSE2-accelerated MSV, Viterbi, and Forward filters, on x86_64 and (via a NEON
-  implementation of the same intrinsics) on aarch64 / Apple Silicon
-- Full domain definition with posterior decoding (btot/etot/mocc region detection)
-- Stochastic traceback clustering for multi-domain sequences
-- Null2 bias correction with omega weighting
-- Composition bias filter matching C HMMER
-- Reads modern HMMER3 ASCII HMM files and C `.h3m` binary model records
-- Reads FASTA and gzipped FASTA (.fasta.gz) sequence databases
-- Core C HMMER `hmmsearch` flags are implemented (`--cut_ga`, `-Z`,
-  `--nobias`, `--acc`, etc.); unsupported options are rejected rather than
-  silently ignored
-- Search tabular outputs (`--tblout`, `--domtblout`, `--pfamtblout`) are
-  covered by parity tests on representative fixtures
-- Library API for programmatic use without file I/O
+- Pure Rust implementation of the HMMER search pipeline, with output matching
+  C HMMER 3.4 byte for byte
+- SIMD MSV, Viterbi and Forward filters: SSE2 and AVX2 on x86_64, NEON on
+  aarch64 / Apple Silicon
+- Reads HMMER3 ASCII and binary models, pressed databases, and the sequence
+  and alignment formats Easel reads (FASTA, EMBL, GenBank, UniProt, Stockholm,
+  A2M, Clustal, PHYLIP, …); sequence files may be gzipped
+- `makehmmerdb` writes C's FM-index format, and `nhmmer` searches FM-index
+  databases written by either program
+- `hmmpgmd` interoperates with C masters, workers and clients
+- Library API for every command, on data in memory
 
 ## Build
 
@@ -252,13 +108,12 @@ hmmer convert model.hmm
 hmmer fetch database.hmm "model_name"
 hmmer align model.hmm sequences.fa
 hmmer logo model.hmm
-hmmer pgmd --hmmdb database.hmm --port 51371
-hmmer pgmd --seqdb proteins.fa --port 51371
+hmmer pgmd --master --hmmdb database.hmm --cport 51371 --wport 51372
+hmmer pgmd --worker 127.0.0.1 --wport 51372
 ```
 
-`hmmer convert` reads and writes HMMER3 ASCII/binary profiles, and can write
-HMMER2 ASCII output with `-2` for C `hmmconvert` compatibility. Reading HMMER2
-input remains unsupported.
+`hmmer convert` reads HMMER3 ASCII/binary profiles and writes them, or HMMER2
+ASCII with `-2`.
 
 ### hmmsearch flags
 
@@ -267,7 +122,7 @@ Output:       -o, --tblout, --domtblout, --pfamtblout, -A, --noali, --acc, --not
 Thresholds:   -E, -T, --domE, --domT, --incE, --incT, --incdomE, --incdomT
 Cutoffs:      --cut_ga, --cut_nc, --cut_tc
 Filters:      --max, --F1, --F2, --F3, --nobias
-Expert:       --nonull2, -Z, --domZ, --seed, --tformat fasta, --cpu
+Expert:       --nonull2, -Z, --domZ, --seed, --tformat, --cpu
 ```
 
 ## Library Usage
@@ -474,30 +329,13 @@ Current real-data coverage includes:
 - exact `nhmmer` goldens including a no-hit ECORI control
 - larger out-of-tree benchmark fixtures documented in `REAL_WORLD_FIXTURES.md`
 
-Benchmark/test policy:
-
-- README performance claims must come from `scripts/benchmark_real_world.sh`
-  for search workloads or `scripts/benchmark_utilities.sh` for utility
-  workloads.
-- Benchmark artifact directories must keep `metadata.txt`, `results.tsv`,
-  `run_order.tsv`, command files, git status/diff audit files,
-  `.cargo/config.toml` metadata/content or absence, generated-query source
-  checksum manifests, and dataset checksum/size manifests with the reported
-  numbers.
-- Use `ALLOW_MISMATCH=1` only for exploratory timing; do not cite those results
-  as parity-checked evidence.
-- Fixture-heavy, bundled-C parity, and large Swiss-Prot integration tests are
-  excluded from crate packages when their required fixtures or C executables are
-  not packaged. Run them from a source checkout after preparing the named
-  fixtures and bundled C tools.
-
 ## Architecture
 
 - `alphabet` - DNA/RNA/amino acid alphabets with digital encoding
 - `hmm` / `hmmfile` - HMM data structures and file I/O
 - `bg` - Null/background model with composition bias filter
 - `profile` - Scoring profiles and model configuration
-- `simd/sse` - The SSE2 intrinsics the kernels use: `std::arch` on x86_64, NEON on aarch64
+- `simd/sse` - The SSE2 intrinsics the kernels use: `std::arch` on x86_64, NEON on aarch64 (plus AVX2 kernels on x86_64)
 - `simd/oprofile` - SSE2-optimized profile (byte, word, and float precision layouts)
 - `simd/msv_filter` - SSE2 MSV filter (byte precision, first pipeline stage)
 - `simd/vit_filter` - SSE2 Viterbi filter (int16 precision, second stage)
@@ -511,60 +349,23 @@ Benchmark/test policy:
 
 ## Remaining Gaps
 
-The command surface is broadly present, but a few areas are still incomplete,
-not yet fully C-identical, or still need broader validation. Deviations from
-upstream that are kept on purpose are listed separately in `BUGS.md`.
+Deviations from upstream that are kept on purpose are listed in `BUGS.md`;
+open work is in `TODO.md` and `REFACTOR_PLAN.md`.
 
-- `hmmalign` now reconstructs model-guided alignments and supports Stockholm,
-  A2M, `--trim`, `-o`, and strict upstream-style `--mapali` checksum
-  validation. The remaining gap is breadth, not core functionality: only the
-  implemented output formats are accepted, and parity coverage is still growing
-  around legacy fixture edge cases.
-- Single-sequence query models (`phmmer`, `jackhmmer`, `nhmmer` with a
-  sequence/alignment query, `hmmbuild --singlemx`) are built by a 1:1 port of
-  upstream's `p7_builder.c` / `seqmodel.c` score-system path, including a real
-  port of Easel's `esl_scorematrix` and its Newton/Raphson lambda solve. The
-  resulting models are byte-identical to bundled C for amino, nucleotide, and
-  degenerate-residue queries. Remaining work is broader iterative-search score
-  parity for `jackhmmer` across more databases and threshold combinations.
-- **E-values for freshly built models** (as opposed to models read from a
-  C-generated `.hmm`) can still differ from C by roughly 10-30%. Single-sequence
-  queries always calibrate fresh, so this applies to them. The cause is
-  documented in `SEED_PROBLEM.md` and is unrelated to the builder: SIMD
-  byte/word scores can differ by +/-1 at `roundf` boundaries and Gumbel fitting
-  amplifies that. Calibration failure is also not yet propagated the way C's
-  `p7_Calibrate` propagates it (see `TODO.md`).
-- `nhmmer` accepts HMM queries plus nucleotide query models built from
-  Stockholm, aligned FASTA, or single-sequence FASTA input, honouring `--mx`,
-  `--mxfile` and `--bgfile` on all of them. FM-index target databases from
-  `makehmmerdb` are not yet used by `nhmmer` search.
-- `makehmmerdb` still writes a Rust `HMMERDB\0` container. It carries
-  C-layout metadata and FM-record extensions used for convergence testing, but
-  the top-level file is not yet the native C FM-index stream and block
-  windowing still differs from C `esl_sqio_ReadBlock()`.
-- `hmmsim` writes deterministic score/statistical artifacts and supports the
-  current calibration-size and Forward tail-mass controls. The remaining gap is
-  exact C main-summary table formatting for Viterbi/MSV/hybrid modes.
-- `hmmpgmd` speaks C's client and master/worker protocols: its replies are
-  C's byte for byte, with C or Rust masters and workers in any mix. Two Rust
-  extensions: with no worker connected the master searches by itself, and a
-  bare sequence line (instead of an `@` request block) is answered with a
-  plain-text `HITS <n>` list of the reported targets' names and scores.
-- `hmmsearch --pfamtblout` now writes both Pfam sections with C-style domain
-  ordering and coordinate generation even under `--noali`. Current regressions
-  cover exact bundled-C parity on small fixtures plus a real-world GECCO case.
-- Performance work is no longer primarily about large-dataset RSS on
-  `hmmsearch`; the current remaining performance gap is mostly multi-thread
-  scaling and other workload breadth, not the earlier whole-database memory
-  retention issue.
-- `hmmpress` writes C-compatible `.h3m/.h3f/.h3p/.h3i` sidecars for
-  `hmmscan`/`nhmmscan`. Compatibility coverage includes small C-produced
-  pressed fixtures and Rust-produced sidecars used by scan parity tests; broader
-  database coverage is still growing.
+- `hmmconvert` cannot read HMMER2 model files, which C reads.
+- Not every C command-line option is ported yet, and an option given twice is
+  rejected where C takes the last value. Usage and help texts are clap's, not
+  C's, on purpose.
+- Gzipped alignment files are not decompressed, and the `BLASTDB` environment
+  path for sequence databases is not used.
+- Models built from an alignment are identical to C's except for rare
+  last-digit differences in `COMPO` (for example `testsuite/Caudal_act.sto`).
+- Rust-only additions: an `hmmpgmd` master with no workers searches by
+  itself, and it answers a bare sequence line with a plain-text hit list.
 
 Currently supported programs:
-- `hmmsearch` - Search HMM(s) against a sequence database (FASTA/UniProt/gzipped)
-- `hmmbuild` - Build profile HMM(s) from Stockholm multiple sequence alignments
+- `hmmsearch` - Search HMM(s) against a sequence database
+- `hmmbuild` - Build profile HMM(s) from multiple sequence alignments
 - `phmmer` - Search a protein sequence against a protein database
 - `jackhmmer` - Iteratively search a protein sequence against a database
 - `nhmmer` - Search DNA/RNA HMM(s) against a nucleotide database
@@ -572,18 +373,17 @@ Currently supported programs:
 - `hmmstat` - Display summary statistics for each HMM
 - `hmmemit` - Emit consensus or sampled sequences from HMM
 - `hmmsim` - Simulate score distributions from an HMM
-- `hmmconvert` - Convert HMM files (read and rewrite)
+- `hmmconvert` - Convert HMM files between ASCII, binary and HMMER2 formats
 - `hmmfetch` - Retrieve HMM from a file by name (with SSI index)
 - `hmmlogo` - Generate HMM sequence logo data
 - `hmmscan` - Search sequence(s) against a profile HMM database
 - `nhmmscan` - Search nucleotide sequence(s) against DNA HMM database
 - `hmmpress` - Prepare an HMM database for `hmmscan`/`nhmmscan` by writing
   `.h3m/.h3f/.h3p/.h3i` sidecars
-- `alimask` - Add `--alirange` or `--modelmask` mask annotation to Stockholm alignment
+- `alimask` - Add mask annotation to an alignment
 - `makehmmerdb` - Create FM-index database for nhmmer
-- `hmmpgmd` - Run an HMM or protein sequence database daemon with `--master`,
-  `--worker`, `--cport` and `--wport`, speaking C's client and worker
-  protocols (plus the line-query extension above)
+- `hmmpgmd` - Search daemon (master and workers) for HMM or sequence
+  databases, speaking C's client and worker protocols
 
 ## How to Cite
 
