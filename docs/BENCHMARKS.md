@@ -85,7 +85,7 @@ archive, and Pfam/Rfam seed alignments. It writes fixtures under ignored
 `external/realistic/`. The comparison harness runs matching Rust and bundled C
 HMMER commands and records wall time, user/system time, and maximum RSS.
 
-See `REAL_WORLD_FIXTURES.md` for dataset sources and fixture layout. Small
+See [REAL_WORLD_FIXTURES.md](REAL_WORLD_FIXTURES.md) for dataset sources and fixture layout. Small
 checked-in fixtures remain useful for parity tests and smoke tests, but they
 are not representative performance evidence.
 

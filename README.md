@@ -43,7 +43,7 @@ This blurb might be out of date. Go to [this page](https://github.com/henriksson
 ## Benchmarks
 
 Timings against the C programs, and the scripts that produce them, are in
-[BENCHMARKS.md](BENCHMARKS.md).
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Features
 
@@ -327,7 +327,7 @@ Current real-data coverage includes:
 - local/generated Pfam golden fixtures against `test_data/human_swissprot_2k.fasta`
 - exact and regression-style `jackhmmer` tests on real protein data
 - exact `nhmmer` goldens including a no-hit ECORI control
-- larger out-of-tree benchmark fixtures documented in `REAL_WORLD_FIXTURES.md`
+- larger out-of-tree benchmark fixtures documented in [docs/REAL_WORLD_FIXTURES.md](docs/REAL_WORLD_FIXTURES.md)
 
 ## Architecture
 

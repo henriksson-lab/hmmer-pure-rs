@@ -24,5 +24,5 @@ Expected dataset filenames:
 The uncompressed protein FASTA files are required for rewindable jackhmmer
 multi-round cases. They should be decompressed from the matching .gz files.
 
-See REAL_WORLD_FIXTURES.md for sources and benchmark commands.
+See docs/REAL_WORLD_FIXTURES.md for sources and benchmark commands.
 EOF

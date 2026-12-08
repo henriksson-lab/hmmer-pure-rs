@@ -159,7 +159,7 @@ pub unsafe fn p7_msv_filter_with_scratch_rust_helper(
     // directly. Only when SSV returns eslENORESULT do we run the full MSV DP.
     // (msvfilter.c:102-104)
     //
-    // LANDMINE (see TODO.md "Known Bad Or Neutral Experiments"): many earlier
+    // LANDMINE (`git show 1edc05e:TODO.md`, "Known Bad Or Neutral Experiments"): many earlier
     // attempts to add a general SSV pre-filter into this hot MSV path were
     // REVERTED because carrying SSV code/`sbv` storage here perturbed downstream
     // exact trace hashes (score_domain_null2, define_domains_summary, pipeline
