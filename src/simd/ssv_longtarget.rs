@@ -656,8 +656,9 @@ fn merge_windows_impl(windows: &mut Vec<HmmWindow>, pct_overlap: f32) {
 /// `new_len` lands exactly on a `shift` multiple. The previous Rust code broke
 /// out on `new_len == 0` BEFORE pushing, dropping that final tail. We reproduce
 /// C exactly with signed `i64` arithmetic; non-positive `ESL_MIN(max_window_len,
-/// new_len)` becomes a 0-length window that downstream `win_len < hmm.m` guards
-/// drop, matching C (where such a window contributes nothing in later passes).
+/// new_len)` becomes a 0-length window that the Forward stage of
+/// `p7_pipeline_longtarget` skips, matching C (where such a window cannot pass
+/// F3 and contributes nothing).
 pub(crate) fn split_long_windows(
     windows: &[HmmWindow],
     max_window_len: usize,
