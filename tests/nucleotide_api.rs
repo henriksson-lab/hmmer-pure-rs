@@ -65,6 +65,28 @@ fn rejects_protein_model() {
     assert!(NucleotideSearcher::new(&hmm).is_err());
 }
 
+// The tests below need no files: their targets are pseudo-random DNA, and their
+// query is one sequence that spans the end and the start of that target. Expected
+// rows are from C `nhmmer --tblout` (HMMER 3.4) on the same sequences.
+
+/// (target, strand, ali_from, ali_to, env_from, env_to, hmm_from, hmm_to, score)
+type Row = (String, Strand, i64, i64, i64, i64, usize, usize, f32);
+
+#[allow(clippy::too_many_arguments)] // one argument per tblout column
+fn row(
+    t: &str,
+    s: Strand,
+    af: i64,
+    at: i64,
+    ef: i64,
+    et: i64,
+    hf: usize,
+    ht: usize,
+    sc: f32,
+) -> Row {
+    (t.to_string(), s, af, at, ef, et, hf, ht, sc)
+}
+
 /// A deterministic pseudo-random DNA sequence (a 64-bit LCG, two bits per base).
 fn lcg_dna(n: usize, mut x: u64) -> Vec<u8> {
     (0..n)
@@ -77,20 +99,8 @@ fn lcg_dna(n: usize, mut x: u64) -> Vec<u8> {
         .collect()
 }
 
-/// A local hit that runs into either end of a target has an SSV window shorter
-/// than the model, and C nhmmer still reports it: no stage of
-/// `p7_Pipeline_LongTarget` compares a window's length with M. The query here is
-/// the target's last 200 residues followed by its first 100, so on each strand
-/// one hit ends at the target's end and one starts at its beginning. The second
-/// target is the first one reverse-complemented, for the minus strand.
-// (target, strand, ali_from, ali_to, env_from, env_to, hmm_from, hmm_to, score),
-// from C `nhmmer --tblout` (HMMER 3.4) on the same sequences.
-#[test]
-fn hits_cut_by_either_end_of_the_target_are_reported() {
-    use hmmer_pure_rs::{seqmodel, Alphabet, Bg};
-    let target = lcg_dna(3000, 42);
-    let rc: Vec<u8> = target
-        .iter()
+fn reverse_complement(seq: &[u8]) -> Vec<u8> {
+    seq.iter()
         .rev()
         .map(|b| match b {
             b'A' => b'T',
@@ -98,15 +108,25 @@ fn hits_cut_by_either_end_of_the_target_are_reported() {
             b'G' => b'C',
             _ => b'A',
         })
-        .collect();
-    let query = [&target[2800..], &target[..100]].concat();
+        .collect()
+}
 
+/// The 3000-residue target every test below draws from.
+fn junction_target() -> Vec<u8> {
+    lcg_dna(3000, 42)
+}
+
+/// A 300-node single-sequence model of the target's last 200 residues followed by
+/// its first 100, built with pyhmmer's / C p7_builder.c's nucleotide gap-open and
+/// gap-extend, as nhmmer builds a FASTA query.
+fn junction_query(options: NucleotideSearchOptions) -> NucleotideSearcher {
+    use hmmer_pure_rs::{seqmodel, Alphabet, Bg};
+    let target = junction_target();
+    let query = [&target[2800..], &target[..100]].concat();
     let abc = Alphabet::dna();
-    let dsq = abc.digitize(&query);
-    // pyhmmer's / C p7_builder.c's nucleotide gap-open and gap-extend.
     let hmm = seqmodel::build_single_seq_hmm(
         "junction",
-        &dsq,
+        &abc.digitize(&query),
         query.len(),
         &abc,
         &Bg::new(&abc),
@@ -114,11 +134,21 @@ fn hits_cut_by_either_end_of_the_target_are_reported() {
         0.75,
     )
     .unwrap();
-    let searcher = NucleotideSearcher::new(&hmm).unwrap();
-    let targets = [("fwd", &target), ("rev", &rc)]
-        .map(|(name, s)| Sequence::from_digital(name.to_string(), abc.digitize(s)).unwrap());
-    let results = searcher.search(&targets).unwrap();
-    let mut got: Vec<_> = results
+    NucleotideSearcher::with_options(&hmm, options).unwrap()
+}
+
+fn search_fasta(options: NucleotideSearchOptions, targets: &[(&str, Vec<u8>)]) -> Vec<Row> {
+    let searcher = junction_query(options);
+    let abc = searcher.alphabet();
+    let targets: Vec<Sequence> = targets
+        .iter()
+        .map(|(name, s)| Sequence::from_digital(name.to_string(), abc.digitize(s)).unwrap())
+        .collect();
+    rows(&searcher.search(&targets).unwrap())
+}
+
+fn rows(results: &hmmer_pure_rs::NucleotideSearchResults) -> Vec<Row> {
+    let mut got: Vec<Row> = results
         .reported_hits()
         .map(|h| {
             (
@@ -135,8 +165,22 @@ fn hits_cut_by_either_end_of_the_target_are_reported() {
         })
         .collect();
     got.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
-    let row =
-        |t: &str, s, af, at, ef, et, hf, ht, sc| (t.to_string(), s, af, at, ef, et, hf, ht, sc);
+    got
+}
+
+/// A local hit that runs into either end of a target has an SSV window shorter
+/// than the model, and C nhmmer still reports it: no stage of
+/// `p7_Pipeline_LongTarget` compares a window's length with M. On each strand one
+/// hit ends at the target's end and one starts at its beginning; the second target
+/// is the first one reverse-complemented, for the minus strand.
+#[test]
+fn hits_cut_by_either_end_of_the_target_are_reported() {
+    let target = junction_target();
+    let rc = reverse_complement(&target);
+    let got = search_fasta(
+        NucleotideSearchOptions::default(),
+        &[("fwd", target), ("rev", rc)],
+    );
     assert_eq!(
         got,
         [
@@ -144,6 +188,66 @@ fn hits_cut_by_either_end_of_the_target_are_reported() {
             row("fwd", Strand::Plus, 2801, 3000, 2801, 3000, 1, 200, 193.6),
             row("rev", Strand::Minus, 200, 1, 200, 1, 1, 200, 193.6),
             row("rev", Strand::Minus, 2999, 2901, 3000, 2901, 202, 300, 87.7),
+        ]
+    );
+}
+
+/// Targets shorter than the model, down to one residue: each is one window shorter
+/// than M, and C searches it like any other (the hits are pieces of the regions the
+/// query was taken from). The 1- and 2-residue targets must not upset any stage.
+#[test]
+fn targets_shorter_than_the_model_are_searched() {
+    let t = junction_target();
+    let targets = [
+        ("len1", t[2900..2901].to_vec()),
+        ("len2", t[2900..2902].to_vec()),
+        ("len8", t[2900..2908].to_vec()),
+        ("len21", t[2950..2971].to_vec()),
+        ("len40", t[10..50].to_vec()),
+        ("len80", t[2850..2930].to_vec()),
+        ("len150", t[2820..2970].to_vec()),
+        ("len299", t[2701..3000].to_vec()),
+    ];
+    let expected = [
+        row("len150", Strand::Plus, 2, 149, 1, 150, 22, 169, 138.3),
+        row("len299", Strand::Plus, 100, 299, 100, 299, 1, 200, 193.6),
+        row("len40", Strand::Plus, 1, 40, 1, 40, 211, 250, 21.2),
+        row("len80", Strand::Plus, 2, 80, 1, 80, 52, 130, 64.4),
+    ];
+    assert_eq!(
+        search_fasta(NucleotideSearchOptions::default(), &targets),
+        expected
+    );
+
+    // --max: every filter passes, so the weak 21-residue hit is reported too.
+    let mut options = NucleotideSearchOptions::default();
+    options.pipeline.max_sensitivity = true;
+    let mut expected = expected.to_vec();
+    expected.insert(1, row("len21", Strand::Plus, 2, 21, 1, 21, 152, 171, -0.9));
+    assert_eq!(search_fasta(options, &targets), expected);
+}
+
+/// The FM-index path takes the same windows through the same stages. The target is
+/// the forward one only: on an FM index, a minus-strand hit that reaches the end
+/// of a target gets an envelope one residue short of C's, a separate issue.
+#[test]
+fn fm_index_hits_cut_by_either_end_of_the_target_are_reported() {
+    use hmmer_pure_rs::alphabet::AlphabetType;
+    use hmmer_pure_rs::fm_build::{build_fm_database, FmBuildOptions};
+    use hmmer_pure_rs::FmDatabase;
+
+    let mut fasta = b">fwd\n".to_vec();
+    fasta.extend(junction_target());
+    fasta.push(b'\n');
+    let mut options = FmBuildOptions::default();
+    options.alphabet = Some(AlphabetType::Dna);
+    let db = FmDatabase::from_bytes(&build_fm_database(&fasta, &options).unwrap()).unwrap();
+    let searcher = junction_query(NucleotideSearchOptions::default());
+    assert_eq!(
+        rows(&searcher.search_fm(&db).unwrap()),
+        [
+            row("fwd", Strand::Plus, 2, 100, 1, 100, 202, 300, 87.7),
+            row("fwd", Strand::Plus, 2801, 3000, 2801, 3000, 1, 200, 193.6),
         ]
     );
 }
