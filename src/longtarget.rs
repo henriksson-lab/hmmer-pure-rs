@@ -504,7 +504,7 @@ pub(crate) fn p7_pipeline_longtarget(
             } else {
                 let win_start = win.n;
                 let win_end = (win.n + win.length - 1).min(sq.n);
-                if win_end < win_start || (win_end - win_start + 1) < hmm.m {
+                if win_end < win_start {
                     continue;
                 }
                 let win_len = win_end - win_start + 1;
@@ -513,10 +513,6 @@ pub(crate) fn p7_pipeline_longtarget(
                 sub_dsq.push(DSQ_SENTINEL);
                 (win_len, sub_dsq)
             };
-            if win_len < hmm.m {
-                continue;
-            }
-
             // Reconfig MSV length for this window, compute null, run MSVFilter,
             // check p-value against F1.
             let mut msv_om = om.clone();
@@ -576,7 +572,7 @@ pub(crate) fn p7_pipeline_longtarget(
                 (msv.length, vit_sub_dsq)
             } else {
                 let msv_end = (msv.n + msv.length - 1).min(sq.n);
-                if msv_end < msv_start || (msv_end - msv_start + 1) < hmm.m {
+                if msv_end < msv_start {
                     continue;
                 }
                 let subseq_len = msv_end - msv_start + 1;
@@ -585,9 +581,6 @@ pub(crate) fn p7_pipeline_longtarget(
                 vit_sub_dsq.push(DSQ_SENTINEL);
                 (subseq_len, vit_sub_dsq)
             };
-            if subseq_len < hmm.m {
-                continue;
-            }
 
             // Match C p7_pli_postSSV_LongTarget exactly (p7_pipeline.c:1580-1612):
             //   (a) bias filter on full window_len, with F1_L=min(100,win_len) scaling
@@ -733,12 +726,17 @@ pub(crate) fn p7_pipeline_longtarget(
 
     for (win_idx, win) in windows.iter().enumerate() {
         let win_start = win.n;
-        let win_end = (win.n + win.length - 1).min(sq.n);
-        let win_len = win_end - win_start + 1;
-        if win_len < hmm.m {
+        let win_end = (win.n + win.length).saturating_sub(1).min(sq.n);
+        // A window shorter than the model is searched like any other (C has no
+        // such gate: a local hit at a target end has a short window). Only an
+        // empty one is skipped: `split_long_windows` can emit a 0-length tail,
+        // which C runs through Forward, where it cannot pass F3, so it carries
+        // no overlap forward.
+        if win.length == 0 || win_end < win_start {
             fwd_overlap = 0;
             continue;
         }
+        let win_len = win_end - win_start + 1;
 
         // Create window sub-sequence
         let win_dsq = if let Some(ctx) = fm_context.filter(|_| win.fm_n >= 0) {
