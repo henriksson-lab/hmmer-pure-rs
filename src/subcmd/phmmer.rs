@@ -177,7 +177,7 @@ struct Args {
     mxfile: Option<PathBuf>,
 
     /// Number of CPU threads
-    #[arg(long = "cpu", default_value = "2")]
+    #[arg(long = "cpu", value_parser = crate::subcmd::parse_cpu, allow_negative_numbers = true, default_value = "2")]
     cpu: usize,
 
     /// Turn all heuristic filters off
@@ -253,8 +253,8 @@ struct Args {
     restrictdb_stkey: Option<String>,
 
     /// Search only this many target sequences from the restricted start
-    #[arg(long = "restrictdb_n", value_parser = parse_positive_usize, hide = true)]
-    restrictdb_n: Option<usize>,
+    #[arg(long = "restrictdb_n", value_parser = crate::subcmd::hmmsearch::parse_restricted_count, allow_negative_numbers = true, hide = true)]
+    restrictdb_n: Option<i32>,
 
     /// SSI index file for C-compatible restricted database options
     #[arg(long = "ssifile", hide = true)]
@@ -372,12 +372,16 @@ fn parse_pextend(s: &str) -> Result<f64, String> {
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
-    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let raw_args = crate::subcmd::expand_long_option_abbrevs(
-        &<Args as clap::CommandFactory>::command(),
-        raw_args,
-    );
+    let raw_args =
+        crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&raw_args);
+    if args.seqfile.as_path() == Path::new("-") && args.seqdb.as_path() == Path::new("-") {
+        crate::subcmd::exit_with_cli_usage(
+            "phmmer",
+            &raw_args[0],
+            "Either <seqfile> or <seqdb> may be '-' (to read from stdin), but not both.",
+        );
+    }
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     // phmmer.c:419-426: decode --qformat and --tformat.
     let qformat = decode_format(args.qformat.as_deref(), "input sequence file");
@@ -385,9 +389,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     logsum::p7_flogsuminit();
 
-    if args.cpu > 0 {
+    let workers = crate::subcmd::cap_worker_threads(args.cpu);
+    if workers > 1 {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(args.cpu)
+            .num_threads(workers)
             .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
             .build_global()
             .ok();
@@ -421,15 +426,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     });
-    if args.seqfile.as_path() == Path::new("-") && args.seqdb.as_path() == Path::new("-") {
-        eprintln!("Error: Either <seqfile> or <seqdb> may be '-' but not both");
-        std::process::exit(1);
-    }
     // phmmer.c:458-477: open the target database, then the query file.
+    let database = crate::subcmd::resolve_sequence_database_path(&args.seqdb);
     let seqdb_name = args.seqdb.display().to_string();
     let seqfile_name = args.seqfile.display().to_string();
     let open_db = || {
-        sequence::SeqFile::open_digital(&args.seqdb, tformat, &abc).unwrap_or_else(|e| {
+        sequence::SeqFile::open_digital(&database, tformat, &abc).unwrap_or_else(|e| {
             crate::subcmd::exit_seqfile_open_error(
                 e,
                 &seqdb_name,
@@ -520,6 +522,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     let mut query_sq = Sequence::new();
     let mut n_queries = 0usize;
+    let mut restricted_start = None;
     while query_sqf.read(&mut query_sq).unwrap_or_else(|e| {
         // phmmer.c:646-649.
         out.flush()
@@ -541,17 +544,34 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 "Target sequence file {seqdb_name} isn't rewindable; can't search it with multiple queries"
             ));
         }
+        let mut sqf = match args.restrictdb_stkey.as_deref().filter(|&key| key != "0") {
+            Some(stkey) => {
+                crate::subcmd::hmmsearch::open_restricted_target_seq_file_with_cached_start(
+                    &database,
+                    &abc,
+                    args.tformat.as_deref(),
+                    stkey,
+                    args.ssifile.as_deref(),
+                    &mut restricted_start,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Error opening restricted target database: {}", e);
+                    std::process::exit(1);
+                })
+            }
+            None => first_db.take().unwrap_or_else(open_db),
+        };
         // p7_SingleBuilder(), phmmer.c:557, inside Searcher::for_sequence.
         let options = SearchOptions {
             pipeline: pipeline_options(&args),
             // `--cpu 0/1` streams targets on this thread, as C's serial
             // mode does; otherwise the global pool built above is used.
-            threads: if args.cpu <= 1 { 1 } else { 0 },
+            threads: if workers <= 1 { 1 } else { 0 },
             batch_size: TARGET_BATCH_SIZE,
             ..SearchOptions::phmmer()
         };
         let mut searcher =
-            Searcher::for_sequence(&query_sq, &models, options).unwrap_or_else(|e| {
+            Searcher::for_sequence_cli(&query_sq, &models, options).unwrap_or_else(|e| {
                 eprintln!("\nError: build failed: {}", crate::subcmd::error_detail(&e));
                 std::process::exit(1);
             });
@@ -566,24 +586,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .and_then(|()| out.flush())
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        let mut sqf = match args.restrictdb_stkey.as_deref() {
-            Some(stkey) => crate::subcmd::hmmsearch::open_restricted_target_seq_file(
-                &args.seqdb,
-                &abc,
-                args.tformat.as_deref(),
-                stkey,
-                args.ssifile.as_deref(),
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Error opening restricted target database: {}", e);
-                std::process::exit(1);
-            }),
-            None => first_db.take().unwrap_or_else(open_db),
-        };
         let mut session = searcher.begin_search();
         let mut sq = Sequence::new();
         let mut seen = 0usize;
-        loop {
+        while args
+            .restrictdb_n
+            .is_none_or(|limit| limit < 0 || seen < limit as usize)
+        {
             match sqf.read(&mut sq) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -594,11 +603,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, true)
                 }
             }
-            if args.restrictdb_n.is_some_and(|limit| seen >= limit) {
-                break;
-            }
             seen += 1;
-            session.add(&sq).unwrap_or_else(|e| {
+            session.add_reusing(&mut sq).unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             });

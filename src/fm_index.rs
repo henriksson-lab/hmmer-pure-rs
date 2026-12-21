@@ -239,7 +239,16 @@ impl PackedDnaBwt {
         }
         if start < end {
             let aligned_end = start + ((end - start) & !0x3);
-            for &byte in Self::whole_bytes(packed, start, aligned_end) {
+            // Count 32 two-bit symbols at once. Each low bit holds one
+            // predicate result, independent of byte order.
+            const LOW: u64 = 0x5555_5555_5555_5555;
+            let (words, tail) = Self::whole_bytes(packed, start, aligned_end).as_chunks::<8>();
+            for word in words {
+                let diff = u64::from_ne_bytes(*word) ^ (u64::from(code) * LOW);
+                let matches = !(diff | (diff >> 1)) & LOW;
+                count += matches.count_ones() as usize;
+            }
+            for &byte in tail {
                 count += Self::byte_count_eq(byte, code);
             }
             start = aligned_end;
@@ -261,7 +270,23 @@ impl PackedDnaBwt {
         }
         if start < end {
             let aligned_end = start + ((end - start) & !0x3);
-            for &byte in Self::whole_bytes(packed, start, aligned_end) {
+            // Count 32 two-bit symbols at once. Each low bit holds one
+            // predicate result, independent of byte order.
+            const LOW: u64 = 0x5555_5555_5555_5555;
+            let (words, tail) = Self::whole_bytes(packed, start, aligned_end).as_chunks::<8>();
+            for word in words {
+                let bits = u64::from_ne_bytes(*word);
+                let high = bits >> 1;
+                let matches = match code {
+                    0 => 0,
+                    1 => !(bits | high),
+                    2 => !high,
+                    3 => !(bits & high),
+                    _ => u64::MAX,
+                };
+                count += (matches & LOW).count_ones() as usize;
+            }
+            for &byte in tail {
                 count += Self::byte_count_lt(byte, code);
             }
             start = aligned_end;
@@ -1518,6 +1543,11 @@ impl FmIndex {
         let limit = self.bwt_len();
         while steps <= limit {
             if let Some(samples) = &self.regular_sa_samples {
+                if row == 0 {
+                    // makehmmerdb writes an unused zero in SA slot zero.
+                    // This row represents the terminal-only suffix at n.
+                    return Some((self.n + steps) % limit);
+                }
                 if let Some(sampled_pos) = samples.position_for_row(row) {
                     return Some((sampled_pos + steps) % self.bwt_len());
                 }
@@ -1969,6 +1999,36 @@ mod tests {
     }
 
     #[test]
+    fn makehmmerdb_rank_uses_superblock_counts_at_wrapped_bin_boundary() {
+        use crate::alphabet::AlphabetType;
+        use crate::fm_build::{build_fm_database, FmBuildOptions};
+
+        let mut options = FmBuildOptions::default();
+        options.alphabet = Some(AlphabetType::Dna);
+        for residues in [FREQ_CNT_SB - 1, FREQ_CNT_SB] {
+            let mut fasta = b">plain\n".to_vec();
+            fasta.resize(fasta.len() + residues, b'A');
+            fasta.push(b'\n');
+            let bytes = build_fm_database(&fasta, &options).unwrap();
+            let db = crate::FmDatabase::from_bytes(&bytes).unwrap();
+            assert_eq!(db.residues(), residues as u64);
+            assert_eq!(db.inner().fm_index_records.len(), 2);
+            for record in &db.inner().fm_index_records {
+                let fm = &record.fm;
+                let first = FREQ_CNT_SB - 1;
+                let last = (FREQ_CNT_SB + 1).min(fm.bwt_len());
+                for pos in first..=last {
+                    // This BWT is one A per residue followed by the sentinel.
+                    assert_eq!(fm.occ(b'A', pos), pos.min(residues));
+                    assert_eq!(fm.occ(0, pos), usize::from(pos > residues));
+                    assert_eq!(fm.occ_lt(b'C', pos), pos);
+                }
+                assert_eq!(fm.count(b"AA"), residues - 1);
+            }
+        }
+    }
+
+    #[test]
     fn makehmmerdb_occ_tables_do_not_double_count_superblock_boundary() {
         let text: Vec<u8> = (0..70_000)
             .map(|i| [b'A', b'C', b'G', b'T'][(i * 11 + 1) % 4])
@@ -2036,6 +2096,37 @@ mod tests {
             let mut want = full.locate(pat);
             want.sort_unstable();
             assert_eq!(got, want, "locate mismatch for {pat:?}");
+        }
+    }
+
+    #[test]
+    fn packed_counts_match_individual_symbols_across_word_boundaries() {
+        let packed = PackedDnaBwt {
+            bytes: (0..=255).collect(),
+            mapped_bytes: None,
+            mapped_offset: 0,
+            byte_len: 256,
+            len: 1024,
+            term_loc: 0,
+        };
+        for start in [0, 1, 2, 3, 31, 32, 99] {
+            for len in [0, 1, 31, 32, 33, 63, 64, 65, 256, 925] {
+                let end = start + len;
+                for code in 1..=3 {
+                    let symbols = (start..end).map(|pos| PackedDnaBwt::code_at(&packed.bytes, pos));
+                    assert_eq!(
+                        packed.count_code_lt(start, end, code),
+                        symbols.filter(|&x| x < code).count()
+                    );
+                }
+                for code in 0..=3 {
+                    let symbols = (start..end).map(|pos| PackedDnaBwt::code_at(&packed.bytes, pos));
+                    assert_eq!(
+                        packed.count_code_eq(start, end, code),
+                        symbols.filter(|&x| x == code).count()
+                    );
+                }
+            }
         }
     }
 

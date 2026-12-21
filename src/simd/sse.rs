@@ -21,6 +21,33 @@ pub use std::arch::x86_64::*;
 #[cfg(target_arch = "aarch64")]
 pub use neon::*;
 
+/// Whether any byte lane has its sign bit set, without materializing a mask
+/// on architectures that have a vector reduction.
+#[inline]
+pub(crate) unsafe fn any_sign_bit(value: __m128i) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        _mm_movemask_epi8(value) != 0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        (std::arch::aarch64::vmaxvq_u8(value.0)) >= 128
+    }
+}
+
+/// Round up and convert to the C integer used before narrowing filter scores.
+#[inline]
+pub(crate) fn filter_threshold_int(score: f64) -> i32 {
+    let rounded = score.ceil();
+    // Outside the C int range, x86 CVTTSD2SI yields INT_MIN. AArch64's
+    // signed float-to-int conversion saturates and maps NaN to zero.
+    #[cfg(target_arch = "x86_64")]
+    if !(i32::MIN as f64..=i32::MAX as f64).contains(&rounded) {
+        return i32::MIN;
+    }
+    rounded as i32
+}
+
 /// Whether the SSE kernels can run here: SSE2 is detected on x86_64; NEON is
 /// architecturally mandatory on aarch64.
 #[inline]

@@ -1,6 +1,6 @@
-//! Narrow SSE2 SSV filter for the common Q=17 band shape.
+//! SSE2 SSV filter for short and medium profiles.
 //!
-//! This mirrors HMMER's impl_sse/ssvfilter.c for the Pkinase reference shape,
+//! The Pkinase path mirrors HMMER's impl_sse/ssvfilter.c,
 //! where Q=ceil(M/16)=17 and C splits the scan into band widths 8 and 9.
 #![allow(clippy::absurd_extreme_comparisons, clippy::never_loop)]
 
@@ -46,15 +46,32 @@ macro_rules! convert_lane {
     }};
 }
 
-/// Narrow SSE2 SSV filter specialised to the Q=17 stripe shape.
-///
-/// Port of `p7_SSVFilter` (hmmer/src/impl_sse/ssvfilter.c:876) for the case
-/// where `nqb(M)==17` (e.g. the Pkinase reference profile). The full C
-/// implementation auto-dispatches over `MAX_BANDS` of widths 1..18; this
-/// Rust variant only handles the Q=17 split (band-8 + band-9) and returns
-/// `NoResult` for other shapes. The MSV filter removes the J state entirely
-/// for speed (~1% of comparisons fall back to MSVFilter via `NoResult`).
-///
+/// Compute the maximum diagonal score without a horizontal reduction per
+/// residue. Q is the number of stripes in each emission row. Keeping it
+/// constant lets LLVM unroll the loop and retain the stripes in registers.
+/// The last stripe wraps into the next byte of stripe zero.
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+unsafe fn striped_max<const Q: usize>(seq: &[Dsq], om: &OProfile, start: __m128i) -> __m128i {
+    let mut buffer = [start; Q];
+    let width = if Q == 128 { nqb(om.m) } else { Q };
+    let scores = &mut buffer[..width];
+    let mut best = start;
+    for &code in seq {
+        let row = &om.sbv[code as usize][..width];
+        let mut prev = scores[width - 1];
+        convert_lane!(prev, start);
+        for (cell, emission) in scores.iter_mut().zip(row) {
+            let cost = _mm_loadu_si128(emission.as_ptr().cast());
+            let next = _mm_subs_epi8(prev, cost);
+            prev = *cell;
+            *cell = next;
+            best = _mm_max_epu8(best, next);
+        }
+    }
+    best
+}
+
+/// SSV shortcut for the MSV filter (C p7_SSVFilter).
 /// Returns `Overflow` on saturating high-scoring sequences (caller treats as
 /// a hit) and `NoResult` when the J state might have been used so the score
 /// is unreliable (caller re-runs the full MSVFilter).
@@ -72,9 +89,9 @@ macro_rules! convert_lane {
 /// emission row. The sequence slice must contain all requested positions.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-pub unsafe fn ssv_filter_q17(dsq: &[Dsq], l: usize, om: &OProfile) -> SsvResult {
+pub unsafe fn ssv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> SsvResult {
     let q = nqb(om.m);
-    if q != 17 || om.sbv.is_empty() || l == 0 {
+    if q > 128 || om.sbv.is_empty() || l == 0 {
         return SsvResult::NoResult;
     }
     if om.tjb_b as u16 + om.tbm_b as u16 + om.tec_b as u16 + om.bias_b as u16 >= 127 {
@@ -82,9 +99,24 @@ pub unsafe fn ssv_filter_q17(dsq: &[Dsq], l: usize, om: &OProfile) -> SsvResult 
     }
 
     let beginv = _mm_set1_epi8(-128i8);
-    let mut xev = beginv;
-    xev = calc_band_8(dsq, l, om, beginv, xev);
-    xev = calc_band_9(dsq, l, om, beginv, xev);
+    // Keep the existing split-band kernel for Q=17. For other widths
+    // use the same signed saturating recurrence in stripe order.
+    macro_rules! dispatch {
+        ($($width:literal),*) => {
+            match q {
+                17 => {
+                    let best = calc_band_8(dsq, l, om, beginv, beginv);
+                    calc_band_9(dsq, l, om, beginv, best)
+                }
+                $($width => striped_max::<$width>(&dsq[1..=l], om, beginv),)*
+                _ => striped_max::<128>(&dsq[1..=l], om, beginv),
+            }
+        };
+    }
+    let xev = dispatch!(
+        2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+        28, 29, 30, 31, 32
+    );
 
     let mut xe = hmax_epu8(xev) as u16;
     if xe >= 255 - om.bias_b as u16 {
@@ -108,7 +140,7 @@ pub unsafe fn ssv_filter_q17(dsq: &[Dsq], l: usize, om: &OProfile) -> SsvResult 
         return SsvResult::NoResult;
     }
 
-    let mut sc = (xj.wrapping_sub(om.tjb_b as u16) as f32) - om.base_b as f32;
+    let mut sc = (i32::from(xj) - i32::from(om.tjb_b)) as f32 - om.base_b as f32;
     sc /= om.scale_b;
     sc -= 3.0;
     SsvResult::Ok(sc)

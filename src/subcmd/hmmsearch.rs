@@ -6,14 +6,13 @@
 use crate::report::*;
 use crate::subcmd::{GivenOptions, HEADER_RULE};
 use hmmer_pure_rs::output::{fmt_fixed0, fmt_g};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use clap::Parser;
 
 use hmmer_pure_rs::alphabet::Alphabet;
 use hmmer_pure_rs::errors::HmmerError;
-use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::report::ReportOptions;
@@ -202,7 +201,7 @@ struct Args {
     seed: u32,
 
     /// Number of CPU threads
-    #[arg(long = "cpu", default_value = "2")]
+    #[arg(long = "cpu", value_parser = crate::subcmd::parse_cpu, allow_negative_numbers = true, default_value = "2")]
     cpu: usize,
 
     /// Start restricted target search at this sequence key
@@ -210,8 +209,8 @@ struct Args {
     restrictdb_stkey: Option<String>,
 
     /// Search only this many target sequences from the restricted start
-    #[arg(long = "restrictdb_n", value_parser = parse_positive_usize, hide = true)]
-    restrictdb_n: Option<usize>,
+    #[arg(long = "restrictdb_n", value_parser = parse_restricted_count, allow_negative_numbers = true, hide = true)]
+    restrictdb_n: Option<i32>,
 
     /// SSI index file for C-compatible restricted database options
     #[arg(long = "ssifile", hide = true)]
@@ -265,14 +264,12 @@ fn parse_positive_f64(s: &str) -> Result<f64, String> {
     }
 }
 
-fn parse_positive_usize(s: &str) -> Result<usize, String> {
-    let value = s
-        .parse::<usize>()
-        .map_err(|e| format!("invalid positive integer: {e}"))?;
-    if value > 0 {
-        Ok(value)
+pub(crate) fn parse_restricted_count(s: &str) -> Result<i32, String> {
+    let count = s.parse::<i32>().map_err(|error| error.to_string())?;
+    if count == -1 || count >= 1 {
+        Ok(count)
     } else {
-        Err("value must be > 0".to_string())
+        Err("sequence count must be -1 or at least 1".into())
     }
 }
 
@@ -327,12 +324,16 @@ fn pipeline_options(args: &Args) -> PipelineOptions {
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
-    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let raw_args = crate::subcmd::expand_long_option_abbrevs(
-        &<Args as clap::CommandFactory>::command(),
-        raw_args,
-    );
+    let raw_args =
+        crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&raw_args);
+    if args.hmmfile.as_path() == Path::new("-") && args.seqdb.as_path() == Path::new("-") {
+        crate::subcmd::exit_with_cli_usage(
+            "hmmsearch",
+            &raw_args[0],
+            "Either <hmmfile> or <seqdb> may be '-' (to read from stdin), but not both.",
+        );
+    }
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     // C: serial_master decodes --tformat, then opens the target database
     // before the HMM file (hmmsearch.c:386-396).
@@ -343,9 +344,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             ))
         })
     });
+    let database = crate::subcmd::resolve_sequence_database_path(&args.seqdb);
     let seqdb_name = args.seqdb.display().to_string();
     let mut first_sqf = Some(
-        sequence::SeqFile::open(&args.seqdb, tformat).unwrap_or_else(|e| {
+        sequence::SeqFile::open(&database, tformat).unwrap_or_else(|e| {
             crate::subcmd::exit_seqfile_open_error(
                 e,
                 &seqdb_name,
@@ -355,10 +357,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     );
     let db_rewindable = first_sqf.as_ref().is_some_and(|f| f.is_rewindable());
 
-    // `--cpu 0` is HMMER's explicit serial/threading-off mode.
-    if args.cpu > 0 {
+    let workers = crate::subcmd::cap_worker_threads(args.cpu);
+    if workers > 1 {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(args.cpu)
+            .num_threads(workers)
             .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
             .build_global()
             .ok();
@@ -366,13 +368,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     logsum::p7_flogsuminit();
 
-    if args.hmmfile.as_path() == Path::new("-") && args.seqdb.as_path() == Path::new("-") {
-        eprintln!("Error: Either <hmmfile> or <seqdb> may be '-' but not both");
-        std::process::exit(1);
-    }
-
-    // Read HMM(s)
-    let hmms = read_hmms(&args.hmmfile).unwrap_or_else(|e| {
+    let hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
         eprintln!("Error reading HMM file: {}", e);
         std::process::exit(1);
     });
@@ -452,39 +448,42 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     };
     let textw = report_options.textw();
 
-    for (query_idx, hmm) in hmms.iter().enumerate() {
-        let options = SearchOptions {
-            pipeline: pipeline_options(&args),
-            // `--cpu 0/1` streams targets on this thread, as C's serial
-            // mode does; otherwise the global pool built above is used.
-            threads: if args.cpu <= 1 { 1 } else { 0 },
-            batch_size: TARGET_BATCH_SIZE,
-            ..SearchOptions::default()
-        };
-        let mut searcher = Searcher::with_options(hmm, options).unwrap_or_else(|e| {
-            match e {
-                HmmerError::MissingCutoff(_) => eprintln!(
-                    "Error: {} for model {}",
-                    crate::subcmd::error_detail(&e),
-                    hmm.name
-                ),
-                e => eprintln!("Error: {e}"),
-            }
+    let mut restricted_start = None;
+    for (query_idx, hmm) in hmms.enumerate() {
+        let hmm = hmm.unwrap_or_else(|e| {
+            eprintln!("Error reading HMM file: {e}");
             std::process::exit(1);
         });
-        let abc = searcher.alphabet().clone();
 
         // C rewinds the database for each query after the first
         // (hmmsearch.c:471-479); stdin and .gz input cannot be rewound.
         let first = first_sqf.take();
         if query_idx > 0 && !db_rewindable {
-            out.flush()
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             crate::subcmd::esl_fatal(format!(
                 "Target sequence file {seqdb_name} isn't rewindable; can't search it with multiple queries"
             ));
         }
-        // C prints the query header before searching.
+        let restricted_targets = args
+            .restrictdb_stkey
+            .as_deref()
+            .filter(|&key| key != "0")
+            .map(|stkey| {
+                let abc =
+                    Alphabet::new(hmm.abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+                open_restricted_target_seq_file_with_cached_start(
+                    &database,
+                    &abc,
+                    args.tformat.as_deref(),
+                    stkey,
+                    args.ssifile.as_deref(),
+                    &mut restricted_start,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("Error opening restricted sequence file: {}", e);
+                    std::process::exit(1);
+                })
+            });
+        // C prints the query header before configuring model cutoffs.
         crate::report::write_model_query_header(
             &mut out,
             &hmm.name,
@@ -495,22 +494,34 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .and_then(|()| out.flush())
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        let mut sqf = match args.restrictdb_stkey.as_deref() {
-            Some(stkey) => open_restricted_target_seq_file(
-                &args.seqdb,
-                &abc,
-                args.tformat.as_deref(),
-                stkey,
-                args.ssifile.as_deref(),
-            )
-            .unwrap_or_else(|e| {
-                eprintln!("Error opening restricted sequence file: {}", e);
-                std::process::exit(1);
-            }),
+        let options = SearchOptions {
+            pipeline: pipeline_options(&args),
+            // `--cpu 0/1` streams targets on this thread, as C's serial
+            // mode does; otherwise the global pool built above is used.
+            threads: if workers <= 1 { 1 } else { 0 },
+            batch_size: TARGET_BATCH_SIZE,
+            ..SearchOptions::default()
+        };
+        let cutoff_name = options.pipeline.model_cutoff.map(|cutoff| match cutoff {
+            ModelCutoff::Gathering => "GA",
+            ModelCutoff::Trusted => "TC",
+            ModelCutoff::Noise => "NC",
+        });
+        let model_name = hmm.name.clone();
+        let mut searcher = Searcher::for_cli(hmm, options).unwrap_or_else(|e| {
+            if let (HmmerError::MissingCutoff(_), Some(cutoff)) = (&e, cutoff_name) {
+                crate::subcmd::p7_fail(format!(
+                    "{cutoff} bit thresholds unavailable on model {model_name}\n"
+                ));
+            }
+            crate::subcmd::exit_on_error(e);
+        });
+        let mut sqf = match restricted_targets {
+            Some(sqf) => sqf,
             None => {
                 let mut sqf = match first {
                     Some(f) => f,
-                    None => sequence::SeqFile::open(&args.seqdb, tformat).unwrap_or_else(|e| {
+                    None => sequence::SeqFile::open(&database, tformat).unwrap_or_else(|e| {
                         crate::subcmd::exit_seqfile_open_error(
                             e,
                             &seqdb_name,
@@ -518,7 +529,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                         )
                     }),
                 };
-                sqf.set_digital(&abc)
+                sqf.set_digital(searcher.alphabet())
                     .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
                 sqf
             }
@@ -526,7 +537,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         let mut session = searcher.begin_search();
         let mut sq = Sequence::new();
         let mut seen = 0usize;
-        loop {
+        while args
+            .restrictdb_n
+            .is_none_or(|limit| limit < 0 || seen < limit as usize)
+        {
             match sqf.read(&mut sq) {
                 Ok(true) => {}
                 Ok(false) => break,
@@ -537,11 +551,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, false)
                 }
             }
-            if args.restrictdb_n.is_some_and(|limit| seen >= limit) {
-                break;
-            }
             seen += 1;
-            session.add(&sq).unwrap_or_else(|e| {
+            session.add_reusing(&mut sq).unwrap_or_else(|e| {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             });
@@ -591,6 +602,23 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 None => "# No hits satisfy inclusion thresholds; no alignment saved".to_string(),
             };
             writeln!(out, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        }
+
+        // Other queries can fail through exit(), which skips BufWriter drops.
+        // Publish this query's complete reports before advancing either input.
+        out.flush()
+            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        for file in [
+            &mut tblout_file,
+            &mut domtblout_file,
+            &mut pfamtblout_file,
+            &mut ali_outfile,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            file.flush()
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
     }
 
@@ -650,7 +678,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         f.flush()
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
-    if let Some(ref mut f) = ali_outfile {
+    if let Some(ref mut f) = pfamtblout_file {
         f.flush()
             .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
@@ -878,18 +906,6 @@ fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> st
     writeln!(out)
 }
 
-/// Read one or more profile HMMs from `path`, auto-dispatching ASCII vs binary
-/// by magic bytes like C `p7_hmmfile_Open`.
-fn read_hmms(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        hmmfile::read_hmms_auto(BufReader::new(std::io::stdin().lock()))
-    } else {
-        hmmfile::read_hmm_file_auto(path)
-    }
-}
-
 fn normalize_hmmsearch_table_cmdline(cmdline: &str) -> String {
     let mut tokens = cmdline.split_whitespace();
     match (tokens.next(), tokens.next()) {
@@ -912,33 +928,64 @@ pub(crate) fn open_restricted_target_seq_file(
     stkey: &str,
     ssifile: Option<&Path>,
 ) -> Result<sequence::SeqFile<Box<dyn std::io::Read>>, String> {
+    open_restricted_target_seq_file_with_cached_start(path, abc, tformat, stkey, ssifile, &mut None)
+}
+
+pub(crate) fn open_restricted_target_seq_file_with_cached_start(
+    path: &Path,
+    abc: &Alphabet,
+    tformat: Option<&str>,
+    stkey: &str,
+    ssifile: Option<&Path>,
+    restricted_start: &mut Option<(PathBuf, u64)>,
+) -> Result<sequence::SeqFile<Box<dyn std::io::Read>>, String> {
     if path == Path::new("-") {
         return Err("can't open an SSI index for standard input".to_string());
     }
     if path.extension().is_some_and(|ext| ext == "gz") {
         return Err("can't open an SSI index for a .gz compressed seq file".to_string());
     }
-    let ssi_path = ssifile
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| hmmer_pure_rs::ssi::path_with_appended_suffix(path, ".ssi"));
-    let on_disk = hmmer_pure_rs::ssi::read_ssi_path(&ssi_path)
-        .map_err(|e| format!("failed to read SSI index {}: {e}", ssi_path.display()))?;
-    if on_disk.indexed_path.file_name() != path.file_name() {
+    // The target file, SSI index, and key stay fixed across the query loop.
+    // Resolve the start on first use and reopen the same byte position for
+    // each query, checking that the position still lies within the file.
+    let (ssi_path, offset) = match restricted_start {
+        Some(start) => start,
+        None => {
+            let ssi_path = ssifile
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| hmmer_pure_rs::ssi::path_with_appended_suffix(path, ".ssi"));
+            let read_error = |e| format!("failed to read SSI index {}: {e}", ssi_path.display());
+            let mut index =
+                crate::ssi::SparseIndex::open_sequence(&ssi_path).map_err(read_error)?;
+            let offset = index.lookup(stkey).map_err(read_error)?.ok_or_else(|| {
+                format!(
+                    "sequence {stkey} not found in SSI index {}",
+                    ssi_path.display()
+                )
+            })?;
+            drop(index);
+            restricted_start.insert((ssi_path, offset))
+        }
+    };
+    let offset = *offset;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open sequence file {}: {e}", path.display()))?;
+    let size = file
+        .metadata()
+        .map_err(|e| {
+            format!(
+                "failed to read sequence file metadata {}: {e}",
+                path.display()
+            )
+        })?
+        .len();
+    if offset >= size {
         return Err(format!(
-            "SSI index {} was built for {}, not {}",
+            "SSI index {} points outside sequence file {} for {stkey}",
             ssi_path.display(),
-            on_disk.indexed_path.display(),
             path.display()
         ));
     }
-    let offset = on_disk.lookup(stkey).ok_or_else(|| {
-        format!(
-            "sequence {stkey} not found in SSI index {}",
-            ssi_path.display()
-        )
-    })?;
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("failed to open sequence file {}: {e}", path.display()))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("failed to seek sequence file {}: {e}", path.display()))?;
     let reader: Box<dyn Read> = Box::new(file);

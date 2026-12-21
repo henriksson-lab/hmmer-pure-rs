@@ -90,6 +90,73 @@ fn trim_and_mapali_match_cli() {
 }
 
 #[test]
+fn mapali_keeps_fragment_flanks_and_preserves_consensus_columns_when_trimmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("mapped.sto");
+    let query = dir.path().join("query.fa");
+    let model = dir.path().join("mapped.hmm");
+    let c = root().join("hmmer/src/hmmalign");
+
+    let fragments = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID frag\n",
+        "full     TTACDEFGHIKLMNPQRSTVWYWW\n",
+        "fragment ~~~~DEFGHIKLMNPQRSTV~~~~\n",
+        "#=GC RF  ..xxxxxxxxxxxxxxxxxxxx..\n//\n",
+    );
+    let boundary = concat!(
+        "# STOCKHOLM 1.0\n#=GF ID boundary\n",
+        "first -ACDEFGHIKLMNPQRSTVWY-\n",
+        "second -ACDEFGHIKLMNPQRSTVWY-\n",
+        "#=GC RF xxxxxxxxxxxxxxxxxxxxxx\n//\n",
+    );
+    let residues = ">new\nACDEFGHIKLMNPQRSTVWY\n";
+    for (stockholm, fasta, trim, row) in [
+        (
+            fragments,
+            residues,
+            false,
+            "fragment ~~~~DEFGHIKLMNPQRSTV~~~~",
+        ),
+        (fragments, residues, true, "fragment ~~DEFGHIKLMNPQRSTV~~"),
+        (boundary, ">empty\n", true, "first -ACDEFGHIKLMNPQRSTVWY-"),
+    ] {
+        std::fs::write(&input, stockholm).unwrap();
+        std::fs::write(&query, fasta).unwrap();
+        run_cli(
+            "hmmbuild",
+            &[
+                "--amino".as_ref(),
+                "--hand".as_ref(),
+                "--cpu".as_ref(),
+                "0".as_ref(),
+                model.as_os_str(),
+                input.as_os_str(),
+            ],
+        );
+        let mut args = Vec::<&OsStr>::new();
+        if trim {
+            args.push("--trim".as_ref());
+        }
+        args.extend([
+            "--mapali".as_ref(),
+            input.as_os_str(),
+            model.as_os_str(),
+            query.as_os_str(),
+        ]);
+        let output = run_cli("hmmalign", &args);
+        assert!(output.lines().any(|line| {
+            line.split_ascii_whitespace()
+                .eq(row.split_ascii_whitespace())
+        }));
+        if c.is_file() {
+            let expected = std::process::Command::new(&c).args(&args).output().unwrap();
+            assert!(expected.status.success(), "{:?}", expected.stderr);
+            assert_eq!(output.as_bytes(), expected.stdout);
+        }
+    }
+}
+
+#[test]
 fn mapali_rejects_a_different_alignment() {
     let (hmm, _) = model();
     let other = msa::read_stockholm(&root().join("hmmer/tutorial/fn3.sto"))

@@ -61,6 +61,10 @@ fn model_and_profile_samples_match_cli() {
         cli(&["-p", "--uniglocal", "-L", "50", "-N", "5", "--seed", "11"]),
         sequences(profile, 5, 11)
     );
+    assert_eq!(
+        cli(&["-p", "--unig", "-L", "50", "-N", "5", "--seed", "11"]),
+        sequences(profile, 5, 11)
+    );
 }
 
 #[test]

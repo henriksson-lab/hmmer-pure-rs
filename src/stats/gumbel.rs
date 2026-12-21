@@ -155,9 +155,16 @@ pub fn fit_complete(x: &[f64]) -> HmmerResult<(f64, f64)> {
     }
 
     // 1. Initial guess at lambda
-    let mean: f64 = x.iter().sum::<f64>() / n as f64;
-    let variance: f64 = x.iter().map(|&xi| (xi - mean) * (xi - mean)).sum::<f64>() / (n - 1) as f64;
-    let mut lambda = std::f64::consts::PI / c_sqrt_f64(6.0 * variance);
+    // Easel's esl_stats_DMean forms both moments in sample order.
+    let mut sum = 0.0;
+    let mut squared_sum = 0.0;
+    for &sample in x {
+        sum += sample;
+        squared_sum += sample * sample;
+    }
+    let variance = ((squared_sum - sum * sum / n as f64) / (n - 1) as f64).abs();
+    let initial_lambda = std::f64::consts::PI / c_sqrt_f64(6.0 * variance);
+    let mut lambda = initial_lambda;
 
     // 2. Newton/Raphson to solve Lawless 4.1.6
     let tol = 1e-5;
@@ -177,8 +184,9 @@ pub fn fit_complete(x: &[f64]) -> HmmerResult<(f64, f64)> {
     // 2.5: Fallback to bisection if Newton/Raphson failed
     if !converged {
         let mut left = 0.0_f64;
-        let mut right = std::f64::consts::PI / c_sqrt_f64(6.0 * variance);
-        let (mut fx, _) = lawless416(x, right);
+        let mut right = initial_lambda;
+        // Easel evaluates the last Newton iterate before expanding the bracket.
+        let (mut fx, _) = lawless416(x, lambda);
         while fx > 0.0 {
             right *= 2.0;
             if right > 1000.0 {
@@ -240,6 +248,12 @@ pub fn fit_complete_loc(x: &[f64], lambda: f64) -> HmmerResult<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_complete_fit_matches_easel_failure() {
+        let x = [5.045302777038887, 5.061639418778941];
+        assert!(matches!(fit_complete(&x), Err(HmmerError::NoResult)));
+    }
 
     #[test]
     fn test_surv_basic() {

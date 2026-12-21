@@ -351,6 +351,21 @@ pub fn f_rel_entropy(p: &[f32], q: &[f32]) -> f32 {
     kl
 }
 
+/// Easel's float relative entropy for model statistics. The ratio and
+/// accumulator are floats, whereas log2 and the compound addition are double.
+pub(crate) fn f_rel_entropy_c(p: &[f32], q: &[f32]) -> f32 {
+    let mut kl = 0.0_f32;
+    for (&pi, &qi) in p.iter().zip(q) {
+        if pi > 0.0 {
+            if qi == 0.0 {
+                return f32::INFINITY;
+            }
+            kl = (kl as f64 + pi as f64 * ((pi / qi) as f64).log2()) as f32;
+        }
+    }
+    kl
+}
+
 // ===== Type conversion =====
 
 /// Copy a double vector to a float vector with lossy conversion. Port of `esl_vec_D2F`.

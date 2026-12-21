@@ -3,6 +3,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+timer=(/usr/bin/time -v)
+if [[ -n "${BENCH_TIMER:-}" ]]; then timer=("$BENCH_TIMER"); fi
 
 rust_bin="${RUST_HMMER:-target/release/hmmer}"
 c_dir="${C_HMMER_DIR:-hmmer/src}"
@@ -496,6 +498,7 @@ write_metadata() {
 
   {
     echo "timestamp_utc=$stamp"
+    echo "timer=${timer[*]}"
     echo "repo_root=$repo_root"
     echo "git_commit=$(git rev-parse HEAD 2>/dev/null || true)"
     echo "git_status_short_file=$status_file"
@@ -554,7 +557,7 @@ run_timed() {
   shift
   local stdout_path="$out_dir/${prefix}.stdout"
   local stderr_path="$out_dir/${prefix}.time"
-  /usr/bin/time -v "$@" > "$stdout_path" 2> "$stderr_path"
+  "${timer[@]}" "$@" > "$stdout_path" 2> "$stderr_path"
 }
 
 append_result() {

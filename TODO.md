@@ -7,22 +7,11 @@ snapshots, tracehash notes and rejected optimization experiments are in git:
 
 ## Parity with C
 
-- **Gzipped alignments** are not decompressed by `msa::MsaFile` (sequence
-  files and alignments read as sequence files are). Part of REFACTOR_PLAN 4a.
-- **Command-line options** (REFACTOR_PLAN 4b): not every C option is ported
-  yet, and an option given twice (`--cpu 1 --cpu 4`) is rejected by clap where
-  esl_getopts takes the last value.
-- **hmmconvert cannot read HMMER2 model files**; C's `p7_hmmfile` reads them
-  (writing them with `-2` works).
-- **`BLASTDB` environment path** (`p7_SEQDBENV`): C looks for sequence
-  databases there; the port does not.
-- **Built models: last-digit COMPO differences** on rare inputs, e.g.
-  `hmmer/testsuite/Caudal_act.sto` (one value, `2.84162` vs `2.84163`).
-  Calibration (STATS) is identical.
+- **Command-line options** (REFACTOR_PLAN 4b): some C options are still unported.
 - **All-X sequence queries**: the score-system lambda differs from C in the
   4th decimal (ill-conditioned Newton/Raphson solve).
-- **hmmpgmd**: the search reply's user and system CPU times are sent as 0
-  (C fills them; elapsed time is sent).
+- **hmmpgmd on non-Unix**: CPU times in search replies are zero. Unix
+  replies use Easel's process CPU timing.
 
 ## Not ported
 
@@ -45,3 +34,19 @@ snapshots, tracehash notes and rejected optimization experiments are in git:
 - Pass a single borrowed context struct into hoisted pipeline functions;
   earlier `#[inline(never)]` splits with 9-14 arguments lost their I-cache
   gain to register spills.
+
+## Candidates for a future breaking release
+
+- Let the public scanner constructors defer missing model cutoffs until a
+  model reaches the cutoff check, as the C command-line programs do. Today
+  constructors and option setters promise eager validation, so callers can
+  detect a missing cutoff before scanning.
+- Consider explicitly exposing a disk-backed profile database for library
+  callers with large pressed databases. Keep the owned `HmmDatabase`
+  available for callers that need direct access to every model and profile.
+- Consider a strict C-compatible ASCII HMM reader mode, including requiring
+  two GA, TC and NC values for amino-acid models. The existing public reader
+  accepts a single value and uses it for both cutoffs.
+- Consider adding a choice of scoring kernel and optional alignment lengths
+  to the library simulation options. Existing callers can construct
+  `SimulateOptions` with a struct literal.

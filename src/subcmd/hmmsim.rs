@@ -12,19 +12,20 @@
     clippy::too_many_arguments
 )]
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 
 use hmmer_pure_rs::calibrate::CalibrationConfig;
-use hmmer_pure_rs::hmmfile;
-use hmmer_pure_rs::output::{fmt_fixed4, fmt_fixed6, fmt_g};
+use hmmer_pure_rs::errors::{HmmerError, HmmerResult};
+use hmmer_pure_rs::output::{fmt_fixed3, fmt_fixed4, fmt_fixed6, fmt_g};
 use hmmer_pure_rs::profile::SearchMode;
 use hmmer_pure_rs::simulate::{
-    fallback_exponential, fallback_gumbel, simulate, ExpectedParams as ModelParams,
-    SimAlgorithm as ScoreMode, SimBackground, SimulateOptions,
+    simulate_with_scoring, ExpectedParams as ModelParams, SimAlgorithm as ScoreMode, SimBackground,
+    SimulateOptions,
 };
 use hmmer_pure_rs::stats::{exponential, gumbel};
 use hmmer_pure_rs::util::cmath::{c_log_f64, c_sqrt_f64};
@@ -81,7 +82,9 @@ struct Args {
     #[arg(long = "afile")]
     afile: Option<PathBuf>,
 
-    #[arg(long = "pthresh", default_value = "0.02")]
+    // C imposes no range on the threshold. Values outside [0, 1] naturally reject
+    // or accept every sequence when comparing its P-value.
+    #[arg(long = "pthresh", default_value = "0.02", allow_hyphen_values = true)]
     pthresh: f64,
 
     // C: --tmin/--tmax are eslARG_REAL with NO range; --tpoints is eslARG_INT
@@ -112,7 +115,7 @@ struct Args {
     #[arg(long = "msv")]
     msv: bool,
 
-    /// Use optimized scoring kernels when available (accepted as compatibility no-op)
+    /// Use optimized scoring kernels when available
     #[arg(long = "fast")]
     fast: bool,
 
@@ -186,12 +189,11 @@ fn parse_open_unit_f64(s: &str) -> Result<f64, String> {
 
 /// Entry point for `hmmsim`: generate `N` iid random sequences of length `L`
 /// (sampled from the background distribution) and score each one against the
-/// first HMM in the input file, emitting bit scores to stdout.
+/// each HMM in the input file, emitting bit-score statistics.
 ///
 /// Scoring kernel is selectable: default `--vit`, `--fwd`, or `--msv`.
 /// Used to calibrate E-value parameters and to benchmark DP engines.
-/// Corresponds to `process_workunit()`/`main()` in hmmer/src/hmmsim.c, much
-/// abbreviated (no MPI master/worker, no multi-HMM batch).
+/// Corresponds to the serial mode in hmmer/src/hmmsim.c.
 ///
 /// `args` follows command-line conventions: include the program name as the
 /// first element, followed by options and positional arguments. This is a CLI
@@ -203,8 +205,6 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
-    let _fast_compat = args.fast;
-    let _verbose_compat = args.verbose;
     let _stall_compat = args.stall;
 
     if args.n == 0 {
@@ -252,27 +252,12 @@ pub fn run(args: Vec<String>) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let nu = args.nu.unwrap_or(2.0);
-    if nu <= 1.0 || !nu.is_finite() {
-        eprintln!("hmmsim --nu must be finite and > 1.0");
+    if nu < 1.0 || !nu.is_finite() {
+        eprintln!("hmmsim --nu must be finite and >= 1.0");
         return ExitCode::FAILURE;
     }
-    if !(0.0..=1.0).contains(&args.pthresh) || !args.pthresh.is_finite() {
-        eprintln!("hmmsim --pthresh must be finite and between 0.0 and 1.0");
-        return ExitCode::FAILURE;
-    }
-
     hmmer_pure_rs::logsum::p7_flogsuminit();
 
-    let hmms = hmmfile::read_hmm_file_auto(&args.hmmfile).unwrap_or_else(|e| {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    });
-    if hmms.is_empty() {
-        eprintln!("Error: no HMMs found in {}", args.hmmfile.display());
-        return ExitCode::FAILURE;
-    }
-
-    let hmm = &hmms[0];
     let score_mode = if args.forward {
         ScoreMode::Forward
     } else if args.hybrid {
@@ -313,61 +298,111 @@ pub fn run(args: Vec<String>) -> ExitCode {
         ef_n: args.ef_n,
         eft: args.eft,
     };
-    // Match C esl_randomness_Create(uint32_t): a negative int seed is
-    // reinterpreted as its wrapping u32; only an exact 0 picks an arbitrary
-    // clock seed (handled inside Mt19937::new via resolve_seed).
-    let mut rng = Mt19937::new(args.seed as u32);
-    let sim = simulate(hmm, &options, &mut rng).unwrap_or_else(|e| {
-        eprintln!("Error: {}", crate::subcmd::error_detail(&e));
-        std::process::exit(1);
-    });
-    let model_params = sim.expected;
-    let scores = sim.scores;
-    let alilens = sim.alignment_lengths;
+    match run_models(&args, &options) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {}", crate::subcmd::error_detail(&error));
+            ExitCode::FAILURE
+        }
+    }
+}
 
-    let mut out: Box<dyn Write> = match args.outfile {
-        Some(ref path) => Box::new(std::fs::File::create(path).unwrap_or_else(|e| {
-            eprintln!("Error creating output {}: {}", path.display(), e);
-            std::process::exit(1);
-        })),
+fn run_models(args: &Args, options: &SimulateOptions) -> HmmerResult<()> {
+    let mut models = crate::subcmd::open_hmm_models(&args.hmmfile)?;
+    let mut out: Box<dyn Write> = match &args.outfile {
+        Some(path) => Box::new(BufWriter::new(File::create(path)?)),
         None => Box::new(std::io::stdout()),
     };
-    if args.verbose {
-        for bits in &scores {
-            writeln!(out, "{:.3}", bits).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    let mut artifacts = Artifacts {
+        raw_scores: open_artifact(&args.xfile)?,
+        alignment_lengths: open_artifact(&args.afile)?,
+        filter_fractions: open_artifact(&args.ffile)?,
+        expectation_plot: open_artifact(&args.efile)?,
+        survival_plot: open_artifact(&args.pfile)?,
+    };
+
+    let mut any_model = false;
+    while let Some(hmm) = models.read()? {
+        any_model = true;
+        // C resets the RNG for each HMM, including its calibration samples.
+        // A negative seed is interpreted as its wrapping uint32_t value.
+        let mut rng = Mt19937::new(args.seed as u32);
+        let simulation =
+            simulate_with_scoring(&hmm, options, &mut rng, args.fast, args.alignment_stats)?;
+        let scores = &simulation.scores;
+        let lengths = &simulation.alignment_lengths;
+        let model_params = simulation.expected;
+        if args.verbose {
+            let mut stdout = std::io::stdout().lock();
+            for bits in scores {
+                writeln!(stdout, "{}", fmt_fixed3(*bits))?;
+            }
         }
+
+        let histogram = ScoreHistogram::from_scores(scores, -50.0, 50.0, 0.2);
+        match options.algorithm {
+            ScoreMode::Forward => {
+                write_forward_tail_summary(args, &mut out, &hmm.name, model_params, &histogram)?;
+            }
+            ScoreMode::Viterbi | ScoreMode::Hybrid | ScoreMode::Msv => {
+                let lengths = args.alignment_stats.then_some(lengths.as_slice());
+                write_gumbel_summary(
+                    &mut out,
+                    &hmm.name,
+                    model_params,
+                    scores,
+                    &histogram,
+                    lengths,
+                )?;
+            }
+        }
+        write_optional_outputs(
+            args,
+            &mut artifacts,
+            &hmm.name,
+            model_params,
+            options.algorithm,
+            scores,
+            lengths,
+            &histogram,
+        )?;
     }
 
-    let histogram = ScoreHistogram::from_scores(&scores, -50.0, 50.0, 0.2);
-    match score_mode {
-        ScoreMode::Forward => {
-            write_forward_tail_summary(&args, &mut out, &hmm.name, model_params, &histogram)
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
-        ScoreMode::Viterbi | ScoreMode::Hybrid | ScoreMode::Msv => {
-            let alilens_opt = if args.alignment_stats {
-                Some(alilens.as_slice())
-            } else {
-                None
-            };
-            write_gumbel_summary(&mut out, &hmm.name, model_params, &histogram, alilens_opt)
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
+    if !any_model {
+        return Err(HmmerError::InvalidArg(format!(
+            "no HMMs found in {}",
+            args.hmmfile.display()
+        )));
     }
-
-    if let Err(e) = write_optional_outputs(
-        &args,
-        &hmm.name,
-        model_params,
-        score_mode,
-        &scores,
-        &alilens,
-    ) {
-        eprintln!("Error writing hmmsim output: {}", e);
-        return ExitCode::FAILURE;
+    out.flush()?;
+    for artifact in [
+        artifacts.raw_scores,
+        artifacts.alignment_lengths,
+        artifacts.filter_fractions,
+        artifacts.expectation_plot,
+        artifacts.survival_plot,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let mut artifact = artifact;
+        artifact.flush()?;
     }
+    Ok(())
+}
 
-    ExitCode::SUCCESS
+struct Artifacts {
+    raw_scores: Option<BufWriter<File>>,
+    alignment_lengths: Option<BufWriter<File>>,
+    filter_fractions: Option<BufWriter<File>>,
+    expectation_plot: Option<BufWriter<File>>,
+    survival_plot: Option<BufWriter<File>>,
+}
+
+fn open_artifact(path: &Option<PathBuf>) -> std::io::Result<Option<BufWriter<File>>> {
+    path.as_ref()
+        .map(|path| File::create(path).map(BufWriter::new))
+        .transpose()
 }
 
 fn arg_was_used(args: &[String], flag: &str) -> bool {
@@ -377,37 +412,31 @@ fn arg_was_used(args: &[String], flag: &str) -> bool {
 
 fn write_optional_outputs(
     args: &Args,
+    artifacts: &mut Artifacts,
     hmm_name: &str,
     model_params: ModelParams,
     score_mode: ScoreMode,
     scores: &[f64],
     alilens: &[usize],
+    histogram: &ScoreHistogram,
 ) -> std::io::Result<()> {
-    let fit = ScoreFit::fit(score_mode, scores, model_params);
-    let histogram = ScoreHistogram::from_scores(scores, -50.0, 50.0, 0.2);
-
-    if let Some(path) = &args.xfile {
-        let mut file = std::fs::File::create(path)?;
+    if let Some(file) = &mut artifacts.raw_scores {
         for &score in scores {
             file.write_all(&score.to_ne_bytes())?;
         }
     }
 
-    if let Some(path) = &args.afile {
-        let mut file = std::fs::File::create(path)?;
-        writeln!(file, "# {}", hmm_name)?;
-        writeln!(file, "# alilen bitscore")?;
+    if let Some(file) = &mut artifacts.alignment_lengths {
         for (&alilen, &score) in alilens.iter().zip(scores.iter()) {
-            writeln!(file, "{} {}", alilen, fmt_fixed4(score))?;
+            writeln!(file, "{}  {}", alilen, fmt_fixed3(score))?;
         }
     }
 
-    if let Some(path) = &args.ffile {
-        let mut file = std::fs::File::create(path)?;
+    if let Some(file) = &mut artifacts.filter_fractions {
         if !matches!(score_mode, ScoreMode::Forward) {
             let mut npass = 0usize;
             for &score in scores {
-                if fit.model_survival(score) <= args.pthresh {
+                if expected_survival(score_mode, model_params, score) <= args.pthresh {
                     npass += 1;
                 }
             }
@@ -421,8 +450,12 @@ fn write_optional_outputs(
         }
     }
 
-    if let Some(path) = &args.efile {
-        let mut file = std::fs::File::create(path)?;
+    if let Some(file) = &mut artifacts.expectation_plot {
+        let mode = if score_mode == ScoreMode::Hybrid {
+            ScoreMode::Viterbi
+        } else {
+            score_mode
+        };
         writeln!(file, "# {}", hmm_name)?;
         for rank in 1..=scores.len().min(1000) {
             let score = histogram.rank(rank);
@@ -430,31 +463,29 @@ fn write_optional_outputs(
                 file,
                 "{} {}",
                 rank,
-                fmt_g(scores.len() as f64 * fit.model_survival(score))
+                fmt_g(scores.len() as f64 * expected_survival(mode, model_params, score))
             )?;
         }
         writeln!(file, "&")?;
     }
 
-    if let Some(path) = &args.pfile {
-        let mut file = std::fs::File::create(path)?;
-        histogram.write_survival_plot(&mut file)?;
+    if let Some(file) = &mut artifacts.survival_plot {
+        histogram.write_survival_plot(file)?;
         match score_mode {
             ScoreMode::Forward => {
-                let fits = forward_tail_fits(args, &histogram);
+                let fits = forward_tail_fits(args, histogram);
                 let (mu, lambda) = fits
                     .last()
                     .map(|fit| (fit.mu, fit.lambda))
-                    .unwrap_or_else(|| fallback_exponential(scores));
-                write_exponential_plot(&mut file, mu, lambda, mu, histogram.xmax + 5.0, 0.1)?;
-                write_exponential_plot(&mut file, mu, 0.693147, mu, histogram.xmax + 5.0, 0.1)?;
+                    .unwrap_or_else(|| exponential::fit_complete(scores));
+                write_exponential_plot(file, mu, lambda, mu, histogram.xmax + 5.0, 0.1)?;
+                write_exponential_plot(file, mu, 0.693147, mu, histogram.xmax + 5.0, 0.1)?;
             }
             ScoreMode::Viterbi | ScoreMode::Hybrid | ScoreMode::Msv => {
-                let (mu, lambda) =
-                    gumbel::fit_complete(scores).unwrap_or_else(|_| fallback_gumbel(scores));
-                let mufix = gumbel::fit_complete_loc(scores, 0.693147).unwrap_or(mu);
+                let (mu, lambda) = gumbel::fit_complete(scores).unwrap_or((0.0, 0.0));
+                let mufix = gumbel::fit_complete_loc(scores, 0.693147).unwrap_or(0.0);
                 write_gumbel_plot(
-                    &mut file,
+                    file,
                     mu,
                     lambda,
                     histogram.xmin - 5.0,
@@ -462,7 +493,7 @@ fn write_optional_outputs(
                     0.1,
                 )?;
                 write_gumbel_plot(
-                    &mut file,
+                    file,
                     mufix,
                     0.693147,
                     histogram.xmin - 5.0,
@@ -597,21 +628,17 @@ fn forward_tail_fits(args: &Args, histogram: &ScoreHistogram) -> Vec<ForwardTail
             tailp = 1.0;
         }
         let tail = histogram.tail_by_mass(tailp);
-        let fit = if tail.is_empty() {
-            fallback_exponential(&histogram.sorted)
+        // A nonempty tail with zero spread has an infinite maximum-likelihood
+        // rate. For an empty tail, retain the CLI's fit over the full sample.
+        let (mu, lambda) = if tail.is_empty() {
+            let scores = &histogram.sorted;
+            let mu = scores.first().copied().unwrap_or(f64::INFINITY);
+            let mean = scores.iter().sum::<f64>() / scores.len() as f64;
+            (mu, 1.0 / (mean - mu).max(1e-6))
         } else {
-            let (mu, lambda) = exponential::fit_complete(tail);
-            if lambda.is_finite() && lambda > 0.0 {
-                (mu, lambda)
-            } else {
-                fallback_exponential(&histogram.sorted)
-            }
+            exponential::fit_complete(tail)
         };
-        fits.push(ForwardTailFit {
-            tailp,
-            mu: fit.0,
-            lambda: fit.1,
-        });
+        fits.push(ForwardTailFit { tailp, mu, lambda });
 
         if args.tpoints == 1 {
             break;
@@ -687,6 +714,7 @@ fn write_gumbel_summary(
     out: &mut dyn Write,
     hmm_name: &str,
     model_params: ModelParams,
+    scores: &[f64],
     histogram: &ScoreHistogram,
     alilens: Option<&[usize]>,
 ) -> std::io::Result<()> {
@@ -696,15 +724,13 @@ fn write_gumbel_summary(
     // tailp field is always 1.0 for the Gumbel-fit modes.
     let tailp = 1.0;
 
-    let (mu, lambda) = gumbel::fit_complete(&histogram.sorted)
-        .unwrap_or_else(|_| fallback_gumbel(&histogram.sorted));
+    let (mu, lambda) = gumbel::fit_complete(scores).unwrap_or((0.0, 0.0));
     let e10 = histogram.sorted.len() as f64 * gumbel::surv(x10, mu, lambda);
 
-    let mufix = gumbel::fit_complete_loc(&histogram.sorted, 0.693147).unwrap_or(mu);
+    let mufix = gumbel::fit_complete_loc(scores, 0.693147).unwrap_or(0.0);
     let e10fix = histogram.sorted.len() as f64 * gumbel::surv(x10, mufix, 0.693147);
 
-    let mufix2 =
-        gumbel::fit_complete_loc(&histogram.sorted, model_params.lambda).unwrap_or(model_params.mu);
+    let mufix2 = gumbel::fit_complete_loc(scores, model_params.lambda).unwrap_or(0.0);
     let e10fix2 = histogram.sorted.len() as f64 * gumbel::surv(x10, mufix2, model_params.lambda);
 
     let e10p =
@@ -804,76 +830,13 @@ fn write_exponential_plot(
     writeln!(out, "&")
 }
 
-#[derive(Clone, Copy)]
-struct ScoreFit {
-    kind: FitKind,
-    model_mu: f64,
-    model_lambda: f64,
-}
-
-#[derive(Clone, Copy)]
-enum FitKind {
-    Gumbel,
-    Exponential,
-}
-
-impl ScoreFit {
-    fn fit(score_mode: ScoreMode, scores: &[f64], model_params: ModelParams) -> Self {
-        let kind = match score_mode {
-            ScoreMode::Forward | ScoreMode::Hybrid => FitKind::Exponential,
-            ScoreMode::Viterbi | ScoreMode::Msv => FitKind::Gumbel,
-        };
-        let (model_mu, model_lambda) = (model_params.mu, model_params.lambda);
-        let (fit_mu, fit_lambda) = match kind {
-            FitKind::Gumbel => {
-                gumbel::fit_complete(scores).unwrap_or_else(|_| fallback_gumbel(scores))
-            }
-            FitKind::Exponential => fit_exponential_tail(scores, 0.02),
-        };
-        let (model_mu, model_lambda) =
-            sanitize_model_params(model_mu, model_lambda, fit_mu, fit_lambda);
-
-        Self {
-            kind,
-            model_mu,
-            model_lambda,
+fn expected_survival(mode: ScoreMode, params: ModelParams, score: f64) -> f64 {
+    match mode {
+        ScoreMode::Forward | ScoreMode::Hybrid => {
+            exponential::surv(score, params.mu, params.lambda)
         }
+        ScoreMode::Viterbi | ScoreMode::Msv => gumbel::surv(score, params.mu, params.lambda),
     }
-
-    fn model_survival(&self, score: f64) -> f64 {
-        match self.kind {
-            FitKind::Gumbel => gumbel::surv(score, self.model_mu, self.model_lambda),
-            FitKind::Exponential => exponential::surv(score, self.model_mu, self.model_lambda),
-        }
-    }
-}
-
-fn fit_exponential_tail(scores: &[f64], tail_mass: f64) -> (f64, f64) {
-    let mut ranked = ranked_scores(scores);
-    let tail_n = ((ranked.len() as f64 * tail_mass).ceil() as usize)
-        .max(2)
-        .min(ranked.len());
-    ranked.truncate(tail_n);
-    let (mu, lambda) = exponential::fit_complete(&ranked);
-    if lambda.is_finite() && lambda > 0.0 {
-        (mu, lambda)
-    } else {
-        fallback_exponential(scores)
-    }
-}
-
-fn sanitize_model_params(mu: f64, lambda: f64, fit_mu: f64, fit_lambda: f64) -> (f64, f64) {
-    if mu.is_finite() && lambda.is_finite() && lambda > 0.0 {
-        (mu, lambda)
-    } else {
-        (fit_mu, fit_lambda)
-    }
-}
-
-fn ranked_scores(scores: &[f64]) -> Vec<f64> {
-    let mut ranked = scores.to_vec();
-    ranked.sort_by(|a, b| b.total_cmp(a));
-    ranked
 }
 
 #[cfg(test)]

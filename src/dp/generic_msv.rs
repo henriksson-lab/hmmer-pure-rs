@@ -47,11 +47,7 @@ pub fn g_msv(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx, nu: f32) -> Hmme
 /// already validated them (or built them consistently).
 pub(crate) fn g_msv_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx, nu: f32) -> f32 {
     let m = gm.m;
-    let tloop = c_logf_to_f32(l as f32 / (l as f32 + 3.0));
-    let tmove = c_logf_to_f32(3.0_f32 / (l as f32 + 3.0));
-    let tbmk = c_logf_to_f32(2.0_f32 / (m as f32 * (m as f32 + 1.0)));
-    let tej = c_logf_to_f32((nu - 1.0) / nu);
-    let tec = c_logf_to_f32(1.0_f32 / nu);
+    let [tloop, tmove, tbmk, tej, tec] = msv_transitions(l, m, nu);
 
     // Initialization of row 0
     gx.set_xmx(0, P7G_N, 0.0);
@@ -99,6 +95,52 @@ pub(crate) fn g_msv_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx,
     gx.xmx(l, P7G_C) + tmove
 }
 
+/// Generic MSV when the caller only needs the score. Retain the previous
+/// diagonal match value as the current row overwrites it.
+pub(crate) fn g_msv_score_only(
+    dsq: &[Dsq],
+    l: usize,
+    gm: &Profile,
+    row: &mut Vec<f32>,
+    nu: f32,
+) -> f32 {
+    let [tloop, tmove, tbmk, tej, tec] = msv_transitions(l, gm.m, nu);
+    row.clear();
+    row.resize(gm.m, f32::NEG_INFINITY);
+
+    let mut n = 0.0;
+    let mut b = tmove;
+    let mut c = f32::NEG_INFINITY;
+    let mut j = f32::NEG_INFINITY;
+    for &residue in &dsq[1..=l] {
+        let x = residue as usize;
+        let mut diag = f32::NEG_INFINITY;
+        let mut e = f32::NEG_INFINITY;
+        let start = b + tbmk;
+        for (k, cell) in row.iter_mut().enumerate() {
+            let prev = *cell;
+            *cell = gm.msc(k + 1, x) + diag.max(start);
+            e = e.max(*cell);
+            diag = prev;
+        }
+        j = (j + tloop).max(e + tej);
+        c = (c + tloop).max(e + tec);
+        n += tloop;
+        b = (n + tmove).max(j + tmove);
+    }
+    c + tmove
+}
+
+fn msv_transitions(l: usize, m: usize, nu: f32) -> [f32; 5] {
+    [
+        c_logf_to_f32(l as f32 / (l as f32 + 3.0)),
+        c_logf_to_f32(3.0_f32 / (l as f32 + 3.0)),
+        c_logf_to_f32(2.0_f32 / (m as f32 * (m as f32 + 1.0))),
+        c_logf_to_f32((nu - 1.0) / nu),
+        c_logf_to_f32(1.0_f32 / nu),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,5 +171,15 @@ mod tests {
         let sc = g_msv_unchecked(&dsq, l, &gm, &mut gx, 2.0);
 
         assert!(sc > 0.0, "MSV score {} should be positive", sc);
+
+        let mut row = vec![f32::INFINITY; gm.m];
+        for residues in [b"ACDEFGHIKLMNPQRSTVWY".as_slice(), b"YXCDEFMKT", b"Y", b""] {
+            let dsq = abc.digitize(residues);
+            for nu in [1.0, 1.5, 2.0] {
+                let expected = g_msv_unchecked(&dsq, residues.len(), &gm, &mut gx, nu);
+                let score = g_msv_score_only(&dsq, residues.len(), &gm, &mut row, nu);
+                assert_eq!(score.to_bits(), expected.to_bits());
+            }
+        }
     }
 }

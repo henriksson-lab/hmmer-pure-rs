@@ -1,8 +1,6 @@
 //! Generic (non-SIMD) Forward algorithm.
 //! Direct port of generic_fwdback.c.
 
-#![allow(clippy::needless_range_loop)]
-
 use crate::alphabet::Dsq;
 use crate::dp::gmx::*;
 use crate::errors::HmmerResult;
@@ -42,6 +40,25 @@ pub fn g_forward(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> HmmerResu
 /// [`g_forward`] without its argument checks, for callers that have
 /// already validated them (or built them consistently).
 pub(crate) fn g_forward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+    g_forward_impl::<false, false>(dsq, l, gm, gx)
+}
+
+/// Score without retaining posterior decoding cells. The caller provides a two-row matrix.
+pub(crate) fn g_forward_score_only(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+    g_forward_impl::<true, false>(dsq, l, gm, gx)
+}
+
+/// Track the maximum match score using a two-row matrix.
+pub(crate) fn g_hybrid_score_only(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+    g_forward_impl::<true, true>(dsq, l, gm, gx)
+}
+
+fn g_forward_impl<const ROLLING: bool, const HYBRID: bool>(
+    dsq: &[Dsq],
+    l: usize,
+    gm: &Profile,
+    gx: &mut Gmx,
+) -> f32 {
     let m = gm.m;
     let esc: f32 = if gm.is_local() {
         0.0
@@ -63,92 +80,99 @@ pub(crate) fn g_forward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut 
         gx.set_dmx(0, k, f32::NEG_INFINITY);
     }
 
+    let transitions = gm.tsc.as_chunks::<P7P_NTRANS>().0;
     // DP recursion
-    for i in 1..=l {
-        let xi = dsq[i] as usize;
+    let mut hybrid = f32::NEG_INFINITY;
+    for (pos, &xi) in dsq.iter().enumerate().take(l + 1).skip(1) {
+        let (i, prev) = if ROLLING {
+            (pos & 1, (pos - 1) & 1)
+        } else {
+            (pos, pos - 1)
+        };
+        let prev_begin = gx.xmx(prev, P7G_B);
+        let emissions = gm.rsc[xi as usize].as_chunks::<P7P_NR>().0;
+        let (previous, row) = gx.core_rows_for_update(prev, i, m);
+        row[0] = [f32::NEG_INFINITY; P7G_NSCELLS];
 
-        gx.set_mmx(i, 0, f32::NEG_INFINITY);
-        gx.set_imx(i, 0, f32::NEG_INFINITY);
-        gx.set_dmx(i, 0, f32::NEG_INFINITY);
-        gx.set_xmx(i, P7G_E, f32::NEG_INFINITY);
-
+        let mut left_match = f32::NEG_INFINITY;
+        let mut left_delete = f32::NEG_INFINITY;
+        let mut end = f32::NEG_INFINITY;
         for k in 1..m {
-            // Match state
-            let sc = p7_flogsum(
+            let from_left = transitions[k - 1];
+            let from_above = transitions[k];
+            let [diag_match, diag_insert, diag_delete] = previous[k - 1];
+            let [above_match, above_insert, _] = previous[k];
+            let [match_emission, insert_emission] = emissions[k];
+
+            let match_score = p7_flogsum(
                 p7_flogsum(
-                    gx.mmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_MM),
-                    gx.imx(i - 1, k - 1) + gm.tsc(k - 1, P7P_IM),
+                    diag_match + from_left[P7P_MM],
+                    diag_insert + from_left[P7P_IM],
                 ),
                 p7_flogsum(
-                    gx.xmx(i - 1, P7G_B) + gm.tsc(k - 1, P7P_BM),
-                    gx.dmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_DM),
+                    prev_begin + from_left[P7P_BM],
+                    diag_delete + from_left[P7P_DM],
                 ),
+            ) + match_emission;
+            let insert_score = p7_flogsum(
+                above_match + from_above[P7P_MI],
+                above_insert + from_above[P7P_II],
+            ) + insert_emission;
+            let delete_score = p7_flogsum(
+                left_match + from_left[P7P_MD],
+                left_delete + from_left[P7P_DD],
             );
-            gx.set_mmx(i, k, sc + gm.msc(k, xi));
+            row[k] = [match_score, insert_score, delete_score];
 
-            // Insert state
-            let sc = p7_flogsum(
-                gx.mmx(i - 1, k) + gm.tsc(k, P7P_MI),
-                gx.imx(i - 1, k) + gm.tsc(k, P7P_II),
-            );
-            gx.set_imx(i, k, sc + gm.isc(k, xi));
-
-            // Delete state
-            let dsc = p7_flogsum(
-                gx.mmx(i, k - 1) + gm.tsc(k - 1, P7P_MD),
-                gx.dmx(i, k - 1) + gm.tsc(k - 1, P7P_DD),
-            );
-            gx.set_dmx(i, k, dsc);
-
-            // E state update (Forward includes D->E)
-            let e = p7_flogsum(
-                p7_flogsum(gx.mmx(i, k) + esc, gx.dmx(i, k) + esc),
-                gx.xmx(i, P7G_E),
-            );
-            gx.set_xmx(i, P7G_E, e);
+            if HYBRID {
+                hybrid = hybrid.max(match_score);
+            }
+            // Forward includes D->E.
+            end = p7_flogsum(p7_flogsum(match_score + esc, delete_score + esc), end);
+            left_match = match_score;
+            left_delete = delete_score;
         }
 
-        // Unrolled match state M_M
-        let sc = p7_flogsum(
+        // The last node has no insert state and may exit into E in any mode.
+        let from_left = transitions[m - 1];
+        let [diag_match, diag_insert, diag_delete] = previous[m - 1];
+        let match_score = p7_flogsum(
             p7_flogsum(
-                gx.mmx(i - 1, m - 1) + gm.tsc(m - 1, P7P_MM),
-                gx.imx(i - 1, m - 1) + gm.tsc(m - 1, P7P_IM),
+                diag_match + from_left[P7P_MM],
+                diag_insert + from_left[P7P_IM],
             ),
             p7_flogsum(
-                gx.xmx(i - 1, P7G_B) + gm.tsc(m - 1, P7P_BM),
-                gx.dmx(i - 1, m - 1) + gm.tsc(m - 1, P7P_DM),
+                prev_begin + from_left[P7P_BM],
+                diag_delete + from_left[P7P_DM],
             ),
+        ) + emissions[m][P7P_MSC];
+        let delete_score = p7_flogsum(
+            left_match + from_left[P7P_MD],
+            left_delete + from_left[P7P_DD],
         );
-        gx.set_mmx(i, m, sc + gm.msc(m, xi));
-        gx.set_imx(i, m, f32::NEG_INFINITY);
-
-        // Unrolled delete state D_M
-        let dsc = p7_flogsum(
-            gx.mmx(i, m - 1) + gm.tsc(m - 1, P7P_MD),
-            gx.dmx(i, m - 1) + gm.tsc(m - 1, P7P_DD),
-        );
-        gx.set_dmx(i, m, dsc);
-
-        // E state update from M_M and D_M
-        let e = p7_flogsum(p7_flogsum(gx.mmx(i, m), gx.dmx(i, m)), gx.xmx(i, P7G_E));
-        gx.set_xmx(i, P7G_E, e);
+        row[m] = [match_score, f32::NEG_INFINITY, delete_score];
+        if HYBRID {
+            hybrid = hybrid.max(match_score);
+        }
+        let end = p7_flogsum(p7_flogsum(match_score, delete_score), end);
+        gx.set_xmx(i, P7G_E, end);
 
         // J state
         let sc = p7_flogsum(
-            gx.xmx(i - 1, P7G_J) + gm.xsc[P7P_J][P7P_LOOP],
-            gx.xmx(i, P7G_E) + gm.xsc[P7P_E][P7P_LOOP],
+            gx.xmx(prev, P7G_J) + gm.xsc[P7P_J][P7P_LOOP],
+            end + gm.xsc[P7P_E][P7P_LOOP],
         );
         gx.set_xmx(i, P7G_J, sc);
 
         // C state
         let sc = p7_flogsum(
-            gx.xmx(i - 1, P7G_C) + gm.xsc[P7P_C][P7P_LOOP],
-            gx.xmx(i, P7G_E) + gm.xsc[P7P_E][P7P_MOVE],
+            gx.xmx(prev, P7G_C) + gm.xsc[P7P_C][P7P_LOOP],
+            end + gm.xsc[P7P_E][P7P_MOVE],
         );
         gx.set_xmx(i, P7G_C, sc);
 
         // N state
-        gx.set_xmx(i, P7G_N, gx.xmx(i - 1, P7G_N) + gm.xsc[P7P_N][P7P_LOOP]);
+        gx.set_xmx(i, P7G_N, gx.xmx(prev, P7G_N) + gm.xsc[P7P_N][P7P_LOOP]);
 
         // B state
         let sc = p7_flogsum(
@@ -158,11 +182,17 @@ pub(crate) fn g_forward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut 
         gx.set_xmx(i, P7G_B, sc);
     }
 
-    gx.m = m;
-    gx.l = l;
+    if !ROLLING {
+        gx.m = m;
+        gx.l = l;
+    }
+    if HYBRID {
+        return hybrid;
+    }
 
     // T state: C->T transition
-    gx.xmx(l, P7G_C) + gm.xsc[P7P_C][P7P_MOVE]
+    let last = if ROLLING { l & 1 } else { l };
+    gx.xmx(last, P7G_C) + gm.xsc[P7P_C][P7P_MOVE]
 }
 
 /// The Hybrid algorithm: run Forward, then return the maximum Match-state
@@ -193,14 +223,7 @@ pub fn g_hybrid(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> HmmerResul
 /// [`g_hybrid`] without its argument checks, for callers that have
 /// already validated them (or built them consistently).
 pub(crate) fn g_hybrid_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
-    let _fwd_sc = g_forward_unchecked(dsq, l, gm, gx);
-    let mut hybrid = f32::NEG_INFINITY;
-    for i in 1..=l {
-        for k in 1..=gm.m {
-            hybrid = hybrid.max(gx.mmx(i, k));
-        }
-    }
-    hybrid
+    g_forward_impl::<false, true>(dsq, l, gm, gx)
 }
 
 #[cfg(test)]
@@ -208,7 +231,49 @@ mod tests {
     use super::*;
     use crate::alphabet::Alphabet;
     use crate::bg::Bg;
+    use crate::dp::generic_viterbi::{g_viterbi_score_only, g_viterbi_unchecked};
     use std::path::Path;
+
+    #[test]
+    fn rolling_scores_match_full_matrices() {
+        let hmm = crate::hmmfile::read_first_hmm_file_auto(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/hmmer/testsuite/20aa.hmm"
+        )))
+        .unwrap();
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
+        let bg = Bg::new(&abc);
+        let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWYXX");
+        let mut gm = Profile::new(hmm.m, &abc);
+        // The row stride can exceed the active profile width when scratch is reused.
+        let mut full = Gmx::new(hmm.m + 3, dsq.len() - 2);
+        let mut rolling = Gmx::new(hmm.m + 5, 1);
+        for mode in [P7_LOCAL, P7_UNILOCAL, P7_GLOCAL, P7_UNIGLOCAL] {
+            crate::profile::profile_config(&hmm, &bg, &mut gm, 21, mode).unwrap();
+            for l in [21, 0, 1, 8, 20] {
+                let forward = g_forward_unchecked(&dsq, l, &gm, &mut full);
+                let mut hybrid = f32::NEG_INFINITY;
+                for i in 1..=l {
+                    for k in 1..=gm.m {
+                        hybrid = hybrid.max(full.mmx(i, k));
+                    }
+                }
+                let viterbi = g_viterbi_unchecked(&dsq, l, &gm, &mut full);
+                assert_eq!(
+                    g_forward_score_only(&dsq, l, &gm, &mut rolling).to_bits(),
+                    forward.to_bits()
+                );
+                assert_eq!(
+                    g_hybrid_score_only(&dsq, l, &gm, &mut rolling).to_bits(),
+                    hybrid.to_bits()
+                );
+                assert_eq!(
+                    g_viterbi_score_only(&dsq, l, &gm, &mut rolling).to_bits(),
+                    viterbi.to_bits()
+                );
+            }
+        }
+    }
 
     #[test]
     fn test_forward_basic() {

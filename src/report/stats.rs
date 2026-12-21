@@ -46,8 +46,7 @@ pub(crate) struct PipelineStatistics {
 ///
 /// Write the statistics block. As in all the Rust programs, C's run-time
 /// footer (`# CPU time:` / `# Mc/sec:`) is omitted: it is not deterministic.
-/// Ratios over zero targets or residues print as C's 0.0/0.0 does on
-/// glibc x86: `-nan`.
+/// Zero divided by zero prints as C does on glibc x86, as `-nan`.
 pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
     out: &mut W,
     s: &PipelineStatistics,
@@ -86,10 +85,10 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
     if s.long_targets {
         let positions = s.nres.saturating_mul(s.nmodels);
         let frac = |n: u64| {
-            if positions > 0 {
-                fmt_g3(n as f64 / positions as f64)
-            } else {
+            if n == 0 && positions == 0 {
                 "-nan".to_string()
+            } else {
+                fmt_g3(n as f64 / positions as f64)
             }
         };
         for (label, n, f) in [

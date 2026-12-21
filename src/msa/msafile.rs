@@ -12,7 +12,10 @@
 use super::{Msa, MsaFormat, StockholmCutoffs};
 use crate::alphabet::{Alphabet, AlphabetType, Dsq, DSQ_IGNORED, DSQ_ILLEGAL};
 use crate::errors::{HmmerError, HmmerResult};
+use flate2::read::MultiGzDecoder;
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, Stdin};
 use std::path::Path;
 
 /// What kind of failure an [`MsaFileError`] reports. Each kind has its own
@@ -2597,6 +2600,8 @@ fn phylip_read(
 /// ```
 pub struct MsaFile {
     text: Vec<u8>,
+    stockholm: Option<StockholmReader>,
+    text_offset: usize,
     file: Option<String>,
     format: MsaFormat,
     namewidth: usize,
@@ -2605,6 +2610,53 @@ pub struct MsaFile {
     pos: usize,
     linenumber: u64,
     last_start: usize,
+}
+
+enum AlignmentInput {
+    Plain(BufReader<File>),
+    Gzip(BufReader<MultiGzDecoder<File>>),
+    Stdin(BufReader<Stdin>),
+}
+
+impl AlignmentInput {
+    fn reader(&mut self) -> &mut dyn BufRead {
+        match self {
+            Self::Plain(reader) => reader,
+            Self::Gzip(reader) => reader,
+            Self::Stdin(reader) => reader,
+        }
+    }
+
+    fn rewind(self) -> io::Result<Self> {
+        match self {
+            Self::Plain(mut reader) => {
+                reader.rewind()?;
+                Ok(Self::Plain(reader))
+            }
+            Self::Gzip(reader) => {
+                let mut file = reader.into_inner().into_inner();
+                file.rewind()?;
+                Ok(Self::Gzip(BufReader::new(MultiGzDecoder::new(file))))
+            }
+            Self::Stdin(_) => Err(io::Error::other("cannot rewind standard input")),
+        }
+    }
+}
+
+struct StockholmReader {
+    input: AlignmentInput,
+    prefix: Cursor<Vec<u8>>,
+}
+
+impl StockholmReader {
+    fn read_record(&mut self, text: &mut Vec<u8>) -> io::Result<()> {
+        let mut reader = self.prefix.by_ref().chain(self.input.reader());
+        read_stockholm_record(&mut reader, text)?;
+        if self.prefix.position() == self.prefix.get_ref().len() as u64 {
+            self.prefix = Cursor::default();
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for MsaFile {
@@ -2626,28 +2678,92 @@ impl MsaFile {
     /// `alphabet` `None` the alphabet is guessed from the residues. Failures
     /// are [`HmmerError::MsaFile`] errors of kind
     /// [`MsaFileErrorKind::NotFound`], [`MsaFileErrorKind::NoFormat`] or
-    /// [`MsaFileErrorKind::NoAlphabet`]. Gzipped files are not decompressed.
+    /// [`MsaFileErrorKind::NoAlphabet`]. Stockholm and Pfam inputs are buffered
+    /// one alignment at a time after format and alphabet detection, including
+    /// pipes and files ending in `.gz`.
     pub fn open(
         path: &Path,
         format: Option<MsaFormat>,
         alphabet: Option<AlphabetType>,
     ) -> HmmerResult<MsaFile> {
         if path == Path::new("-") {
-            let mut text = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut text)
-                .map_err(HmmerError::Io)?;
-            return Self::from_bytes(text, None, format, alphabet);
+            let input = AlignmentInput::Stdin(BufReader::new(io::stdin()));
+            return Self::from_input(input, false, None, format, alphabet);
         }
         let name = path.display().to_string();
-        let text = std::fs::read(path).map_err(|_| MsaFileError {
-            kind: MsaFileErrorKind::NotFound,
-            message: format!("couldn't open {name} for reading"),
-            file: Some(name.clone()),
-            format,
-            line: 0,
-            offset: 0,
+        let file = File::open(path).map_err(|_| file_open_error(&name, format))?;
+        let seekable = file.metadata().is_ok_and(|metadata| metadata.is_file());
+        let input = if name.ends_with(".gz") {
+            AlignmentInput::Gzip(BufReader::new(MultiGzDecoder::new(file)))
+        } else {
+            AlignmentInput::Plain(BufReader::new(file))
+        };
+        Self::from_input(input, seekable, Some(&name), format, alphabet)
+    }
+
+    fn from_input(
+        mut input: AlignmentInput,
+        seekable: bool,
+        name: Option<&str>,
+        format: Option<MsaFormat>,
+        alphabet: Option<AlphabetType>,
+    ) -> HmmerResult<Self> {
+        let mut prefix = Vec::new();
+        let probed = match format {
+            Some(MsaFormat::Stockholm | MsaFormat::Pfam) => format,
+            Some(_) => None,
+            None => probe_stockholm_format(input.reader(), name, &mut prefix)?,
+        };
+        if let Some(format) = probed {
+            let alphabet = match alphabet {
+                Some(alphabet) => alphabet,
+                // Alphabet detection may reach EOF for ambiguous inputs.
+                // Replay regular files by seeking to avoid keeping all that
+                // text resident.
+                None if seekable => {
+                    let alphabet = probe_stockholm_alphabet(input.reader(), |_| {})?
+                        .ok_or_else(|| alphabet_open_error(name, format))?;
+                    input = input.rewind()?;
+                    prefix = Vec::new();
+                    alphabet
+                }
+                None => probe_stockholm_alphabet(input.reader(), |line| {
+                    prefix.extend_from_slice(line);
+                })?
+                .ok_or_else(|| alphabet_open_error(name, format))?,
+            };
+            let mut afp = Self::from_bytes(Vec::new(), name, Some(format), Some(alphabet))?;
+            afp.stockholm = Some(StockholmReader {
+                input,
+                prefix: Cursor::new(prefix),
+            });
+            return Ok(afp);
+        }
+        input.reader().read_to_end(&mut prefix).map_err(|error| {
+            name.map_or(HmmerError::Io(error), |name| {
+                file_open_error(name, format).into()
+            })
         })?;
-        Self::from_bytes(text, Some(&name), format, alphabet)
+        Self::from_bytes(prefix, name, format, alphabet)
+    }
+
+    pub(crate) fn from_stockholm_reader(
+        mut reader: BufReader<File>,
+        name: &str,
+        format: MsaFormat,
+        alphabet: Option<AlphabetType>,
+    ) -> HmmerResult<Self> {
+        let alphabet = match alphabet {
+            Some(alphabet) => alphabet,
+            None => guess_stockholm_alphabet(&mut reader)?
+                .ok_or_else(|| alphabet_open_error(Some(name), format))?,
+        };
+        let mut afp = Self::from_bytes(Vec::new(), Some(name), Some(format), Some(alphabet))?;
+        afp.stockholm = Some(StockholmReader {
+            input: AlignmentInput::Plain(reader),
+            prefix: Cursor::default(),
+        });
+        Ok(afp)
     }
 
     /// C: esl_msafile_OpenMem / esl_msafile_OpenBuffer
@@ -2679,22 +2795,16 @@ impl MsaFile {
             Some(t) => t,
             None => {
                 let nw = if namewidth == 0 { 10 } else { namewidth };
-                super::guess_alignment_file_alphabet_namewidth(&text, format, nw).ok_or_else(
-                    || {
-                        open_error(
-                            MsaFileErrorKind::NoAlphabet,
-                            "couldn't guess alphabet (maybe try --dna/--rna/--amino if available)"
-                                .to_string(),
-                            Some(format),
-                        )
-                    },
-                )?
+                super::guess_alignment_file_alphabet_namewidth(&text, format, nw)
+                    .ok_or_else(|| alphabet_open_error(file, format))?
             }
         };
         let abc = Alphabet::new(abc_type)?;
         let inmap = Inmap::for_format(Some(&abc), format);
         Ok(MsaFile {
             text,
+            stockholm: None,
+            text_offset: 0,
             file: file.map(str::to_string),
             format,
             namewidth,
@@ -2724,7 +2834,9 @@ impl MsaFile {
     /// The input text of the alignment the last [`MsaFile::read`] returned,
     /// including any blank and comment lines before it.
     pub fn last_record_text(&self) -> &[u8] {
-        self.text.get(self.last_start..self.pos).unwrap_or(&[])
+        let start = self.last_start.saturating_sub(self.text_offset);
+        let end = self.pos - self.text_offset;
+        self.text.get(start..end).unwrap_or(&[])
     }
 
     /// An error of `kind` at the current input position.
@@ -2755,8 +2867,16 @@ impl MsaFile {
     /// hold one alignment per file return `None` on the second read.
     /// Alignments read from formats without names have an empty name.
     pub fn read(&mut self) -> HmmerResult<Option<Msa>> {
+        // After a parse error, the unread lines are still buffered.
+        if self.pos == self.text_offset + self.text.len() {
+            if let Some(reader) = self.stockholm.as_mut() {
+                self.text.clear();
+                self.text_offset = self.pos;
+                reader.read_record(&mut self.text)?;
+            }
+        }
         let start = self.pos;
-        let mut lines = Lines::new(&self.text, self.pos, self.linenumber);
+        let mut lines = Lines::new(&self.text, self.pos - self.text_offset, self.linenumber);
         let outcome: ReadResult<Option<Msa>> = match self.format {
             MsaFormat::Stockholm | MsaFormat::Pfam => stockholm_read(&mut lines, &self.inmap),
             MsaFormat::Phylip | MsaFormat::Phylips => phylip_read(
@@ -2778,7 +2898,10 @@ impl MsaFile {
                 match found {
                     Ok(false) => Ok(None),
                     Ok(true) => {
-                        let record = self.text.get(start..lines.pos).unwrap_or(&[]);
+                        let record = self
+                            .text
+                            .get(start - self.text_offset..lines.pos)
+                            .unwrap_or(&[]);
                         let record = String::from_utf8_lossy(record);
                         let parsed = match single {
                             MsaFormat::Afa => super::parse_afa_alignment(&record, String::new()),
@@ -2818,18 +2941,18 @@ impl MsaFile {
         match outcome {
             Ok(Some(msa)) => {
                 self.last_start = start;
-                self.pos = lines.pos;
+                self.pos = self.text_offset + lines.pos;
                 self.linenumber = lines.linenumber;
                 Ok(Some(msa))
             }
             Ok(None) => {
-                self.last_start = lines.pos;
-                self.pos = lines.pos;
+                self.pos = self.text_offset + lines.pos;
+                self.last_start = self.pos;
                 self.linenumber = lines.linenumber;
                 Ok(None)
             }
             Err(f) => {
-                self.pos = lines.pos;
+                self.pos = self.text_offset + lines.pos;
                 self.linenumber = lines.linenumber;
                 Err(self.error(MsaFileErrorKind::Format, f.msg, f.line))
             }
@@ -2837,9 +2960,162 @@ impl MsaFile {
     }
 }
 
+fn probe_stockholm_format(
+    reader: &mut dyn BufRead,
+    name: Option<&str>,
+    prefix: &mut Vec<u8>,
+) -> io::Result<Option<MsaFormat>> {
+    loop {
+        let start = prefix.len();
+        if reader.read_until(b'\n', prefix)? == 0 {
+            return Ok(None);
+        }
+        let line = &prefix[start..];
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if is_blank(line) {
+            continue;
+        }
+        return Ok(if line.starts_with(b"# STOCKHOLM") {
+            guess_file_format(name, line).ok().map(|(format, _)| format)
+        } else {
+            None
+        });
+    }
+}
+
+pub(crate) fn guess_stockholm_alphabet(
+    reader: &mut BufReader<File>,
+) -> std::io::Result<Option<AlphabetType>> {
+    let alphabet = probe_stockholm_alphabet(reader, |_| {})?;
+    reader.rewind()?;
+    Ok(alphabet)
+}
+
+fn probe_stockholm_alphabet(
+    reader: &mut dyn BufRead,
+    mut remember: impl FnMut(&[u8]),
+) -> io::Result<Option<AlphabetType>> {
+    let mut line = Vec::new();
+    let mut guess = super::AlignmentAlphabetGuess::default();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(guess.alphabet());
+        }
+        remember(&line);
+        if let Some(alphabet) = guess.add(super::stockholm_alphabet_residues(&line)) {
+            return Ok(Some(alphabet));
+        }
+    }
+}
+
+fn file_open_error(name: &str, format: Option<MsaFormat>) -> MsaFileError {
+    MsaFileError {
+        kind: MsaFileErrorKind::NotFound,
+        message: format!("couldn't open {name} for reading"),
+        file: Some(name.to_string()),
+        format,
+        line: 0,
+        offset: 0,
+    }
+}
+
+fn read_stockholm_record(reader: &mut impl BufRead, text: &mut Vec<u8>) -> std::io::Result<()> {
+    loop {
+        let start = text.len();
+        if reader.read_until(b'\n', text)? == 0 {
+            return Ok(());
+        }
+        let line = &text[start..];
+        let prefix = line.iter().position(|&b| !matches!(b, b' ' | b'\t'));
+        if prefix.is_some_and(|i| line[i..].starts_with(b"//")) {
+            return Ok(());
+        }
+    }
+}
+
+fn alphabet_open_error(file: Option<&str>, format: MsaFormat) -> MsaFileError {
+    MsaFileError {
+        kind: MsaFileErrorKind::NoAlphabet,
+        message: "couldn't guess alphabet (maybe try --dna/--rna/--amino if available)".to_string(),
+        file: file.map(str::to_string),
+        format: Some(format),
+        line: 0,
+        offset: 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stockholm_file_reads_one_record_and_preserves_input_positions() {
+        use std::io::Write;
+        let first = b"# STOCKHOLM 1.0\n#=GF ID first\ns ACGTACGTACGTACGT\n//\n";
+        let second = b"\n# comment\n# STOCKHOLM 1.0\n#=GF ID second\ns CAGTCAGTCAGTCAGT\n //\n";
+        let incomplete = b"\n# STOCKHOLM 1.0\ns ACGTACGTACGTACGT\n";
+        let text = [first.as_slice(), second, incomplete].concat();
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&text).unwrap();
+        let name = file.path().display().to_string();
+        let mut buffered = MsaFile::from_bytes(text, Some(&name), None, None).unwrap();
+        let mut streamed = MsaFile::open(file.path(), None, None).unwrap();
+        assert_eq!(buffered.alphabet().abc_type, streamed.alphabet().abc_type);
+        for expected in [first.as_slice(), second] {
+            assert_eq!(
+                buffered.read().unwrap().unwrap().name,
+                streamed.read().unwrap().unwrap().name
+            );
+            assert_eq!(streamed.last_record_text(), expected);
+            assert_eq!(streamed.text.len(), expected.len());
+        }
+        let buffered_error = buffered.read().unwrap_err().to_string();
+        let streamed_error = streamed.read().unwrap_err().to_string();
+        assert_eq!(streamed_error, buffered_error);
+        assert_eq!(streamed.pos, buffered.pos);
+    }
+
+    #[test]
+    fn gzipped_stockholm_streams_across_members_and_recovers_after_a_parse_error() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let valid = b"# STOCKHOLM 1.0\n#=GF ID second\ns CAGTCAGTCAGTCAGT\n//\n";
+        let first = b"# STOCKHOLM 1.0\ns ACGTACGTACGTACGT\nx A.C\n//\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.sto.gz");
+        let mut file = File::create(&path).unwrap();
+        for member in [first.as_slice(), valid] {
+            let mut encoder = GzEncoder::new(&mut file, Compression::fast());
+            encoder.write_all(member).unwrap();
+            encoder.finish().unwrap();
+        }
+        let name = path.to_str().unwrap();
+        let mut buffered =
+            MsaFile::from_bytes([first.as_slice(), valid].concat(), Some(name), None, None)
+                .unwrap();
+        let mut streamed = MsaFile::open(&path, None, None).unwrap();
+        assert_eq!(streamed.format(), MsaFormat::Stockholm);
+        assert_eq!(streamed.alphabet().abc_type, buffered.alphabet().abc_type);
+        loop {
+            match buffered.read() {
+                Err(error) => {
+                    assert_eq!(streamed.read().unwrap_err().to_string(), error.to_string());
+                    assert_eq!(streamed.pos, buffered.pos);
+                }
+                Ok(Some(msa)) => {
+                    assert_eq!(msa.name, "second");
+                    assert_eq!(streamed.read().unwrap().unwrap().name, msa.name);
+                    assert_eq!(streamed.last_record_text(), valid);
+                    assert_eq!(streamed.text.len(), valid.len());
+                }
+                Ok(None) => break,
+            }
+        }
+        assert!(streamed.read().unwrap().is_none());
+    }
 
     fn read_err(text: &str, format: Option<MsaFormat>) -> MsaFileError {
         let mut afp = match MsaFile::from_bytes(

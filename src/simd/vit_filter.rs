@@ -39,14 +39,27 @@ pub enum VitResult {
 /// The optimized profile must retain the vector dimensions produced by its
 /// constructor/conversion, and every residue code must index a stored
 /// emission row. The sequence slice must contain all requested positions.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(all(test, any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub unsafe fn p7_viterbi_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> VitResult {
+    p7_viterbi_filter_with_scratch(dsq, l, om, &mut Vec::new())
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub(crate) unsafe fn p7_viterbi_filter_with_scratch(
+    dsq: &[Dsq],
+    l: usize,
+    om: &OProfile,
+    dp: &mut Vec<__m128i>,
+) -> VitResult {
     let q_count = nqw(om.m);
     let nscells = 3; // M, D, I per q
 
     // DP row: dp[q*3+0]=M, dp[q*3+1]=D, dp[q*3+2]=I
-    let mut dp: Vec<__m128i> = vec![_mm_set1_epi16(-32768); q_count * nscells];
+    let neg_inf = _mm_set1_epi16(i16::MIN);
+    dp.clear();
+    dp.resize(q_count * nscells, neg_inf);
 
     let neg_inf_v = {
         let v = _mm_set1_epi16(-32768);
@@ -54,7 +67,7 @@ pub unsafe fn p7_viterbi_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> VitResu
     };
 
     let mut xn: i16 = om.base_w;
-    let mut xb: i16 = add_i16(xn, om.xw[P7O_N][P7O_MOVE]);
+    let mut xb = xn.wrapping_add(om.xw[P7O_N][P7O_MOVE]);
     let mut xj: i16 = -32768;
     let mut xc: i16 = -32768;
 
@@ -148,10 +161,10 @@ pub unsafe fn p7_viterbi_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> VitResu
         }
 
         // Special states (scalar)
-        xn = add_i16(xn, om.xw[P7O_N][P7O_LOOP]);
-        xc = add_i16(xc, om.xw[P7O_C][P7O_LOOP]).max(add_i16(xe, om.xw[P7O_E][P7O_MOVE]));
-        xj = add_i16(xj, om.xw[P7O_J][P7O_LOOP]).max(add_i16(xe, om.xw[P7O_E][P7O_LOOP]));
-        xb = add_i16(xj, om.xw[P7O_J][P7O_MOVE]).max(add_i16(xn, om.xw[P7O_N][P7O_MOVE]));
+        xn = xn.wrapping_add(om.xw[P7O_N][P7O_LOOP]);
+        xc = max_word_sums(xc, om.xw[P7O_C][P7O_LOOP], xe, om.xw[P7O_E][P7O_MOVE]);
+        xj = max_word_sums(xj, om.xw[P7O_J][P7O_LOOP], xe, om.xw[P7O_E][P7O_LOOP]);
+        xb = max_word_sums(xj, om.xw[P7O_J][P7O_MOVE], xn, om.xw[P7O_N][P7O_MOVE]);
 
         // Lazy F loop: check if DD paths need evaluation
         let dmax = hmax_epi16(dmaxv);
@@ -221,38 +234,40 @@ pub unsafe fn p7_viterbi_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> VitResu
 /// Requires SSE2.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-pub unsafe fn p7_viterbi_filter_longtarget(
+pub(crate) unsafe fn p7_viterbi_filter_longtarget_with_scratch(
     dsq: &[Dsq],
     l: usize,
     om: &OProfile,
     filtersc: f32,
     p_thresh: f64,
+    dp: &mut Vec<__m128i>,
 ) -> Vec<crate::simd::ssv_longtarget::HmmWindow> {
     use crate::simd::ssv_longtarget::HmmWindow;
     use crate::stats::gumbel;
 
     let q_count = nqw(om.m);
     let nscells = 3;
-    let mut dp: Vec<__m128i> = vec![_mm_set1_epi16(-32768); q_count * nscells];
+    let neg_inf = _mm_set1_epi16(i16::MIN);
+    dp.clear();
+    dp.resize(q_count * nscells, neg_inf);
 
     // Convert the P-value threshold into a raw int16 E-state score threshold,
     // inverting C's VitFilter bit-score conversion (vitfilter.c:334):
     //   invP = esl_gumbel_invsurv(P, VMU, VLAMBDA)
-    //   sc_thresh = ceil((filtersc + LOG2*invP + 3.0) * scale_w)
-    //                - xw[E][MOVE] - xw[C][MOVE] + base_w
+    // C adds the special-state offsets before rounding and narrows the
+    // resulting int to a signed word (vitfilter.c:312,335).
     let inv_p = gumbel::invsurv(
         p_thresh,
         om.evparam[crate::hmm::P7_VMU] as f64,
         om.evparam[crate::hmm::P7_VLAMBDA] as f64,
     );
-    let inv_p_f32 = inv_p as f32;
-    let raw = (filtersc as f64 + ESL_CONST_LOG2 * inv_p_f32 as f64 + 3.0) * om.scale_w as f64;
-    // In i64: `raw` saturates at the i32 bounds for an extreme calibration,
-    // and the i16 terms must not overflow the sum.
-    let sc_thresh: i32 =
-        (raw.ceil() as i32 as i64 - om.xw[P7O_E][P7O_MOVE] as i64 - om.xw[P7O_C][P7O_MOVE] as i64
-            + om.base_w as i64)
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let inv_p = inv_p as f32;
+    let sc_thresh = longtarget_threshold_word(
+        (filtersc as f64 + ESL_CONST_LOG2 * inv_p as f64 + 3.0) * om.scale_w as f64
+            - om.xw[P7O_E][P7O_MOVE] as f64
+            - om.xw[P7O_C][P7O_MOVE] as f64
+            + om.base_w as f64,
+    );
 
     let neg_inf_v = {
         let v = _mm_set1_epi16(-32768);
@@ -260,7 +275,7 @@ pub unsafe fn p7_viterbi_filter_longtarget(
     };
 
     let mut xn: i16 = om.base_w;
-    let mut xb: i16 = add_i16(xn, om.xw[P7O_N][P7O_MOVE]);
+    let mut xb = xn.wrapping_add(om.xw[P7O_N][P7O_MOVE]);
     let mut xj: i16 = -32768;
     let mut xc: i16 = -32768;
 
@@ -342,7 +357,7 @@ pub unsafe fn p7_viterbi_filter_longtarget(
             imx!(q) = isv;
         }
 
-        let xe = hmax_epi16(xev) as i32;
+        let xe = hmax_epi16(xev);
         if xe >= sc_thresh {
             // Peak! Add a window at this row and reset the DP state.
             // Find the position k responsible for the peak by un-striping
@@ -352,7 +367,7 @@ pub unsafe fn p7_viterbi_filter_longtarget(
             for q in 0..q_count {
                 _mm_storeu_si128(union_buf.as_mut_ptr() as *mut __m128i, mmx!(q));
                 for z in 0..8 {
-                    if union_buf[z] as i32 == xe && (q + q_count * z + 1) <= om.m {
+                    if union_buf[z] == xe && (q + q_count * z + 1) <= om.m {
                         let k = q + q_count * z + 1;
                         windows.push(HmmWindow {
                             // C vitfilter.c:423 passes `pos=i` (1-based sequence
@@ -381,12 +396,10 @@ pub unsafe fn p7_viterbi_filter_longtarget(
             }
         } else {
             // Normal special-state update and lazy F loop.
-            xn = add_i16(xn, om.xw[P7O_N][P7O_LOOP]);
-            xc =
-                add_i16(xc, om.xw[P7O_C][P7O_LOOP]).max(add_i16(xe as i16, om.xw[P7O_E][P7O_MOVE]));
-            xj =
-                add_i16(xj, om.xw[P7O_J][P7O_LOOP]).max(add_i16(xe as i16, om.xw[P7O_E][P7O_LOOP]));
-            xb = add_i16(xj, om.xw[P7O_J][P7O_MOVE]).max(add_i16(xn, om.xw[P7O_N][P7O_MOVE]));
+            xn = xn.wrapping_add(om.xw[P7O_N][P7O_LOOP]);
+            xc = max_word_sums(xc, om.xw[P7O_C][P7O_LOOP], xe, om.xw[P7O_E][P7O_MOVE]);
+            xj = max_word_sums(xj, om.xw[P7O_J][P7O_LOOP], xe, om.xw[P7O_E][P7O_LOOP]);
+            xb = max_word_sums(xj, om.xw[P7O_J][P7O_MOVE], xn, om.xw[P7O_N][P7O_MOVE]);
 
             let dmax = hmax_epi16(dmaxv);
             if (dmax as i32) + (om.ddbound_w as i32) > (xb as i32) {
@@ -426,6 +439,11 @@ pub unsafe fn p7_viterbi_filter_longtarget(
     windows
 }
 
+#[inline]
+fn longtarget_threshold_word(score: f64) -> i16 {
+    filter_threshold_int(score) as i16
+}
+
 /// Horizontal max of 8 signed int16 elements in an SSE2 vector
 /// (Easel `esl_sse_hmax_epi16` equivalent: log2(8)=3 reduction steps).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -448,14 +466,13 @@ unsafe fn hmax_epi16(a: __m128i) -> i16 {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 unsafe fn any_gt_epi16(a: __m128i, b: __m128i) -> bool {
-    _mm_movemask_epi8(_mm_cmpgt_epi16(a, b)) != 0
+    any_sign_bit(_mm_cmpgt_epi16(a, b))
 }
 
-/// Saturating-style i16 addition done via i32 intermediates: matches the
-/// wraparound behavior of the C scalar special-state updates.
+/// C compares the promoted scalar sums and narrows only the winning score.
 #[inline(always)]
-fn add_i16(a: i16, b: i16) -> i16 {
-    (a as i32 + b as i32) as i16
+fn max_word_sums(a: i16, b: i16, c: i16, d: i16) -> i16 {
+    (i32::from(a) + i32::from(b)).max(i32::from(c) + i32::from(d)) as i16
 }
 
 #[cfg(test)]
@@ -465,6 +482,20 @@ mod tests {
     use crate::bg::Bg;
     use crate::profile::*;
     use std::path::Path;
+
+    #[test]
+    fn special_state_maximum_precedes_narrowing() {
+        assert_eq!(max_word_sums(i16::MIN, -1, 12000, -4227), 7773);
+        assert_eq!(max_word_sums(i16::MAX, 1, 1, 1), i16::MIN);
+        assert_eq!(max_word_sums(i16::MIN, -1, i16::MIN, -2), i16::MAX);
+    }
+
+    #[test]
+    fn longtarget_threshold_wraps_after_rounding() {
+        assert_eq!(longtarget_threshold_word(32767.5), i16::MIN);
+        assert_eq!(longtarget_threshold_word(-32769.0), i16::MAX);
+        assert_eq!(longtarget_threshold_word(f64::NEG_INFINITY), 0);
+    }
 
     /// Smoke test: run `p7_viterbi_filter` on a short non-matching sequence and
     /// confirm a finite score or a clean overflow result.

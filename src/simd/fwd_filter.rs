@@ -764,11 +764,24 @@ pub unsafe fn forward_parser_offset(
     l: usize,
     om: &OProfile,
 ) -> f32 {
+    forward_parser_score_with_scratch(dsq, dsq_offset, l, om, &mut Vec::new())
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub(crate) unsafe fn forward_parser_score_with_scratch(
+    dsq: &[Dsq],
+    dsq_offset: usize,
+    l: usize,
+    om: &OProfile,
+    dp: &mut Vec<__m128>,
+) -> f32 {
     let q_count = nqf(om.m);
     let nscells = 3; // M, D, I
 
     // One-row DP matrix (parser mode)
-    let mut dp: Vec<__m128> = vec![_mm_setzero_ps(); q_count * nscells];
+    dp.clear();
+    dp.resize(q_count * nscells, _mm_setzero_ps());
 
     let zerov = _mm_setzero_ps();
 
@@ -1056,10 +1069,8 @@ pub unsafe fn forward_parser_pmx_offset_with_scratch(
     let q_count = nqf(om.m);
     let nscells = 3;
     let zerov = _mm_setzero_ps();
+    dp.clear();
     dp.resize(q_count * nscells, zerov);
-    for v in dp.iter_mut() {
-        *v = zerov;
-    }
     let dp_ptr = dp.as_mut_ptr();
     let rfv_ptr = om.rfv_a.as_ptr();
     let tfv_ptr = om.tfv_a.as_ptr();

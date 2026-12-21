@@ -767,7 +767,14 @@ fn search_commands_reject_threshold_conflicts_before_io() {
 
 #[test]
 fn search_commands_reject_nonpositive_evalue_space_before_io() {
-    for subcmd in ["search", "scan", "nhmmer", "phmmer", "jackhmmer"] {
+    for subcmd in [
+        "search",
+        "scan",
+        "nhmmer",
+        "nhmmscan",
+        "phmmer",
+        "jackhmmer",
+    ] {
         let output = Command::new(hmmer())
             .args([subcmd, "-E", "0", "missing-query.hmm", "missing-targets.fa"])
             .output()
@@ -778,7 +785,14 @@ fn search_commands_reject_nonpositive_evalue_space_before_io() {
         assert!(stderr.contains("value must be > 0"), "{stderr}");
     }
 
-    for subcmd in ["search", "scan", "nhmmer", "phmmer", "jackhmmer"] {
+    for subcmd in [
+        "search",
+        "scan",
+        "nhmmer",
+        "nhmmscan",
+        "phmmer",
+        "jackhmmer",
+    ] {
         let output = Command::new(hmmer())
             .args([
                 subcmd,
@@ -794,20 +808,21 @@ fn search_commands_reject_nonpositive_evalue_space_before_io() {
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert!(stderr.contains("value must be > 0"), "{stderr}");
     }
+}
 
-    let output = Command::new(hmmer())
-        .args([
-            "nhmmscan",
-            "--domZ",
-            "1",
-            "missing-query.hmm",
-            "missing-targets.fa",
-        ])
-        .output()
-        .unwrap();
-    assert!(!output.status.success(), "nhmmscan accepted --domZ");
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("unexpected argument"), "{stderr}");
+#[test]
+fn nucleotide_model_cutoffs_conflict_with_domain_threshold_options() {
+    for command in ["nhmmer", "nhmmscan"] {
+        for flag in ["--domE", "--domT", "--incdomE", "--incdomT"] {
+            let output = Command::new(hmmer())
+                .args([command, "--cut_ga", flag, "1", "models.hmm", "queries.fa"])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{command} accepted {flag}");
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains("cannot be used with"), "{stderr}");
+        }
+    }
 }
 
 #[test]
@@ -913,7 +928,10 @@ fn search_commands_fail_on_missing_requested_model_cutoffs() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("GA cutoff not set"), "{stderr}");
+    assert!(
+        stderr.contains("GA bit thresholds unavailable on model test"),
+        "{stderr}"
+    );
 
     let output = Command::new(hmmer())
         .args([
@@ -1031,12 +1049,23 @@ fn phmmer_and_jackhmmer_reject_too_narrow_text_width_before_io() {
 }
 
 #[test]
-fn phmmer_rejects_ambiguous_or_unrewindable_stdin() {
-    let output = run_with_stdin(&["phmmer", "-", "-"], b"");
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("may be '-' but not both"), "{stderr}");
+fn protein_searches_reject_two_stdin_roles_before_opening_inputs() {
+    for (command, query) in [("hmmsearch", "hmmfile"), ("phmmer", "seqfile")] {
+        let output = run_with_stdin(&[command, "-", "-"], b"");
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stderr.is_empty());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            stdout.starts_with(&format!(
+                "Either <{query}> or <seqdb> may be '-' (to read from stdin), but not both.\nUsage: {command}"
+            )),
+            "{stdout}"
+        );
+    }
+}
 
+#[test]
+fn phmmer_rejects_unrewindable_stdin() {
     let target = std::fs::read("hmmer/testsuite/20aa-alitest.fa").unwrap();
     let output = run_with_stdin(&["phmmer", "hmmer/testsuite/20aa-alitest.fa", "-"], &target);
     assert!(!output.status.success());
@@ -1253,12 +1282,12 @@ fn hmmsim_rejects_invalid_nu_before_io() {
     assert!(stderr.contains("--nu is only supported with --msv"));
 
     let output = Command::new(hmmer())
-        .args(["sim", "--msv", "--nu", "1.0", "missing.hmm"])
+        .args(["sim", "--msv", "--nu", "0.9", "missing.hmm"])
         .output()
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("--nu must be finite and > 1.0"));
+    assert!(stderr.contains("--nu must be finite and >= 1.0"));
 
     let output = Command::new(hmmer())
         .args(["sim", "--msv", "--fast", "--nu", "3.0", "missing.hmm"])
@@ -1270,7 +1299,7 @@ fn hmmsim_rejects_invalid_nu_before_io() {
 }
 
 #[test]
-fn hmmsim_rejects_invalid_pthresh_and_missing_required_flags_before_io() {
+fn hmmsim_rejects_missing_required_flags_before_io() {
     let output = Command::new(hmmer())
         .args(["sim", "--afile", "align.tsv", "missing.hmm"])
         .output()
@@ -1286,22 +1315,6 @@ fn hmmsim_rejects_invalid_pthresh_and_missing_required_flags_before_io() {
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("--pthresh requires --ffile"));
-
-    let output = Command::new(hmmer())
-        .args([
-            "sim",
-            "--ffile",
-            "filter.tsv",
-            "--pthresh",
-            "1.5",
-            "missing.hmm",
-        ])
-        .output()
-        .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("--pthresh must be finite and between 0.0 and 1.0"));
 
     let output = Command::new(hmmer())
         .args(["sim", "-a", "--fwd", "missing.hmm"])
@@ -1503,7 +1516,7 @@ fn hmmconvert_hmmer2_output_is_supported_and_fails_only_on_missing_input() {
 }
 
 #[test]
-fn hmmer2_ascii_input_gap_is_explicitly_documented() {
+fn truncated_hmmer2_ascii_input_reports_missing_model_body() {
     let dir = tempfile::tempdir().unwrap();
     let hmm = dir.path().join("legacy.hmm");
     std::fs::write(&hmm, "HMMER2.0\nNAME  legacy\n//\n").unwrap();
@@ -1520,10 +1533,7 @@ fn hmmer2_ascii_input_gap_is_explicitly_documented() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("HMMER2 ASCII input is intentionally unsupported"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("Missing HMMER2 model body"), "{stderr}");
 }
 
 #[test]

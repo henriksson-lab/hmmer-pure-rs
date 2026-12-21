@@ -20,7 +20,8 @@ use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::{Hmm, DD, DM, II, IM, MD, MI, MM};
 use crate::msa::{Msa, StockholmCutoffs};
 use crate::profile::{
-    profile_config, Profile, SearchMode, P7P_BM, P7P_C, P7P_E, P7P_J, P7P_LOOP, P7P_MOVE, P7P_N,
+    profile_config, Profile, SearchMode, P7P_BM, P7P_C, P7P_E, P7P_J, P7P_MOVE, P7P_N,
+    P7P_NXSTATES, P7P_NXTRANS,
 };
 use crate::sequence::Sequence;
 use crate::trace::{State, Trace};
@@ -47,7 +48,32 @@ pub struct Emitter<'h> {
     hmm: &'h Hmm,
     alphabet: Alphabet,
     background: Bg,
-    profile: Option<Profile>,
+    profile: Option<ProfileSampler>,
+}
+
+struct ProfileSampler {
+    special: [[f32; P7P_NXTRANS]; P7P_NXSTATES],
+    local_starts: Option<Vec<f32>>,
+}
+
+impl ProfileSampler {
+    fn new(profile: &Profile) -> Self {
+        let special = profile
+            .xsc
+            .map(|row| row.map(|score| c_exp_to_f32(score as f64)));
+        let local_starts = profile.is_local().then(|| {
+            let mut weights = vec![0.0; profile.m + 1];
+            for (k, weight) in weights.iter_mut().enumerate().skip(1) {
+                *weight =
+                    c_exp_to_f32(profile.tsc(k - 1, P7P_BM) as f64) * (profile.m - k + 1) as f32;
+            }
+            weights
+        });
+        Self {
+            special,
+            local_starts,
+        }
+    }
 }
 
 impl<'h> Emitter<'h> {
@@ -68,7 +94,7 @@ impl<'h> Emitter<'h> {
                     .map_err(|_| HmmerError::InvalidArg("target_length must fit in i32".into()))?;
                 let mut gm = Profile::new(hmm.m, &alphabet);
                 profile_config(hmm, &background, &mut gm, length, mode.into())?;
-                Some(gm)
+                Some(ProfileSampler::new(&gm))
             }
         };
         Ok(Self {
@@ -90,11 +116,20 @@ impl<'h> Emitter<'h> {
     ///
     /// Sample one sequence (digital, unnamed).
     pub fn emit(&self, rng: &mut MersenneTwister) -> HmmerResult<Sequence> {
-        let (sq, _) = match &self.profile {
-            Some(gm) => profile_emit(self.hmm, gm, &self.background, rng)?,
-            None => core_emit(self.hmm, &self.alphabet, rng)?,
-        };
+        let mut sq = Sequence::new();
+        self.emit_into(rng, &mut sq)?;
         Ok(sq)
+    }
+
+    pub(crate) fn emit_into(
+        &self,
+        rng: &mut MersenneTwister,
+        sq: &mut Sequence,
+    ) -> HmmerResult<()> {
+        match &self.profile {
+            Some(profile) => profile_emit(self.hmm, profile, &self.background, rng, sq, None),
+            None => core_emit(self.hmm, &self.alphabet, rng, sq, None),
+        }
     }
 
     /// Sample `n` sequences from the core model and return them aligned to
@@ -109,7 +144,10 @@ impl<'h> Emitter<'h> {
         // Grows as samples arrive: `n` is caller-chosen and may be huge.
         let mut samples = Vec::with_capacity(n.min(1 << 16));
         for _ in 0..n {
-            samples.push(core_emit(hmm, abc, rng)?);
+            let mut sq = Sequence::new();
+            let mut trace = Trace::new();
+            core_emit(hmm, abc, rng, &mut sq, Some(&mut trace))?;
+            samples.push((sq, trace));
         }
         let traces: Vec<&Trace> = samples.iter().map(|(_, tr)| tr).collect();
         let (inscount, matmap, alen) = map_core_alignment(hmm.m, &traces);
@@ -135,7 +173,11 @@ impl<'h> Emitter<'h> {
             nseq: n,
             alen,
             rf: Some(core_rf_line(hmm.m, &inscount, &matmap, alen)),
-            mm: None,
+            mm: crate::align::project_model_mask(
+                hmm,
+                alen,
+                matmap.iter().skip(1).copied().map(Some),
+            ),
             ss_cons: None,
             sa_cons: None,
             pp_cons: None,
@@ -238,14 +280,18 @@ fn core_emit(
     hmm: &Hmm,
     abc: &Alphabet,
     rng: &mut MersenneTwister,
-) -> HmmerResult<(Sequence, Trace)> {
-    let mut sq = Sequence::new();
-    let mut tr = Trace::new();
+    sq: &mut Sequence,
+    mut trace: Option<&mut Trace>,
+) -> HmmerResult<()> {
+    sq.reuse();
     let mut k = 0usize;
     let mut i = 0usize;
     let mut state = State::B;
 
-    tr.append(state, k, i);
+    if let Some(tr) = trace.as_mut() {
+        tr.clear();
+        tr.append(state, k, i);
+    }
     while state != State::E {
         state = match state {
             State::B | State::M => match rng.sample_discrete(&hmm.t[k][MM..=MD]) {
@@ -286,7 +332,9 @@ fn core_emit(
             State::I => Some(rng.sample_residue(&hmm.ins[k][..abc.k])),
             _ => None,
         };
-        tr.append(state, k, i);
+        if let Some(tr) = trace.as_mut() {
+            tr.append(state, k, i);
+        }
         if let Some(x) = residue {
             sq.dsq.push(x);
         }
@@ -294,34 +342,39 @@ fn core_emit(
     sq.dsq.push(DSQ_SENTINEL);
     sq.n = sq.dsq.len().saturating_sub(2);
     sq.l = sq.n;
-    tr.m = hmm.m;
-    tr.l = i;
-    Ok((sq, tr))
+    if let Some(tr) = trace {
+        tr.m = hmm.m;
+        tr.l = i;
+    }
+    Ok(())
 }
 
 fn profile_emit(
     hmm: &Hmm,
-    gm: &Profile,
+    profile: &ProfileSampler,
     bg: &Bg,
     rng: &mut MersenneTwister,
-) -> HmmerResult<(Sequence, Trace)> {
-    let mut sq = Sequence::new();
-    let mut tr = Trace::new();
+    sq: &mut Sequence,
+    mut trace: Option<&mut Trace>,
+) -> HmmerResult<()> {
+    sq.reuse();
     let mut k = 0usize;
     let mut i = 0usize;
     let mut kend = hmm.m;
     let mut state = State::N;
 
-    tr.append(State::S, k, i);
-    tr.append(State::N, k, i);
+    if let Some(tr) = trace.as_mut() {
+        tr.clear();
+        tr.append(State::S, k, i);
+        tr.append(State::N, k, i);
+    }
     while state != State::T {
         let previous = state;
         state = match state {
             State::B => {
-                if gm.is_local() {
-                    let (kstart, end) = sample_endpoints(rng, gm);
-                    k = kstart;
-                    kend = end;
+                if let Some(weights) = &profile.local_starts {
+                    k = rng.sample_discrete(weights);
+                    kend = k + rng.roll(hmm.m - k + 1);
                     State::M
                 } else {
                     match rng.sample_discrete(&hmm.t[0][MM..=MD]) {
@@ -368,28 +421,28 @@ fn profile_emit(
                 }
             }
             State::N => {
-                if sample_special(rng, gm, P7P_N) == P7P_MOVE {
+                if rng.sample_discrete(&profile.special[P7P_N]) == P7P_MOVE {
                     State::B
                 } else {
                     State::N
                 }
             }
             State::E => {
-                if sample_special(rng, gm, P7P_E) == P7P_MOVE {
+                if rng.sample_discrete(&profile.special[P7P_E]) == P7P_MOVE {
                     State::C
                 } else {
                     State::J
                 }
             }
             State::C => {
-                if sample_special(rng, gm, P7P_C) == P7P_MOVE {
+                if rng.sample_discrete(&profile.special[P7P_C]) == P7P_MOVE {
                     State::T
                 } else {
                     State::C
                 }
             }
             State::J => {
-                if sample_special(rng, gm, P7P_J) == P7P_MOVE {
+                if rng.sample_discrete(&profile.special[P7P_J]) == P7P_MOVE {
                     State::B
                 } else {
                     State::J
@@ -403,15 +456,17 @@ fn profile_emit(
         } else if state == State::M && previous != State::B {
             k += 1;
         } else if state == State::D {
-            k += 1;
+            // Glocal B->D sets k to 1 before this advance. A one-node model
+            // has no second delete state.
+            k = (k + 1).min(hmm.m);
         }
 
         let residue = if state == State::M {
-            Some(rng.sample_residue(&hmm.mat[k][..gm.abc_k]))
+            Some(rng.sample_residue(&hmm.mat[k][..hmm.abc_k]))
         } else if state == State::I {
-            Some(rng.sample_residue(&hmm.ins[k][..gm.abc_k]))
+            Some(rng.sample_residue(&hmm.ins[k][..hmm.abc_k]))
         } else if matches!(state, State::N | State::C | State::J) && previous == state {
-            Some(rng.sample_residue(&bg.f[..gm.abc_k]))
+            Some(rng.sample_residue(&bg.f[..hmm.abc_k]))
         } else {
             None
         };
@@ -420,33 +475,19 @@ fn profile_emit(
             i += 1;
             sq.dsq.push(x);
         }
-        tr.append(state, k, i);
+        if let Some(tr) = trace.as_mut() {
+            tr.append(state, k, i);
+        }
     }
 
     sq.dsq.push(DSQ_SENTINEL);
     sq.n = sq.dsq.len().saturating_sub(2);
     sq.l = sq.n;
-    tr.m = hmm.m;
-    tr.l = i;
-    Ok((sq, tr))
-}
-
-fn sample_special(rng: &mut MersenneTwister, gm: &Profile, state: usize) -> usize {
-    let probs = [
-        c_exp_to_f32(gm.xsc[state][P7P_LOOP] as f64),
-        c_exp_to_f32(gm.xsc[state][P7P_MOVE] as f64),
-    ];
-    rng.sample_discrete(&probs)
-}
-
-fn sample_endpoints(rng: &mut MersenneTwister, gm: &Profile) -> (usize, usize) {
-    let mut pstart = vec![0.0_f32; gm.m + 1];
-    for (k, pk) in pstart.iter_mut().enumerate().take(gm.m + 1).skip(1) {
-        *pk = c_exp_to_f32(gm.tsc(k - 1, P7P_BM) as f64) * (gm.m - k + 1) as f32;
+    if let Some(tr) = trace {
+        tr.m = hmm.m;
+        tr.l = i;
     }
-    let kstart = rng.sample_discrete(&pstart);
-    let kend = kstart + rng.roll(gm.m - kstart + 1);
-    (kstart, kend)
+    Ok(())
 }
 
 fn map_core_alignment(m: usize, traces: &[&Trace]) -> (Vec<usize>, Vec<usize>, usize) {
@@ -631,6 +672,27 @@ mod tests {
     }
 
     #[test]
+    fn glocal_profile_emits_through_a_one_node_start_delete() {
+        let abc = Alphabet::amino();
+        let mut hmm = Hmm::new(1, abc.abc_type, abc.k);
+        hmm.t[0][MD] = 1.0;
+        hmm.t[1][MM] = 1.0;
+        hmm.t[1][DM] = 1.0;
+        hmm.mat[1][0] = 1.0;
+        let emitter = Emitter::new(
+            &hmm,
+            EmitSource::Profile {
+                mode: SearchMode::GlocalUnihit,
+                target_length: 0,
+            },
+        )
+        .unwrap();
+        let sq = emitter.emit(&mut MersenneTwister::new(42)).unwrap();
+        assert_eq!(sq.n, 0);
+        assert_eq!(sq.dsq, [DSQ_SENTINEL, DSQ_SENTINEL]);
+    }
+
+    #[test]
     fn core_alignment_renders_stockholm_shape() {
         let mut hmm = Hmm::new(2, crate::alphabet::AlphabetType::Amino, 20);
         hmm.t[0][MM] = 1.0;
@@ -698,7 +760,9 @@ mod tests {
             assert_eq!(seq.residue_text(&abc), expected);
             let gm = emitter.profile.as_ref().unwrap();
             let mut rng = MersenneTwister::new(7);
-            let (_, trace) = profile_emit(&hmm, gm, &bg, &mut rng).unwrap();
+            let mut trace = Trace::new();
+            let mut sq = Sequence::new();
+            profile_emit(&hmm, gm, &bg, &mut rng, &mut sq, Some(&mut trace)).unwrap();
             assert_eq!(trace.st.first(), Some(&State::S));
             assert_eq!(trace.st.last(), Some(&State::T));
         }

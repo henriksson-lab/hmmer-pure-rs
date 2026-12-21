@@ -4,6 +4,7 @@
 use crate::alphabet::{Alphabet, AlphabetType, Dsq};
 use crate::errors::{HmmerError, HmmerResult};
 use crate::util::cmath::{c_log_f64, c_log_to_f32, c_logf_to_f32};
+use crate::util::vectorops::{f_norm, f_sum};
 use std::io::Read;
 use std::path::Path;
 
@@ -125,8 +126,9 @@ impl Bg {
     /// `abc` must match this background model. The file starts with `amino`,
     /// `DNA`, or `RNA`, followed by one `residue probability` line per canonical
     /// residue; blank lines and `#` comments are ignored. Frequencies must sum
-    /// to 1 within 0.001 and are normalized after parsing. Files larger than
-    /// 1 MiB, malformed records, and alphabet mismatches return format errors;
+    /// to 1 within Easel's relative tolerance of 0.001 and are normalized after
+    /// parsing. Files larger than 1 MiB, malformed records, and alphabet
+    /// mismatches return format errors;
     /// opening/reading failures return errors. Frequencies are replaced only on
     /// success. Reconfigure the bias filter after loading custom frequencies.
     pub fn read_file<P: AsRef<Path>>(&mut self, abc: &Alphabet, path: P) -> HmmerResult<()> {
@@ -250,16 +252,16 @@ impl Bg {
                 path.display()
             )));
         }
-        let sum: f32 = fq.iter().sum();
-        if (sum - 1.0).abs() > 0.001 {
+        let sum = f_sum(&fq);
+        // p7_bg_Read uses esl_FCompare_old with reference value 1.0.
+        let relative_difference = 2.0 * f64::from((sum - 1.0).abs()) / f64::from((sum + 1.0).abs());
+        if !sum.is_finite() || relative_difference > f64::from(0.001_f32) {
             return Err(HmmerError::Format(format!(
                 "residue frequencies do not sum to 1.0 in bgfile {}",
                 path.display()
             )));
         }
-        for f in &mut fq {
-            *f /= sum;
-        }
+        f_norm(&mut fq);
         self.f = fq;
         self.fhmm_e0 = self.f.clone();
         self.fhmm_e1 = self.f.clone();
@@ -325,8 +327,10 @@ impl Bg {
             AlphabetType::Amino => 29,
             AlphabetType::Unknown => self.k,
         };
-        self.fhmm_e0 = vec![1.0_f32; kp]; // bg/bg = 1.0, including gap/nonres/missing
-        self.fhmm_e1 = vec![1.0_f32; kp];
+        self.fhmm_e0.resize(kp, 1.0);
+        self.fhmm_e1.resize(kp, 1.0);
+        self.fhmm_e0.fill(1.0); // bg/bg = 1.0, including gap/nonres/missing
+        self.fhmm_e1.fill(1.0);
         for ((e1, &c), &f) in self.fhmm_e1.iter_mut().zip(compo).zip(&self.f).take(self.k) {
             *e1 = if f > 0.0 { c / f } else { 0.0 };
         }

@@ -305,7 +305,16 @@ pub fn set_consensus(hmm: &mut Hmm, abc: &crate::alphabet::Alphabet, dsq: Option
                 Some(&x) => x as usize,
                 None => continue,
             },
-            None => crate::util::vectorops::f_argmax(row),
+            None => {
+                // Easel selects the first residue among tied maxima.
+                let mut best = 0;
+                for (i, &p) in row.iter().enumerate().skip(1) {
+                    if p > row[best] {
+                        best = i;
+                    }
+                }
+                best
+            }
         };
         if x >= abc.kp {
             continue;

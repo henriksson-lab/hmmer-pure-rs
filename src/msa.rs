@@ -1204,6 +1204,8 @@ struct SelexMsa {
     rf: Option<Vec<u8>>,
     mm: Option<Vec<u8>>,
     ss_cons: Option<Vec<u8>>,
+    ss: Vec<Option<Vec<u8>>>,
+    sa: Vec<Option<Vec<u8>>>,
     alen: usize,
 }
 
@@ -1262,6 +1264,8 @@ fn selex_first_block(block: &mut [SelexLine<'_>]) -> HmmerResult<SelexMsa> {
         rf: None,
         mm: None,
         ss_cons: None,
+        ss: Vec::new(),
+        sa: Vec::new(),
         alen: 0,
     })
 }
@@ -1409,9 +1413,17 @@ fn selex_append_block(block: &mut [SelexLine<'_>], msa: &mut SelexMsa) -> HmmerR
             SelexLineType::Rf => msa.rf.get_or_insert_with(Vec::new),
             SelexLineType::Mm => msa.mm.get_or_insert_with(Vec::new),
             SelexLineType::Cs => msa.ss_cons.get_or_insert_with(Vec::new),
-            // `Msa` has no per-sequence SS/SA fields: #=SS and #=SA lines are
-            // checked for placement above but their data are dropped.
-            SelexLineType::Ss | SelexLineType::Sa => continue,
+            SelexLineType::Ss | SelexLineType::Sa => {
+                let per_seq = if *t == SelexLineType::Ss {
+                    &mut msa.ss
+                } else {
+                    &mut msa.sa
+                };
+                let Some(row) = per_seq.get_mut(seqi - 1) else {
+                    continue;
+                };
+                row.get_or_insert_with(Vec::new)
+            }
         };
         // Annotation append: not mapped, characters are copied exactly.
         // Truncating first makes a repeated #=MM line overwrite, as in C.
@@ -1428,12 +1440,19 @@ fn selex_append_block(block: &mut [SelexLine<'_>], msa: &mut SelexMsa) -> HmmerR
 ///
 /// Read a SELEX alignment block by block. Returns `None` when the input
 /// holds no block at all (C: `eslEOF`, no alignment).
-fn parse_selex_alignment(text: &str, alignment_name: String) -> HmmerResult<Option<Msa>> {
-    let mut input = SelexInput::new(text.as_bytes());
+fn parse_selex_blocks(text: &[u8], retain_row_annotations: bool) -> HmmerResult<Option<SelexMsa>> {
+    let mut input = SelexInput::new(text);
     let mut msa: Option<SelexMsa> = None;
     while let Some(mut block) = selex_read_block(&mut input, msa.as_ref().map(|m| m.ltype.len()))? {
         let current = match msa.as_mut() {
-            None => msa.insert(selex_first_block(&mut block)?),
+            None => {
+                let mut first = selex_first_block(&mut block)?;
+                if retain_row_annotations {
+                    first.ss.resize(first.sqname.len(), None);
+                    first.sa.resize(first.sqname.len(), None);
+                }
+                msa.insert(first)
+            }
             Some(m) => {
                 selex_other_block(&mut block, m)?;
                 m
@@ -1441,7 +1460,23 @@ fn parse_selex_alignment(text: &str, alignment_name: String) -> HmmerResult<Opti
         };
         selex_append_block(&mut block, current)?;
     }
-    let Some(m) = msa else {
+    Ok(msa)
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn retain_selex_row_annotations(
+    msa: &mut FullStockholm,
+    text: &[u8],
+) -> HmmerResult<()> {
+    if let Some(parsed) = parse_selex_blocks(text, true)? {
+        msa.ss = parsed.ss;
+        msa.sa = parsed.sa;
+    }
+    Ok(())
+}
+
+fn parse_selex_alignment(text: &str, alignment_name: String) -> HmmerResult<Option<Msa>> {
+    let Some(m) = parse_selex_blocks(text.as_bytes(), false)? else {
         return Ok(None);
     };
     let nseq = m.sqname.len();
@@ -2814,6 +2849,16 @@ fn max_width<I: IntoIterator<Item = usize>>(lens: I) -> usize {
     lens.into_iter().max().unwrap_or(0)
 }
 
+/// Width of Easel's numeric row prefix, including '|', when names collide.
+pub(crate) fn stockholm_name_prefix_width(names: &[String]) -> usize {
+    let mut seen = HashSet::new();
+    if names.iter().any(|name| !seen.insert(name.as_str())) {
+        names.len().ilog10() as usize + 2
+    } else {
+        0
+    }
+}
+
 /// Serialize a [`FullStockholm`] to `out`, byte-for-byte matching Easel's
 /// `stockholm_write(fp, msa, cpl)` (`esl_msafile_stockholm.c`).
 ///
@@ -2858,20 +2903,7 @@ pub fn write_stockholm_full(
             .iter()
             .map(|row| {
                 row.iter()
-                    .map(|&ch| {
-                        if ch == b'-' || ch == b'.' || ch == b'_' {
-                            abc.sym[abc.gap_code() as usize]
-                        } else {
-                            let code = abc.digitize_symbol(ch);
-                            if code == crate::alphabet::DSQ_ILLEGAL
-                                || code == crate::alphabet::DSQ_IGNORED
-                            {
-                                ch
-                            } else {
-                                abc.sym[code as usize]
-                            }
-                        }
-                    })
+                    .map(|&ch| textize_alignment_symbol(ch, abc))
                     .collect()
             })
             .collect(),
@@ -2880,20 +2912,8 @@ pub fn write_stockholm_full(
 
     // Unique-name check (esl_msa_CheckUniqueNames). If names collide, C forces
     // a "<i>|" prefix of width uniqwidth.
-    let mut uniqwidth = 0usize;
-    let make_unique = {
-        let mut seen = HashSet::new();
-        let dup = msa.sqname.iter().any(|n| !seen.insert(n.as_str()));
-        if dup {
-            let mut t = msa.sqname.len();
-            while t != 0 {
-                uniqwidth += 1;
-                t /= 10;
-            }
-            uniqwidth += 1; // includes the '|'
-        }
-        dup
-    };
+    let uniqwidth = stockholm_name_prefix_width(&msa.sqname);
+    let make_unique = uniqwidth != 0;
 
     let maxname = max_width(msa.sqname.iter().map(|n| n.len()));
 
@@ -3110,6 +3130,32 @@ pub fn write_stockholm_full(
     }
     writeln!(out, "//")?;
     Ok(())
+}
+
+/// Render alignment characters as Easel does when writing a digital MSA.
+#[cfg(feature = "cli")]
+pub(crate) fn textize_alignment_rows(rows: &mut [Vec<u8>], abc: &crate::alphabet::Alphabet) {
+    for row in rows {
+        for ch in row {
+            *ch = textize_alignment_symbol(*ch, abc);
+        }
+    }
+}
+
+fn textize_alignment_symbol(ch: u8, abc: &crate::alphabet::Alphabet) -> u8 {
+    let code = if matches!(ch, b'-' | b'.' | b'_') {
+        abc.gap_code()
+    } else {
+        abc.digitize_symbol(ch)
+    };
+    if matches!(
+        code,
+        crate::alphabet::DSQ_ILLEGAL | crate::alphabet::DSQ_IGNORED
+    ) {
+        ch
+    } else {
+        abc.sym[code as usize]
+    }
 }
 
 fn write_cutoff(
@@ -3424,6 +3470,63 @@ pub fn write_selex(
     rows: &[WriteRow<'_>],
     rf: Option<&str>,
 ) -> std::io::Result<()> {
+    write_selex_annotated(
+        out,
+        rows,
+        SelexAnnotations {
+            rf: rf.map(str::as_bytes),
+            ..SelexAnnotations::default()
+        },
+    )
+}
+
+#[derive(Default)]
+struct SelexAnnotations<'a> {
+    ss_cons: Option<&'a [u8]>,
+    rf: Option<&'a [u8]>,
+    mm: Option<&'a [u8]>,
+    ss: &'a [Option<Vec<u8>>],
+    sa: &'a [Option<Vec<u8>>],
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn write_selex_full(
+    out: &mut dyn std::io::Write,
+    msa: &FullStockholm,
+) -> std::io::Result<()> {
+    let rows = msa
+        .sqname
+        .iter()
+        .zip(&msa.aseq)
+        .map(|(name, aseq)| {
+            Ok(WriteRow {
+                name,
+                acc: None,
+                desc: None,
+                aseq: std::str::from_utf8(aseq).map_err(|error| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                })?,
+            })
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    write_selex_annotated(
+        out,
+        &rows,
+        SelexAnnotations {
+            ss_cons: msa.ss_cons.as_deref(),
+            rf: msa.rf.as_deref(),
+            mm: msa.mm.as_deref(),
+            ss: &msa.ss,
+            sa: &msa.sa,
+        },
+    )
+}
+
+fn write_selex_annotated(
+    out: &mut dyn std::io::Write,
+    rows: &[WriteRow<'_>],
+    annotation: SelexAnnotations<'_>,
+) -> std::io::Result<()> {
     let cpl = 60usize;
     let alen = write_rows_alen(rows)?;
     let maxnamelen = rows.iter().map(|r| r.name.len()).max().unwrap_or(0).max(4);
@@ -3434,19 +3537,39 @@ pub fn write_selex(
         if apos != 0 {
             writeln!(out)?;
         }
-        if let Some(rf) = rf {
-            write!(out, "{} ", pad_right("#=RF", maxnamelen))?;
-            out.write_all(rf.as_bytes().get(apos..end.min(rf.len())).unwrap_or(&[]))?;
-            writeln!(out)?;
+        for (tag, text) in [
+            ("#=CS", annotation.ss_cons),
+            ("#=RF", annotation.rf),
+            ("#=MM", annotation.mm),
+        ] {
+            if let Some(text) = text {
+                write_selex_line(out, tag, maxnamelen, text, apos, end)?;
+            }
         }
-        for row in rows {
-            write!(out, "{} ", pad_right(row.name, maxnamelen))?;
-            out.write_all(&row.aseq.as_bytes()[apos..end])?;
-            writeln!(out)?;
+        for (i, row) in rows.iter().enumerate() {
+            write_selex_line(out, row.name, maxnamelen, row.aseq.as_bytes(), apos, end)?;
+            for (tag, per_row) in [("#=SS", annotation.ss), ("#=SA", annotation.sa)] {
+                if let Some(Some(text)) = per_row.get(i) {
+                    write_selex_line(out, tag, maxnamelen, text, apos, end)?;
+                }
+            }
         }
         apos += cpl;
     }
     Ok(())
+}
+
+fn write_selex_line(
+    out: &mut dyn std::io::Write,
+    name: &str,
+    width: usize,
+    row: &[u8],
+    start: usize,
+    end: usize,
+) -> std::io::Result<()> {
+    write!(out, "{} ", pad_right(name, width))?;
+    out.write_all(row.get(start..end.min(row.len())).unwrap_or(&[]))?;
+    writeln!(out)
 }
 
 /// Write a PHYLIP alignment to `out` (interleaved if `sequential` is false,
@@ -4162,18 +4285,14 @@ pub(crate) fn guess_alignment_file_alphabet_namewidth(
         // " <nseq> <alen>" header; with none, there is no alignment data.
         lines.by_ref().find(|l| !is_blank(l))?;
     }
-    let thresholds = [500usize, 5_000, 50_000];
-    let mut step = 0;
-    let mut ct = [0i64; 26];
-    let mut nres = 0usize;
+    let mut guess = AlignmentAlphabetGuess::default();
     for line in lines {
         let seq: &[u8] = match format {
-            MsaFormat::Stockholm | MsaFormat::Pfam | MsaFormat::Selex => {
-                match after_first_token(line) {
-                    Some((first, end)) if first != b'#' => &line[end..],
-                    _ => continue,
-                }
-            }
+            MsaFormat::Stockholm | MsaFormat::Pfam => stockholm_alphabet_residues(line),
+            MsaFormat::Selex => match after_first_token(line) {
+                Some((first, end)) if first != b'#' => &line[end..],
+                _ => continue,
+            },
             MsaFormat::Psiblast | MsaFormat::Clustal | MsaFormat::ClustalLike => {
                 match after_first_token(line) {
                     Some((_, end)) => &line[end..],
@@ -4194,20 +4313,54 @@ pub(crate) fn guess_alignment_file_alphabet_namewidth(
                 &line[phylip_namewidth..]
             }
         };
-        for &c in seq {
-            if c.is_ascii_alphabetic() {
-                ct[(c.to_ascii_uppercase() - b'A') as usize] += 1;
-                nres += 1;
-            }
-        }
-        if step < thresholds.len() && nres > thresholds[step] {
-            if let Some(t) = crate::alphabet::guess_alphabet_from_counts(&ct) {
-                return Some(t);
-            }
-            step += 1;
+        if let Some(alphabet) = guess.add(seq) {
+            return Some(alphabet);
         }
     }
-    crate::alphabet::guess_alphabet_from_counts(&ct)
+    guess.alphabet()
+}
+
+fn stockholm_alphabet_residues(line: &[u8]) -> &[u8] {
+    let start = line.iter().position(|&b| !matches!(b, b' ' | b'\t'));
+    let Some(line) = start.and_then(|start| line.get(start..)) else {
+        return &[];
+    };
+    if line.starts_with(b"#") {
+        return &[];
+    }
+    let token_end = line.iter().position(|&b| matches!(b, b' ' | b'\t'));
+    token_end.map_or(&[], |end| &line[end..])
+}
+
+#[derive(Default)]
+struct AlignmentAlphabetGuess {
+    counts: [i64; 26],
+    residues: usize,
+    step: usize,
+}
+
+impl AlignmentAlphabetGuess {
+    fn add(&mut self, line: &[u8]) -> Option<AlphabetType> {
+        const THRESHOLDS: [usize; 3] = [500, 5_000, 50_000];
+        for &c in line {
+            if c.is_ascii_alphabetic() {
+                self.counts[(c.to_ascii_uppercase() - b'A') as usize] += 1;
+                self.residues += 1;
+            }
+        }
+        if THRESHOLDS
+            .get(self.step)
+            .is_some_and(|&threshold| self.residues > threshold)
+        {
+            self.step += 1;
+            return self.alphabet();
+        }
+        None
+    }
+
+    fn alphabet(&self) -> Option<AlphabetType> {
+        crate::alphabet::guess_alphabet_from_counts(&self.counts)
+    }
 }
 
 /// Easel version string written in CLUSTAL headers (`EASEL_VERSION` in
@@ -4279,7 +4432,16 @@ pub fn write_msa(
         MsaFormat::Afa => write_afa(out, &rows),
         MsaFormat::Clustal => write_clustal(out, &rows, false, EASEL_VERSION),
         MsaFormat::ClustalLike => write_clustal(out, &rows, true, EASEL_VERSION),
-        MsaFormat::Selex => write_selex(out, &rows, rf.as_deref()),
+        MsaFormat::Selex => write_selex_annotated(
+            out,
+            &rows,
+            SelexAnnotations {
+                ss_cons: msa.ss_cons.as_deref(),
+                rf: msa.rf.as_deref(),
+                mm: msa.mm.as_deref(),
+                ..SelexAnnotations::default()
+            },
+        ),
         MsaFormat::Phylip => write_phylip(out, &rows, false),
         MsaFormat::Phylips => write_phylip(out, &rows, true),
     }

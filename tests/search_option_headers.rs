@@ -224,6 +224,12 @@ fn hmmsearch_header_matches_c() {
     check("hmmsearch", &["--incE=0.2", "--tblout=x.tbl", &hmm, &db]);
     check_env("hmmsearch", &[&hmm, &db], &[("HMMER_NCPU", "3")]);
     check_env("hmmsearch", &[&hmm, &db], &[("HMMER_NCPU", "2")]);
+    let h = check_env(
+        "hmmsearch",
+        &["--cp", "0", &hmm, &db],
+        &[("HMMER_NCPU", "3")],
+    );
+    assert!(h.contains("# number of worker threads:        0"));
 }
 
 #[test]

@@ -253,6 +253,14 @@ impl ModelBuilder {
     /// sequence with `--singlemx`) or `p7_Builder`, then
     /// `apply_fixed_gap_params`.
     pub fn build(&self, msa: &Msa) -> HmmerResult<Hmm> {
+        self.build_model(msa, false).map(|(hmm, _)| hmm)
+    }
+
+    fn build_model(
+        &self,
+        msa: &Msa,
+        save_processed: bool,
+    ) -> HmmerResult<(Hmm, Option<msa::FullStockholm>)> {
         msa.validate_digitizable(&self.alphabet)?;
         builder::check_msa_shape(msa, &self.alphabet)?;
         let hand = self.hand();
@@ -261,10 +269,10 @@ impl ModelBuilder {
                 "Model file does not contain an RF line, required for --hand.".into(),
             ));
         }
-        let mut hmm = match &self.single {
-            Some((b, _, _)) if msa.nseq == 1 => self.build_single(b, msa)?,
+        let (mut hmm, processed) = match &self.single {
+            Some((b, _, _)) if msa.nseq == 1 => (self.build_single(b, msa, true)?, None),
             _ => {
-                let mut hmm = builder::build_hmm_from_msa_with_prior_and_max_insert(
+                let (mut hmm, processed) = builder::build_msa_model(
                     msa,
                     &self.alphabet,
                     &self.background,
@@ -277,6 +285,7 @@ impl ModelBuilder {
                     self.options.calibration,
                     self.options.seed,
                     self.options.max_insert_length,
+                    save_processed,
                 )
                 .map_err(HmmerError::General)?;
                 self.apply_window_length(&mut hmm);
@@ -289,16 +298,36 @@ impl ModelBuilder {
                 if popen.is_some() || pextend.is_some() {
                     apply_fixed_gap_params(&mut hmm, popen, pextend);
                 }
-                hmm
+                (hmm, processed)
             }
         };
         builder::copy_stockholm_cutoffs_to_hmm(msa.cutoffs, &mut hmm);
-        Ok(hmm)
+        Ok((hmm, processed))
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn build_for_cli(
+        &self,
+        msa: &Msa,
+        save_processed: bool,
+    ) -> HmmerResult<(Hmm, Option<msa::FullStockholm>)> {
+        if let Some((builder, _, _)) = &self.single {
+            if msa.nseq == 1 {
+                // C dispatches directly to p7_SingleBuilder: it uses the
+                // sequence, without RF or MSA annotations and cutoffs.
+                msa.validate_digitizable(&self.alphabet)?;
+                builder::check_msa_shape(msa, &self.alphabet)?;
+                return self
+                    .build_single(builder, msa, false)
+                    .map(|hmm| (hmm, None));
+            }
+        }
+        self.build_model(msa, save_processed)
     }
 
     /// C: the `--singlemx` branch of hmmbuild.c `usual_master`
     /// (`esl_sq_FetchFromMSA`, `p7_SingleBuilder`, `eff_nseq = 1`).
-    fn build_single(&self, b: &Builder, msa: &Msa) -> HmmerResult<Hmm> {
+    fn build_single(&self, b: &Builder, msa: &Msa, copy_annotations: bool) -> HmmerResult<Hmm> {
         let abc = &self.alphabet;
         let row = msa.aseq.first().map(Vec::as_slice).unwrap_or(&[]);
         let mut dsq = vec![DSQ_SENTINEL];
@@ -326,13 +355,15 @@ impl ModelBuilder {
             .single_builder(name, &dsq, dsq.len() - 2, abc, &self.background)
             .map_err(HmmerError::General)?;
         hmm.eff_nseq = 1.0;
-        if let Some(acc) = &msa.acc {
-            hmm.acc = Some(acc.clone());
-            hmm.flags |= P7H_ACC;
-        }
-        if let Some(desc) = &msa.desc {
-            hmm.desc = Some(desc.trim_end().to_string()); // p7_hmm_SetDescription chops
-            hmm.flags |= P7H_DESC;
+        if copy_annotations {
+            if let Some(acc) = &msa.acc {
+                hmm.acc = Some(acc.clone());
+                hmm.flags |= P7H_ACC;
+            }
+            if let Some(desc) = &msa.desc {
+                hmm.desc = Some(desc.trim_end().to_string()); // p7_hmm_SetDescription chops
+                hmm.flags |= P7H_DESC;
+            }
         }
         Ok(hmm)
     }
@@ -369,37 +400,17 @@ impl ModelBuilder {
         let hand = self.hand();
         let weighting = self.options.weighting;
         let fragthresh = self.options.fragment_threshold;
-        let model_mask =
-            builder::model_mask_from_msa(msa, abc, self.symfrac(), fragthresh, hand, weighting);
+        let weights = builder::alignment_weights(msa, abc, hand, weighting);
+        let model_mask = builder::weighted_model_mask(
+            msa,
+            abc,
+            self.symfrac(),
+            f64::from(fragthresh),
+            hand,
+            &weights,
+        );
         let (rf, aseq) = builder::tracealigned_post_msa_rows(msa, abc, &model_mask, fragthresh)?;
-        let wgt = match weighting {
-            RelativeWeighting::None => None,
-            RelativeWeighting::PositionBased => Some(builder::pb_weights(msa, abc, !hand)),
-            RelativeWeighting::Gsc => Some(builder::gsc_weights(msa, abc)),
-            RelativeWeighting::Blosum { identity_cutoff } => {
-                Some(builder::blosum_weights(msa, abc, identity_cutoff))
-            }
-            RelativeWeighting::Given => msa.weights.clone(),
-        };
-        let alen = rf.len();
-        let nseq = msa.sqname.len();
-        let full = msa::FullStockholm {
-            name: (!msa.name.is_empty()).then(|| msa.name.clone()),
-            acc: msa.acc.clone(),
-            desc: msa.desc.clone(),
-            sqname: msa.sqname.clone(),
-            aseq,
-            has_wgts: wgt.is_some(),
-            wgt: wgt.unwrap_or_else(|| vec![-1.0; nseq]),
-            sqacc: vec![None; nseq],
-            sqdesc: vec![None; nseq],
-            ss: vec![None; nseq],
-            sa: vec![None; nseq],
-            pp: vec![None; nseq],
-            rf: Some(rf),
-            alen,
-            ..Default::default()
-        };
+        let full = builder::processed_stockholm(msa, rf, aseq, weights, weighting);
         msa::write_stockholm_full(out, &full, 200, None)?;
         Ok(())
     }

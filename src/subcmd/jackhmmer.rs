@@ -234,7 +234,7 @@ struct Args {
     fragthresh: f32,
 
     /// Number of CPU threads
-    #[arg(long = "cpu", default_value = "2")]
+    #[arg(long = "cpu", value_parser = crate::subcmd::parse_cpu, allow_negative_numbers = true, default_value = "2")]
     cpu: usize,
 
     /// Turn off composition bias filter
@@ -435,11 +435,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let eid_was_requested = args
         .iter()
         .any(|arg| arg == "--eid" || arg.starts_with("--eid="));
-    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let raw_args = crate::subcmd::expand_long_option_abbrevs(
-        &<Args as clap::CommandFactory>::command(),
-        raw_args,
-    );
+    let raw_args =
+        crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     let pipeline_opts = pipeline_options(&args);
@@ -536,9 +533,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     };
     logsum::p7_flogsuminit();
 
-    if args.cpu > 0 {
+    let workers = crate::subcmd::cap_worker_threads(args.cpu);
+    if workers > 1 {
         rayon::ThreadPoolBuilder::new()
-            .num_threads(args.cpu)
+            .num_threads(workers)
             .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
             .build_global()
             .ok();
@@ -574,10 +572,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     });
     // jackhmmer.c:509-523: open the target database (which must be
     // rewindable), then the query file.
+    let database = crate::subcmd::resolve_sequence_database_path(&args.seqdb);
     let seqdb_name = args.seqdb.display().to_string();
     let seqfile_name = args.seqfile.display().to_string();
     let open_db = || {
-        sequence::SeqFile::open_digital(&args.seqdb, tformat, &abc).unwrap_or_else(|e| {
+        sequence::SeqFile::open_digital(&database, tformat, &abc).unwrap_or_else(|e| {
             crate::subcmd::exit_seqfile_open_error(
                 e,
                 &seqdb_name,
@@ -601,9 +600,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         });
     let mut search_options = IterativeSearchOptions::default();
     search_options.search.pipeline = pipeline_opts.clone();
-    // jackhmmer searches in parallel batches of 256 targets on the global
-    // pool (sized by --cpu above).
-    search_options.search.threads = 0;
+    // As in the other protein tools, 0/1 streams on this thread; otherwise
+    // the global pool sized above scores batches.
+    search_options.search.threads = if workers <= 1 { 1 } else { 0 };
     search_options.search.batch_size = TARGET_BATCH_SIZE;
     search_options.scoring = scoring;
     search_options.weighting = rebuild_weighting;
@@ -675,8 +674,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     // Read query sequences. C jackhmmer runs the full iterative search once
     // for each FASTA record and keeps the outer report/footer shared.
     let mut query_sq = Sequence::new();
-    let mut wrote_tblout_header = false;
-    let mut wrote_domtblout_header = false;
+    let mut query_number = 0;
     loop {
         query_sq.reuse();
         if !query_sqf.read(&mut query_sq).unwrap_or_else(|e| {
@@ -687,6 +685,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }) {
             break;
         }
+        query_number += 1;
+        let first_query = query_number == 1;
         // jackhmmer.c:582: skip zero length queries as if they aren't even
         // present.
         if query_sq.n == 0 {
@@ -705,11 +705,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
         writeln!(out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-        let mut search = IterativeSearch::with_models(&query_sq, &models, search_options.clone())
-            .unwrap_or_else(|e| {
-                eprintln!("Error: {}", crate::subcmd::error_detail(&e));
-                std::process::exit(1);
-            });
+        let mut search =
+            IterativeSearch::with_models_cli(&query_sq, &models, search_options.clone())
+                .unwrap_or_else(|e| {
+                    eprintln!("Error: {}", crate::subcmd::error_detail(&e));
+                    std::process::exit(1);
+                });
         let mut last: Option<RoundResults> = None;
         loop {
             let mut round = match search.begin_round() {
@@ -735,7 +736,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 .write_banner(&mut out)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             if let Some(prefix) = &args.chkhmm {
-                write_hmm_checkpoint(prefix, round.number(), round.hmm());
+                write_hmm_checkpoint(prefix, round.number(), round.hmm(), first_query);
             }
 
             let mut sqf = first_db.take().unwrap_or_else(open_db);
@@ -743,7 +744,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             let mut sq = Sequence::new();
             loop {
                 match sqf.read(&mut sq) {
-                    Ok(true) => session.add(&sq).unwrap_or_else(|e| {
+                    Ok(true) => session.add_reusing(&mut sq).unwrap_or_else(|e| {
                         eprintln!("Error: {e}");
                         std::process::exit(1);
                     }),
@@ -767,22 +768,20 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 .write_report(&mut out, &report_options)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             if let (Some(prefix), Some(msa)) = (&args.chkali, results.alignment()) {
-                write_msa_checkpoint(prefix, results.number(), msa);
+                write_msa_checkpoint(prefix, results.number(), msa, first_query);
             }
             last = Some(results);
         }
 
         if let (Some(f), Some(last)) = (tblout_file.as_mut(), last.as_ref()) {
             last.results()
-                .write_tblout(f, !wrote_tblout_header)
+                .write_tblout(f, first_query)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-            wrote_tblout_header = true;
         }
         if let (Some(f), Some(last)) = (domtblout_file.as_mut(), last.as_ref()) {
             last.results()
-                .write_domtblout(f, !wrote_domtblout_header)
+                .write_domtblout(f, first_query)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-            wrote_domtblout_header = true;
         }
         if let Some(ref mut f) = ali_file {
             // jackhmmer.c:723-724: the final round's alignment, Stockholm if
@@ -1236,16 +1235,15 @@ fn decode_format(format: Option<&str>, what: &str) -> Option<SequenceFormat> {
     })
 }
 
-/// Build a degenerate trace for the round-1 single-sequence query that simply
-/// walks B -> M1..Mn -> E. Used so the query can be re-included verbatim when
-/// constructing the included-hit MSA for the next round.
 /// Write the HMM produced at `iteration` to `<prefix>-<iteration>.hmm`.
-fn write_hmm_checkpoint(prefix: &Path, iteration: usize, hmm: &hmmer_pure_rs::hmm::Hmm) {
+fn write_hmm_checkpoint(
+    prefix: &Path,
+    iteration: usize,
+    hmm: &hmmer_pure_rs::hmm::Hmm,
+    first_query: bool,
+) {
     let path = checkpoint_path(prefix, iteration, "hmm");
-    let mut file = std::fs::File::create(&path).unwrap_or_else(|e| {
-        eprintln!("Error creating HMM checkpoint {}: {}", path.display(), e);
-        std::process::exit(1);
-    });
+    let mut file = open_checkpoint(&path, "HMM", first_query);
     let checkpoint_hmm;
     let hmm = if iteration == 1 {
         // C's round-1 single-sequence checkpoint omits EFFN; round 2+ builder
@@ -1266,17 +1264,27 @@ fn write_hmm_checkpoint(prefix: &Path, iteration: usize, hmm: &hmmer_pure_rs::hm
 }
 
 /// Write the included-hit alignment for `iteration` to `<prefix>-<iteration>.sto`.
-fn write_msa_checkpoint(prefix: &Path, iteration: usize, msa: &Msa) {
+fn write_msa_checkpoint(prefix: &Path, iteration: usize, msa: &Msa, first_query: bool) {
     let path = checkpoint_path(prefix, iteration, "sto");
-    let mut file = std::fs::File::create(&path).unwrap_or_else(|e| {
-        eprintln!(
-            "Error creating alignment checkpoint {}: {}",
-            path.display(),
-            e
-        );
-        std::process::exit(1);
-    });
+    let mut file = open_checkpoint(&path, "MSA", first_query);
     write_stockholm_msa(&mut file, msa).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+}
+
+/// C's first query starts each checkpoint; subsequent queries append.
+fn open_checkpoint(path: &Path, kind: &str, first_query: bool) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(first_query)
+        .append(!first_query)
+        .open(path)
+        .unwrap_or_else(|_| {
+            let mode = if first_query { "writing" } else { "append" };
+            crate::subcmd::p7_fail(format!(
+                "Failed to open {kind} checkpoint file {} for {mode}\n",
+                path.display(),
+            ));
+        })
 }
 
 /// Compose a checkpoint filename of the form `<prefix>-<iteration>.<ext>`.

@@ -1,12 +1,11 @@
 //! hmmstat — display summary statistics for each HMM in a file.
 
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
 
-use hmmer_pure_rs::hmm_stats::hmm_stats;
-use hmmer_pure_rs::hmmfile;
+use hmmer_pure_rs::hmm_stats::hmm_stats_for_cli;
 
 #[derive(Parser)]
 #[command(name = "hmmstat", about = "Display summary statistics for each HMM")]
@@ -32,7 +31,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
 
-    let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
+    let hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
         eprintln!("Error reading HMM file: {}", e);
         std::process::exit(1);
     });
@@ -72,8 +71,15 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
-    for (idx, h) in hmms.iter().enumerate() {
-        let st = hmm_stats(h).unwrap_or_else(|e| {
+    for (idx, h) in hmms.enumerate() {
+        let h = match h {
+            Ok(h) => h,
+            Err(error) => {
+                eprintln!("Error reading HMM file: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let (st, position_relative_entropy) = hmm_stats_for_cli(&h).unwrap_or_else(|e| {
             eprintln!("Error: {}", crate::subcmd::error_detail(&e));
             std::process::exit(1);
         });
@@ -87,23 +93,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             st.m,
             st.relative_entropy,
             st.information,
-            st.position_relative_entropy,
+            position_relative_entropy,
             st.composition_kl,
         );
     }
 
     std::process::ExitCode::SUCCESS
-}
-
-fn read_hmms_maybe_stdin(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
-        hmmfile::read_hmms_auto(BufReader::new(stdin.lock()))
-    } else {
-        hmmfile::read_hmm_file_auto(path)
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,9 +112,14 @@ fn write_stat_row<W: Write>(
     m: usize,
     relent: f32,
     info: f32,
-    p_rele: f32,
+    p_rele: f64,
     comp_kl: f32,
 ) {
+    let position_entropy = if p_rele.is_nan() {
+        "  -nan".to_string()
+    } else {
+        hmmer_pure_rs::output::fmt_width6_2(p_rele)
+    };
     writeln!(
         out,
         "{:<6} {} {} {:>8} {} {:>6} {} {} {} {}",
@@ -131,7 +131,7 @@ fn write_stat_row<W: Write>(
         m,
         hmmer_pure_rs::output::fmt_width6_2(relent as f64),
         hmmer_pure_rs::output::fmt_width6_2(info as f64),
-        hmmer_pure_rs::output::fmt_width6_2(p_rele as f64),
+        position_entropy,
         hmmer_pure_rs::output::fmt_width6_2(comp_kl as f64)
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));

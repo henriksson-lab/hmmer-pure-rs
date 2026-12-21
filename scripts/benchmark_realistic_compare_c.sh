@@ -3,6 +3,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+timer=(/usr/bin/time -v)
+if [[ -n "${BENCH_TIMER:-}" ]]; then timer=("$BENCH_TIMER"); fi
 
 rust_bin="${RUST_HMMER:-target/release/hmmer}"
 c_dir="${C_HMMER_DIR:-hmmer/src}"
@@ -115,6 +117,14 @@ write_metadata() {
   {
     echo "timestamp_utc=$stamp"
     echo "repo_root=$repo_root"
+    echo "threads=${THREADS:-1}"
+    echo "timer=${timer[*]}"
+    if [[ -f .cargo/config.toml ]]; then
+      sha256sum .cargo/config.toml
+      cat .cargo/config.toml
+    else
+      echo "cargo_config=absent"
+    fi
     echo "fixture_root=$fixture_root"
     echo "git_commit=$(git rev-parse HEAD 2>/dev/null || true)"
     echo "git_status_short_sha256=$(file_sha256 "$status_file")"
@@ -161,8 +171,9 @@ run_one() {
   local status=0
 
   printf "%q " "$@" > "$cmd_file"
+  printf "%s\t%s\n" "$case_name" "$impl" >> "$out_dir/run_order.tsv"
   echo "running $case_name: $impl"
-  if /usr/bin/time -v -o "$time_file" "$@" > "$stdout" 2> "$stderr"; then
+  if "${timer[@]}" -o "$time_file" "$@" > "$stdout" 2> "$stderr"; then
     status=0
   else
     status=$?
@@ -186,8 +197,19 @@ run_pair() {
   done
   c_args=("$@")
 
-  run_one "$case_name" rust "${rust_args[@]}"
-  run_one "$case_name" c "${c_args[@]}"
+  case "$case_name" in
+    hmmbuild_*|hmmsearch_*|hmmscan_*|phmmer_*|jackhmmer_*|nhmmer_*|nhmmscan_*)
+      rust_args=("${rust_args[@]:0:${#rust_args[@]}-2}" --cpu "${THREADS:-1}" "${rust_args[@]: -2}")
+      c_args=("${c_args[0]}" --cpu "${THREADS:-1}" "${c_args[@]:1}")
+      ;;
+  esac
+  if (( round % 2 )); then
+    run_one "$case_name" rust "${rust_args[@]}"
+    run_one "$case_name" c "${c_args[@]}"
+  else
+    run_one "$case_name" c "${c_args[@]}"
+    run_one "$case_name" rust "${rust_args[@]}"
+  fi
 }
 
 if [[ -z "$pfam_panel" ]]; then
@@ -221,12 +243,22 @@ require_executable "$c_dir/jackhmmer"
 require_executable "$c_dir/nhmmer"
 require_executable "$c_dir/nhmmscan"
 
-mkdir -p "$out_dir/derived"
 if [[ "$skip_build" != "1" ]]; then
   cargo build --release
 fi
 require_executable "$rust_bin"
 
+rounds="${ROUNDS:-1}"
+[[ "$rounds" =~ ^[1-9][0-9]*$ ]] || exit 2
+if (( rounds > 1 )); then
+  for ((i=1; i<=rounds; i++)); do
+    ROUND="$i" ROUNDS=1 SKIP_BUILD=1 OUT_DIR="$out_dir/round$i" "$repo_root/scripts/benchmark_realistic_compare_c.sh"
+  done
+  exit 0
+fi
+mkdir -p "$out_dir/derived"
+round="${ROUND:-1}"
+printf 'case\timpl\n' > "$out_dir/run_order.tsv"
 panel_fetch_name="$(first_hmm_name "$pfam_panel")"
 if [[ -z "$panel_fetch_name" ]]; then
   echo "could not determine first HMM NAME from $pfam_panel" >&2
@@ -248,13 +280,16 @@ write_metadata
 "$rust_bin" build --amino "$protein_hmm" "$pfam_seed" > "$out_dir/prepare.hmmbuild_pfam.stdout" 2> "$out_dir/prepare.hmmbuild_pfam.stderr"
 "$rust_bin" build --dna "$dna_hmm" "$rfam_seed_dna" > "$out_dir/prepare.hmmbuild_rfam.stdout" 2> "$out_dir/prepare.hmmbuild_rfam.stderr"
 "$rust_bin" emit --seed 42 -N 20 "$protein_hmm" > "$protein_emit" 2> "$out_dir/prepare.hmmemit.stderr"
+record_dataset prepared_protein "$protein_hmm"
+record_dataset prepared_dna "$dna_hmm"
+record_dataset emitted "$protein_emit"
 cp "$pfam_panel" "$rust_panel_db"
 cp "$pfam_panel" "$c_panel_db"
 cp "$dna_hmm" "$rust_dna_db"
 cp "$dna_hmm" "$c_dna_db"
 
 run_pair hmmbuild_pfam_dnaj 5 "$rust_bin" build --amino "$out_dir/derived/rust.PF00226_DnaJ.hmm" "$pfam_seed" \
-  "$c_dir/hmmbuild" "$out_dir/derived/c.PF00226_DnaJ.hmm" "$pfam_seed"
+  "$c_dir/hmmbuild" --amino "$out_dir/derived/c.PF00226_DnaJ.hmm" "$pfam_seed"
 run_pair hmmbuild_rfam_trna 5 "$rust_bin" build --dna "$out_dir/derived/rust.RF00005_tRNA.hmm" "$rfam_seed_dna" \
   "$c_dir/hmmbuild" --dna "$out_dir/derived/c.RF00005_tRNA.hmm" "$rfam_seed_dna"
 
@@ -301,7 +336,7 @@ normalize_tblout_for_parity() {
   local input="$1"
   local output="$2"
   sed -E \
-    -e 's#hmmer/src/(hmmsearch|hmmscan|phmmer|jackhmmer|nhmmer|nhmmscan)#\1#g' \
+    -e 's|^(# Option settings: +)[^ ]*/([^/ ]+) |\1\2 |' \
     -e 's|^(# Date:            ).*|\1<normalized>|' \
     -e 's#\.rust\.tblout#\.tblout#g' \
     -e 's#\.c\.tblout#\.tblout#g' \
@@ -319,7 +354,7 @@ write_tblout_parity() {
     [[ -f "$rust_tbl" ]] || continue
     case_name="$(basename "$rust_tbl" .rust.tblout)"
     c_tbl="$out_dir/${case_name}.c.tblout"
-    [[ -f "$c_tbl" ]] || continue
+    [[ -s "$rust_tbl" && -s "$c_tbl" ]] || { failures=$((failures+1)); continue; }
 
     rust_norm="$out_dir/${case_name}.rust.normalized.tblout"
     c_norm="$out_dir/${case_name}.c.normalized.tblout"
@@ -337,9 +372,30 @@ write_tblout_parity() {
     fi
     printf "%s\t%s\t%s\t%s\n" "$case_name" "$status" "$rust_rows" "$c_rows" >> "$parity_file"
   done
+  [[ $(wc -l < "$parity_file") == 8 ]] || failures=$((failures+1))
 }
 
 write_tblout_parity
+
+# Compare the products of the utility commands. SSI (.h3i) embeds
+# different database names, so compare the three profile streams.
+compare_product() {
+  local rust="$1" c="$2"
+  [[ -s "$rust" && -s "$c" ]] || return 1
+  case "$rust" in
+    *.stdout|*.hmm)
+      sed -E '/^(DATE[[:space:]]|# CPU time:)/d' "$rust" > "$rust.norm"
+      sed -E '/^(DATE[[:space:]]|# CPU time:)/d' "$c" > "$c.norm"
+      diff -u "$c.norm" "$rust.norm" ;;
+    *) cmp "$rust" "$c" ;;
+  esac
+}
+for name in hmmfetch_pfam_panel hmmstat_pfam_panel hmmconvert_pfam_dnaj hmmlogo_pfam_dnaj hmmemit_pfam_dnaj hmmalign_pfam_dnaj_emitted hmmsim_pfam_dnaj; do
+  compare_product "$out_dir/$name.rust.stdout" "$out_dir/$name.c.stdout"
+done
+for name in PF00226_DnaJ.hmm RF00005_tRNA.hmm PF00226_masked.sto yeast_genome.hmmerdb {Pfam-A.panel,RF00005_tRNA}.db.hmm.h3{m,f,p}; do
+  compare_product "$out_dir/derived/rust.$name" "$out_dir/derived/c.$name"
+done
 
 if [[ "$failures" -ne 0 ]]; then
   echo "$failures realistic Rust/C comparison command(s) failed; see $out_dir/results.tsv" >&2

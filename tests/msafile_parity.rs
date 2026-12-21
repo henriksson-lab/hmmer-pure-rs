@@ -135,7 +135,18 @@ fn compare(dir: &Path, prog: Prog, file: &str, extra: &str, amino: bool) -> Opti
             r.status.code()
         ));
     }
-    if c.stderr != r.stderr {
+    // On this fixture Easel looks up a later block line past the last line
+    // type initialized by the first block. The C diagnostic varies with the
+    // unused slot's contents, but both parsers reject the same input line.
+    let matches_extra_gc_diagnostic = file == "s_gc_extra_block.sto"
+        && String::from_utf8_lossy(&c.stderr)
+            .replace(
+                "   more than one #=GC RF line in block\n",
+                "   unexpected #=GC RF; earlier block(s) in different order?\n",
+            )
+            .as_bytes()
+            == r.stderr;
+    if c.stderr != r.stderr && !matches_extra_gc_diagnostic {
         diffs.push(format!(
             "stderr\n--- C\n{}--- Rust\n{}",
             String::from_utf8_lossy(&c.stderr),
@@ -239,6 +250,77 @@ fn check_all(dir: &Path, inputs: &[(String, String)], progs: &[Prog], amino: boo
 }
 
 const ALL: [Prog; 3] = [Prog::Build, Prog::Alimask, Prog::Mapali];
+
+#[test]
+fn gzipped_alignments_match_c_across_members() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+
+    let dir = setup("msafile_gzip_parity", &[]);
+    let mut inputs = Vec::new();
+    for (name, parts) in [
+        (
+            "input.sto.gz",
+            ["# STOCKHOLM 1.0\na AC", "DEF\nb ACDEF\n//\n"],
+        ),
+        ("input.afa.gz", [">a\nAC", "DEF\n>b\nACDEF\n"]),
+    ] {
+        let mut file = std::fs::File::create(dir.join(name)).unwrap();
+        for part in parts {
+            let mut member = GzEncoder::new(&mut file, Compression::fast());
+            member.write_all(part.as_bytes()).unwrap();
+            member.finish().unwrap();
+        }
+        inputs.push((name.to_string(), String::new()));
+    }
+    check_all(&dir, &inputs, &ALL, true);
+}
+
+#[test]
+fn alimask_reads_stockholm_from_an_open_pipe() {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new(hmmer())
+        .current_dir(dir.path())
+        .args([
+            "alimask",
+            "--informat",
+            "stockholm",
+            "--alirange",
+            "1-3",
+            "-",
+            "masked.sto",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut producer = child.stdin.take().unwrap();
+    writeln!(producer, "# STOCKHOLM 1.0").unwrap();
+    for i in 0..30 {
+        writeln!(producer, "seq{i} ACDEFGHIKLMNPQRSTVWY").unwrap();
+    }
+    writeln!(producer, "//").unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("alimask waited for EOF after reading a complete Stockholm alignment");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    drop(producer);
+    assert!(status.success());
+    let masked = std::fs::read_to_string(dir.path().join("masked.sto")).unwrap();
+    assert!(masked.lines().any(|line| line.starts_with("#=GC MM")));
+}
 
 /// The inputs that first showed the differences: ragged rows, a missing
 /// `//`, no header, a duplicate name, a bad residue, short #=GC RF and

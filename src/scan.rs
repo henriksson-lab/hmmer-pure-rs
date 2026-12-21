@@ -23,6 +23,11 @@ use crate::simd::oprofile::OProfile;
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::c_exp_f64;
 
+#[cfg(feature = "cli")]
+mod pressed_scan;
+#[cfg(feature = "cli")]
+pub(crate) use pressed_scan::{PressedNucleotideScanner, PressedScanner};
+
 /// Settings for [`Scanner`]; `Default` equals the `hmmscan` defaults.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -94,8 +99,21 @@ impl Scanner {
             .zip(db.profiles())
             .map(|(hmm, om)| {
                 let mut gm = Profile::new(hmm.m, &alphabet);
-                profile::profile_config(hmm, &background, &mut gm, 100, P7_LOCAL)?;
-                crate::pipeline::check_model_inputs(&gm, om, &background, hmm)?;
+                profile::profile_config_with_alphabet(
+                    hmm,
+                    &background,
+                    &mut gm,
+                    &alphabet,
+                    100,
+                    P7_LOCAL,
+                )?;
+                crate::pipeline::check_model_inputs_with_alphabet(
+                    &gm,
+                    om,
+                    &background,
+                    hmm,
+                    &alphabet,
+                )?;
                 Ok(gm)
             })
             .collect::<HmmerResult<Vec<_>>>()?;
@@ -154,6 +172,19 @@ impl Scanner {
     /// [`Self::with_options`].
     pub fn set_pipeline_options(&mut self, pipeline: PipelineOptions) -> HmmerResult<()> {
         pipeline.validate()?;
+        self.apply_pipeline_options(pipeline)
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn set_pipeline_options_for_cli(
+        &mut self,
+        pipeline: PipelineOptions,
+    ) -> HmmerResult<()> {
+        pipeline.validate_for_cli()?;
+        self.apply_pipeline_options(pipeline)
+    }
+
+    fn apply_pipeline_options(&mut self, pipeline: PipelineOptions) -> HmmerResult<()> {
         self.pipeline = scan_pipeline(&self.db, &pipeline)?;
         self.options.pipeline = pipeline;
         Ok(())
@@ -168,32 +199,60 @@ impl Scanner {
         crate::util::simd_env::init();
         let scored: HmmerResult<Vec<(Option<Hit>, [u64; 4])>> = if self.options.threads == 1 {
             let (hmms, oprofiles) = self.db.parts_mut();
-            hmms.iter()
-                .zip(oprofiles.iter_mut())
-                .zip(self.profiles.iter_mut())
+            let mut worker = self.pipeline.worker();
+            hmms[models.clone()]
+                .iter()
+                .zip(oprofiles[models.clone()].iter_mut())
+                .zip(self.profiles[models.clone()].iter_mut())
                 .enumerate()
-                .skip(models.start)
-                .take(models.len())
-                .map(|(idx, ((hmm, om), gm))| {
-                    score_model(hmm, gm, om, &self.background, query, &self.pipeline, idx)
+                .map(|(i, ((hmm, om), gm))| {
+                    score_model(
+                        hmm,
+                        gm,
+                        om,
+                        &self.background,
+                        query,
+                        &mut worker,
+                        models.start + i,
+                        false,
+                        None,
+                    )
                 })
                 .collect()
         } else {
-            let (hmms, oprofiles) = (self.db.hmms(), self.db.profiles());
-            let (profiles, bg, pli) = (&self.profiles, &self.background, &self.pipeline);
-            let work = || {
-                hmms.par_iter()
-                    .zip(oprofiles.par_iter())
-                    .zip(profiles.par_iter())
+            let (hmms, oprofiles) = self.db.parts_mut();
+            let (profiles, bg, pli) = (&mut self.profiles, &self.background, &self.pipeline);
+            let mut work = || {
+                // Each Rayon job works with disjoint profiles and retains scratch.
+                hmms[models.clone()]
+                    .par_iter()
+                    .zip(oprofiles[models.clone()].par_iter_mut())
+                    .zip(profiles[models.clone()].par_iter_mut())
                     .enumerate()
-                    .skip(models.start)
-                    .take(models.len())
-                    .map(|(idx, ((hmm, om), gm))| {
-                        crate::util::simd_env::init();
-                        let mut gm = gm.clone();
-                        let mut om = om.clone();
-                        score_model(hmm, &mut gm, &mut om, bg, query, pli, idx)
-                    })
+                    .map_init(
+                        || {
+                            crate::util::simd_env::init();
+                            pli.worker()
+                        },
+                        |worker, (i, ((hmm, om), gm))| {
+                            let saved_length = (om.l, om.tjb_b, om.xw, om.xf, om.nj);
+                            let result = score_model(
+                                hmm,
+                                gm,
+                                om,
+                                bg,
+                                query,
+                                worker,
+                                models.start + i,
+                                false,
+                                None,
+                            );
+                            (om.l, om.tjb_b, om.xw, om.xf, om.nj) = saved_length;
+                            result
+                        },
+                    )
+                    .collect::<Vec<_>>()
+                    .into_iter()
                     .collect()
             };
             match &self.pool {
@@ -264,53 +323,69 @@ impl Scanner {
     /// C: the per-query body of `serial_master` (hmmer/src/hmmscan.c).
     pub fn scan(&mut self, query: &Sequence) -> HmmerResult<ScanResults> {
         crate::search::validate_target(query, &self.alphabet)?;
-        let (mut th, past) = self.score_models(query, 0..self.db.len())?;
-        let pipeline = self.pipeline.worker();
-        let z = match pipeline.z_setby {
-            ZSetBy::Option => pipeline.z,
-            ZSetBy::Ntargets => self.db.len() as f64,
-        };
-        th.sort_by_sortkey();
-        th.threshold(&pipeline, z, z);
-        let domz = match pipeline.domz_setby {
-            ZSetBy::Option => pipeline.domz,
-            ZSetBy::Ntargets => th.nreported as f64,
-        };
-        if domz != z {
-            th.threshold(&pipeline, z, domz);
-        }
-        let model_cs = th
-            .hits
-            .iter()
-            .map(|hit| {
-                usize::try_from(hit.seqidx)
-                    .ok()
-                    .and_then(|i| self.db.hmms().get(i))
-                    .and_then(|hmm| hmm.cs.clone())
-            })
-            .collect();
-        Ok(ScanResults {
-            hits: th,
-            database_size: z,
-            domain_database_size: domz,
-            stats: ScanStats {
-                models: self.db.len() as u64,
-                nodes: self.db.hmms().iter().map(|h| h.m as u64).sum(),
-                residues: query.n as u64,
-                past_msv: past[0],
-                past_bias: past[1],
-                past_viterbi: past[2],
-                past_forward: past[3],
-            },
-            query: QueryInfo {
-                name: query.name.clone(),
-                acc: query.acc.clone(),
-                desc: query.desc.clone(),
-                len: query.n,
-            },
-            model_cs,
-            pipeline,
-        })
+        let models = self.db.len() as u64;
+        let nodes = self.db.hmms().iter().map(|h| h.m as u64).sum();
+        let (th, past) = self.score_models(query, 0..self.db.len())?;
+        Ok(finish_scan(
+            query,
+            th,
+            past,
+            models,
+            nodes,
+            &self.pipeline,
+            |idx| self.db.hmms().get(idx).and_then(|hmm| hmm.cs.clone()),
+        ))
+    }
+}
+
+fn finish_scan(
+    query: &Sequence,
+    mut th: TopHits,
+    past: [u64; 4],
+    models: u64,
+    nodes: u64,
+    pipeline: &Pipeline,
+    model_cs: impl Fn(usize) -> Option<Vec<u8>>,
+) -> ScanResults {
+    let z = match pipeline.z_setby {
+        ZSetBy::Option => pipeline.z,
+        ZSetBy::Ntargets => models as f64,
+    };
+    th.sort_by_sortkey();
+    th.threshold(pipeline, z, z);
+    let domz = match pipeline.domz_setby {
+        ZSetBy::Option => pipeline.domz,
+        ZSetBy::Ntargets => th.nreported as f64,
+    };
+    if domz != z {
+        th.threshold(pipeline, z, domz);
+    }
+    let model_cs = th
+        .hits
+        .iter()
+        .map(|hit| usize::try_from(hit.seqidx).ok().and_then(&model_cs))
+        .collect();
+    ScanResults {
+        hits: th,
+        database_size: z,
+        domain_database_size: domz,
+        stats: ScanStats {
+            models,
+            nodes,
+            residues: query.n as u64,
+            past_msv: past[0],
+            past_bias: past[1],
+            past_viterbi: past[2],
+            past_forward: past[3],
+        },
+        query: QueryInfo {
+            name: query.name.clone(),
+            acc: query.acc.clone(),
+            desc: query.desc.clone(),
+            len: query.n,
+        },
+        model_cs,
+        pipeline: pipeline.worker(),
     }
 }
 
@@ -337,28 +412,50 @@ fn scan_pipeline(db: &HmmDatabase, options: &PipelineOptions) -> HmmerResult<Pip
     Ok(pipeline)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_model(
     hmm: &Hmm,
     gm: &mut Profile,
     om: &mut OProfile,
     bg: &Bg,
     sq: &Sequence,
-    base_pli: &Pipeline,
+    pli: &mut Pipeline,
     model_idx: usize,
+    defer_cutoffs: bool,
+    prefiltered: Option<(f64, f32)>,
 ) -> HmmerResult<(Option<Hit>, [u64; 4])> {
     let mut local_bg = bg.clone();
-    local_bg.set_filter(hmm.m, &hmm.compo);
+    local_bg.set_filter(
+        hmm.m,
+        crate::pressed::filter_composition(&om.compo, om.abc_k),
+    );
     local_bg.set_length(sq.n);
 
-    let mut pli = base_pli.worker();
+    pli.reset_counts();
     pli.new_model(gm);
-    if pli.use_bit_cutoffs != BitCutoff::None && pli.new_model_thresholds(&hmm.cutoff).is_err() {
-        return Ok((None, [0; 4]));
+    if !defer_cutoffs {
+        pli.new_model_thresholds(&hmm.cutoff)?;
     }
     pli.n_targets = model_idx as u64;
 
     let mut th = TopHits::new();
-    let hit = if pli.run_prechecked(gm, om, &local_bg, hmm, sq, &mut th)? {
+    let run = pli.run_with_scan_cutoffs(
+        gm,
+        om,
+        &local_bg,
+        hmm,
+        sq,
+        &mut th,
+        defer_cutoffs,
+        prefiltered,
+        None,
+    );
+    let hit = if run.map_err(|error| match error {
+        HmmerError::MissingCutoff(msg) => {
+            HmmerError::MissingCutoff(format!("{msg} for model {}", hmm.name))
+        }
+        error => error,
+    })? {
         th.hits.into_iter().next().map(|mut hit| {
             hit.name = hmm.name.clone();
             hit.acc = hmm.acc.clone().unwrap_or_default();
@@ -668,6 +765,8 @@ pub struct NucleotideScanner {
     pipeline: Pipeline,
     options: NucleotideScanOptions,
     pool: Option<rayon::ThreadPool>,
+    rebased_profiles: Option<Vec<OProfile>>,
+    score_data: Vec<crate::longtarget::LongTargetScoreData>,
 }
 
 impl NucleotideScanner {
@@ -759,6 +858,26 @@ impl NucleotideScanner {
                 "nucleotide scans require x86_64 (SSE2) or aarch64 (NEON)".into(),
             ));
         }
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let rebased_profiles = options.background.as_ref().map(|_| {
+            let default_bg = Bg::new(&alphabet);
+            db.hmms()
+                .iter()
+                .zip(db.profiles())
+                .map(|(hmm, profile)| {
+                    let mut profile = profile.clone();
+                    profile.rebase_emissions(
+                        &default_bg,
+                        &background,
+                        &alphabet,
+                        hmm.mm.as_deref(),
+                    );
+                    profile
+                })
+                .collect()
+        });
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let rebased_profiles = None;
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
@@ -770,6 +889,7 @@ impl NucleotideScanner {
         } else {
             None
         };
+        let score_data = (0..db.len()).map(|_| Default::default()).collect();
         Ok(Self {
             db,
             alphabet,
@@ -777,6 +897,8 @@ impl NucleotideScanner {
             pipeline,
             options,
             pool,
+            rebased_profiles,
+            score_data,
         })
     }
 
@@ -807,8 +929,28 @@ impl NucleotideScanner {
     pub fn scan(&self, query: &Sequence) -> HmmerResult<NucleotideScanResults> {
         crate::search::validate_target(query, &self.alphabet)?;
         crate::util::simd_env::init();
-        let search_space_ln = crate::util::cmath::c_log_f64(self.db.len() as f64);
-        let score = |idx: usize, hmm: &Hmm| self.scan_model(idx, hmm, query, search_space_ln);
+        let reverse = reverse_nucleotide_query(query, &self.alphabet, self.options.strands)?;
+        let scorer = NucleotideScorer {
+            alphabet: &self.alphabet,
+            background: &self.background,
+            pipeline: &self.pipeline,
+            options: &self.options,
+            defer_model_cutoffs: false,
+        };
+        let profiles = self
+            .rebased_profiles
+            .as_deref()
+            .unwrap_or_else(|| self.db.profiles());
+        let score = |idx: usize, hmm: &Hmm| {
+            scorer.score(
+                hmm,
+                &profiles[idx],
+                query,
+                reverse.as_ref(),
+                self.score_data.get(idx),
+                [None; 2],
+            )
+        };
         let results: Vec<HmmerResult<(Vec<Hit>, [u64; 4])>> = if self.options.threads == 1 {
             self.db
                 .hmms()
@@ -839,70 +981,129 @@ impl NucleotideScanner {
             }
             th.hits.extend(hits);
         }
-        // C nhmmscan.c: SortByModelnameAndAlipos, RemoveDuplicates,
-        // SortBySortkey, Threshold (E-values already include the search space).
-        th.sort_by_modelname_and_alipos();
-        th.remove_duplicates();
-        th.sort_by_sortkey();
-        let pipeline = self.pipeline.worker();
-        th.threshold(&pipeline, 1.0, 1.0);
-        // nhmmscan counts two strands in the statistics unless --watson.
-        let stat_strands = if self.options.strands == crate::Strands::Forward {
-            1
-        } else {
-            2
-        };
-        Ok(NucleotideScanResults {
-            hits: th,
-            stats: ScanStats {
-                models: self.db.len() as u64,
-                nodes: self.db.hmms().iter().map(|h| h.m as u64).sum(),
-                residues: (query.n * stat_strands) as u64,
-                past_msv: past[0],
-                past_bias: past[1],
-                past_viterbi: past[2],
-                past_forward: past[3],
-            },
-            query: QueryInfo {
-                name: query.name.clone(),
-                acc: query.acc.clone(),
-                desc: query.desc.clone(),
-                len: query.n,
-            },
-            filters: [pipeline.f1, pipeline.f2, pipeline.f3],
-        })
+        Ok(finish_nucleotide_scan(
+            query,
+            th,
+            past,
+            self.db.len() as u64,
+            self.db.hmms().iter().map(|h| h.m as u64).sum(),
+            &self.pipeline,
+            self.options.strands,
+        ))
     }
+}
 
-    /// C: the per-model body of nhmmscan.c `serial_loop`: configure the
-    /// profile for the query length, run the long-target pipeline on each
-    /// strand, add the search-space term to the P-values and label the hits
-    /// with the model.
-    fn scan_model(
+fn reverse_nucleotide_query(
+    query: &Sequence,
+    alphabet: &Alphabet,
+    strands: crate::Strands,
+) -> HmmerResult<Option<Sequence>> {
+    if strands == crate::Strands::Forward {
+        return Ok(None);
+    }
+    let mut rc = query.clone();
+    alphabet.revcomp(&mut rc.dsq, rc.n)?;
+    rc.taxid = -1;
+    Ok(Some(rc))
+}
+
+fn finish_nucleotide_scan(
+    query: &Sequence,
+    mut th: TopHits,
+    past: [u64; 4],
+    models: u64,
+    nodes: u64,
+    pipeline: &Pipeline,
+    strands: crate::Strands,
+) -> NucleotideScanResults {
+    let search_space_ln = crate::util::cmath::c_log_f64(models as f64);
+    for hit in &mut th.hits {
+        hit.lnp += search_space_ln;
+        hit.sortkey = hit.lnp;
+        if let Some(dom) = hit.dcl.first_mut() {
+            dom.lnp = hit.lnp;
+        }
+    }
+    // C adds the number of models to the E-value scaling before deduplication
+    // and reporting thresholds.
+    th.sort_by_modelname_and_alipos();
+    th.remove_duplicates();
+    th.sort_by_sortkey();
+    th.threshold_ranked_by_evalue(pipeline);
+    // nhmmscan counts two strands in the statistics unless --watson.
+    let stat_strands = if strands == crate::Strands::Forward {
+        1
+    } else {
+        2
+    };
+    NucleotideScanResults {
+        hits: th,
+        stats: ScanStats {
+            models,
+            nodes,
+            residues: (query.n * stat_strands) as u64,
+            past_msv: past[0],
+            past_bias: past[1],
+            past_viterbi: past[2],
+            past_forward: past[3],
+        },
+        query: QueryInfo {
+            name: query.name.clone(),
+            acc: query.acc.clone(),
+            desc: query.desc.clone(),
+            len: query.n,
+        },
+        filters: [pipeline.f1, pipeline.f2, pipeline.f3],
+    }
+}
+
+struct NucleotideScorer<'a> {
+    alphabet: &'a Alphabet,
+    background: &'a Bg,
+    pipeline: &'a Pipeline,
+    options: &'a NucleotideScanOptions,
+    defer_model_cutoffs: bool,
+}
+
+impl NucleotideScorer<'_> {
+    /// Score one full profile against the requested query strands. The CLI
+    /// may supply the SSV windows it found from the MSV-only profile.
+    fn score(
         &self,
-        idx: usize,
         hmm: &Hmm,
+        om: &OProfile,
         sq: &Sequence,
-        search_space_ln: f64,
+        reverse: Option<&Sequence>,
+        score_data: Option<&crate::longtarget::LongTargetScoreData>,
+        seeds: [Option<&[crate::fm_search::NhmmerCandidateWindow]>; 2],
     ) -> HmmerResult<(Vec<Hit>, [u64; 4])> {
         use crate::longtarget::{
             complement_hits_to_forward, search_sequence, LongTargetConfig, LongTargetCounters,
             LongTargetModel,
         };
         crate::util::simd_env::init();
-        let abc = &self.alphabet;
+        let abc = self.alphabet;
         let mut bg = self.background.clone();
-        bg.set_filter(hmm.m, &hmm.compo);
+        bg.set_filter(hmm.m, crate::pressed::filter_composition(&om.compo, abc.k));
         bg.set_length(sq.n);
         let mut gm = Profile::new(hmm.m, abc);
         profile::profile_config(hmm, &bg, &mut gm, sq.n as i32, P7_LOCAL)?;
-        let Some(om) = self.db.profiles().get(idx) else {
-            return Err(HmmerError::Internal("model without a profile".into()));
-        };
         let uses_cutoffs = self.pipeline.use_bit_cutoffs != BitCutoff::None;
         let mut pli = self.pipeline.worker();
         pli.new_model(&gm);
-        if uses_cutoffs && pli.new_model_thresholds(&hmm.cutoff).is_err() {
-            return Ok((Vec::new(), [0; 4]));
+        let mut check_candidate_cutoff = false;
+        if uses_cutoffs {
+            if let Err(error) = pli.new_model_thresholds(&hmm.cutoff) {
+                if !self.defer_model_cutoffs {
+                    return Err(match error {
+                        HmmerError::MissingCutoff(msg) => {
+                            HmmerError::MissingCutoff(format!("{msg} for model {}", hmm.name))
+                        }
+                        error => error,
+                    });
+                }
+                check_candidate_cutoff = true;
+            }
         }
         // C nhmmscan parses --w_length/--w_beta but scans with each pressed
         // model's MAXL.
@@ -911,12 +1112,17 @@ impl NucleotideScanner {
         } else {
             crate::builder::max_length_from_beta(hmm, crate::builder::DEFAULT_WINDOW_BETA)
         };
-        let mut search_hmm = hmm.clone();
-        search_hmm.max_length = max_length;
-        let cfg =
+        let resolved_hmm = (hmm.max_length != max_length).then(|| {
+            let mut hmm = hmm.clone();
+            hmm.max_length = max_length;
+            hmm
+        });
+        let mut cfg =
             LongTargetConfig::from_pipeline(&pli, max_length, self.options.pipeline.bias_windows);
+        cfg.check_candidate_cutoff = check_candidate_cutoff;
         let model = LongTargetModel {
-            hmm: &search_hmm,
+            score_data,
+            hmm: resolved_hmm.as_ref().unwrap_or(hmm),
             gm: &gm,
             om,
             bg: &bg,
@@ -924,18 +1130,16 @@ impl NucleotideScanner {
         let strands = self.options.strands;
         let counters = LongTargetCounters::default();
         let mut hits = Vec::new();
-        if strands != crate::Strands::Forward {
-            let mut rc = sq.clone();
-            abc.revcomp(&mut rc.dsq, rc.n)?;
-            rc.taxid = -1;
-            let mut rc_hits = search_sequence(&rc, &model, &cfg, true, &counters, None, None)
-                .map_err(HmmerError::General)?;
+        if let Some(rc) = reverse {
+            let mut rc_hits =
+                search_sequence(rc, &model, &cfg, true, &counters, seeds[1], None, None)
+                    .map_err(HmmerError::General)?;
             complement_hits_to_forward(&mut rc_hits, sq.n, 0);
             hits.extend(rc_hits);
         }
         if strands != crate::Strands::Reverse {
             hits.extend(
-                search_sequence(sq, &model, &cfg, false, &counters, None, None)
+                search_sequence(sq, &model, &cfg, false, &counters, seeds[0], None, None)
                     .map_err(HmmerError::General)?,
             );
         }
@@ -943,8 +1147,7 @@ impl NucleotideScanner {
             + usize::from(strands != crate::Strands::Forward);
         let seq_len = sq.n * nstrands.max(1);
         let ln_adjust =
-            crate::util::cmath::c_log_f64(((seq_len as f32) / (max_length as f32)) as f64)
-                + search_space_ln;
+            crate::util::cmath::c_log_f64(((seq_len as f32) / (max_length as f32)) as f64);
         for hit in &mut hits {
             hit.lnp += ln_adjust;
             hit.sortkey = hit.lnp;

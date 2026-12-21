@@ -11,7 +11,7 @@
 //! `subcmd/makehmmerdb.rs`.
 #![allow(clippy::too_many_arguments)]
 
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 
 use divsufsort::sort_in_place;
 
@@ -224,6 +224,7 @@ impl PreparedFmDatabase {
     /// buildAndWriteFMIndex per block)
     ///
     /// Write C's native makehmmerdb stream (the default output).
+    /// Once the metadata is written, a later error can leave a partial stream.
     pub fn write_native<W: Write + ?Sized>(&self, out: &mut W) -> std::io::Result<()> {
         write_native_c_stream(
             out,
@@ -432,7 +433,9 @@ fn read_sequences<R: Read>(
         let fm_start = all_text.len();
         seq_data.push(SequenceMetadata {
             target_id: seq_data.len(),
-            target_start: 1,
+            // C's nucleotide window reader clears its start coordinate at
+            // end-of-data, including when a record contains no residues.
+            target_start: usize::from(sq.n != 0 || !replace_degenerate_residues),
             fm_start,
             length: sq.n,
             block_id: 0,
@@ -525,11 +528,6 @@ fn build_readblock_like_records(
     block_size_bases: usize,
     overlap_bases: usize,
 ) -> (Vec<SequenceMetadata>, Vec<BlockRecord>) {
-    let compact_len: usize = input_seqs.iter().map(|seq| seq.length).sum();
-    if compact_len == 0 {
-        return (Vec::new(), Vec::new());
-    }
-
     let block_size = block_size_bases.max(1);
     let max_overlap = overlap_bases.min(block_size.saturating_sub(1));
     let slop = ((block_size as f64) * 0.05).ceil() as usize;
@@ -577,7 +575,9 @@ fn build_readblock_like_records(
         // across a block boundary (i.e. it carries leading overlap context).
         let mut continuation = false;
 
-        while consumed < seq.length {
+        // Every input sequence gets a metadata record, even when its FM
+        // span is empty. Continue only when this sequence needs more windows.
+        loop {
             if !block_started {
                 block_started = true;
                 block_overlap = if continuation {
@@ -639,6 +639,9 @@ fn build_readblock_like_records(
                 // boundary between distinct sequences).
                 continuation = false;
             }
+            if seq_exhausted {
+                break;
+            }
         }
     }
 
@@ -667,40 +670,16 @@ fn assign_ambiguities_to_blocks(
     ambig_ranges: &[AmbiguityRange],
     blocks: &mut [BlockRecord],
 ) {
-    for block in &mut *blocks {
-        block.ambig_offset = 0;
-        block.ambig_count = 0;
-    }
-
-    // Match C's emission order (makehmmerdb.c:656-668): C records ambiguity
-    // ranges while walking each FM *block's* text, sequence-window by
-    // sequence-window, residue by residue. So the flat `ambig_list` is
-    // BLOCK-major (in block order), then within a block in the order the
-    // window's residues are scanned (i.e. global position order). Because
-    // `seq_data` already lists windows in block order, iterating windows
-    // (outer) then ambiguity ranges in their recorded position order (inner)
-    // reproduces C's exact ordering — including re-emitting a degenerate run
-    // that falls in an inter-block overlap region once per block, since the
-    // continuation window re-reads (and thus re-records) those residues.
-    let mut compact_idx = 0usize;
-    for seq in seq_data {
-        for range in ambig_ranges {
-            if intersect_ambiguity_with_sequence(range, seq).is_some() {
-                if let Some(block) = blocks.get_mut(seq.block_id) {
-                    if block.ambig_count == 0 {
-                        block.ambig_offset = compact_idx;
-                    }
-                    block.ambig_count += 1;
-                }
-                compact_idx += 1;
-            }
-        }
-    }
-
-    for block in blocks.iter_mut() {
-        if block.ambig_count == 0 {
-            block.ambig_offset = compact_idx;
-        }
+    // C snapshots the cumulative range count at the start of every block,
+    // including blocks without any ambiguous residues.
+    let mut offset = 0;
+    for block in blocks {
+        block.ambig_offset = offset;
+        block.ambig_count = seq_data[block.seq_offset..block.seq_offset + block.seq_count]
+            .iter()
+            .map(|seq| window_ambiguities(seq, ambig_ranges).len())
+            .sum();
+        offset += block.ambig_count;
     }
 }
 
@@ -883,7 +862,9 @@ fn write_c_stream_extension<W: Write + ?Sized>(
     ambig_ranges: &[AmbiguityRange],
     all_text: &[u8],
 ) -> std::io::Result<()> {
-    let payload = build_c_stream_payload(
+    let mut payload = Vec::new();
+    write_c_stream_payload(
+        &mut payload,
         fwd_only,
         fm_alphabet,
         sa_freq,
@@ -914,7 +895,9 @@ fn write_native_c_stream<W: Write + ?Sized>(
     ambig_ranges: &[AmbiguityRange],
     all_text: &[u8],
 ) -> std::io::Result<()> {
-    let payload = build_c_stream_payload(
+    let mut out = BufWriter::new(out);
+    if let Err(error) = write_c_stream_payload(
+        &mut out,
         fwd_only,
         fm_alphabet,
         sa_freq,
@@ -924,12 +907,22 @@ fn write_native_c_stream<W: Write + ?Sized>(
         blocks,
         ambig_ranges,
         all_text,
-    )?;
-    out.write_all(&payload)
+    ) {
+        let _ = out.into_parts();
+        return Err(error);
+    }
+    // Drain only our buffer. Don't flush the caller's writer or retry an
+    // unsuccessful buffered write on drop.
+    out.into_inner().map(|_| ()).map_err(|error| {
+        let (error, out) = error.into_parts();
+        let _ = out.into_parts();
+        error
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_c_stream_payload(
+fn write_c_stream_payload<W: Write + ?Sized>(
+    out: &mut W,
     fwd_only: bool,
     fm_alphabet: FmAlphabet,
     sa_freq: usize,
@@ -939,12 +932,13 @@ fn build_c_stream_payload(
     blocks: &[BlockRecord],
     ambig_ranges: &[AmbiguityRange],
     all_text: &[u8],
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<()> {
     let compact_starts = c_block_compact_sequence_starts(seq_data, blocks);
     let compact_ambig_ranges = compact_ambiguity_ranges(seq_data, &compact_starts, ambig_ranges);
-    let mut payload = Vec::new();
+    // Finish format validation of counts and labels before emitting metadata.
+    let mut metadata = Vec::new();
     write_c_metadata_payload(
-        &mut payload,
+        &mut metadata,
         fwd_only,
         fm_alphabet,
         sa_freq,
@@ -955,6 +949,8 @@ fn build_c_stream_payload(
         &compact_starts,
         &compact_ambig_ranges,
     )?;
+    out.write_all(&metadata)?;
+    drop(metadata);
 
     // Single RNG for the whole build, seeded exactly as C
     // (`esl_randomness_Create(42)`). Degenerate-residue replacement draws from
@@ -969,7 +965,7 @@ fn build_c_stream_payload(
     for block in blocks {
         let c_text = c_block_text(fm_alphabet, seq_data, block, all_text, &mut rng)?;
         write_c_fm_record(
-            &mut payload,
+            out,
             fm_alphabet,
             &c_text,
             block,
@@ -980,7 +976,7 @@ fn build_c_stream_payload(
         )?;
         if !fwd_only {
             write_c_fm_record(
-                &mut payload,
+                out,
                 fm_alphabet,
                 &c_text,
                 block,
@@ -992,7 +988,7 @@ fn build_c_stream_payload(
         }
     }
 
-    Ok(payload)
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1236,7 +1232,13 @@ fn store_occ_b(
 ) -> std::io::Result<()> {
     let offset = row * alph_size;
     for (slot, &count) in out[offset..offset + alph_size].iter_mut().zip(counts) {
-        *slot = checked_u16(count, "FM occurrence block count")?;
+        // A superblock of one symbol fills the entire u16 range. C writes
+        // zero in the bin row at that boundary and keeps the total in occ_sb.
+        *slot = if count == FM_FREQ_CNT_SB as usize {
+            0
+        } else {
+            checked_u16(count, "FM occurrence block count")?
+        };
     }
     Ok(())
 }
@@ -1276,7 +1278,7 @@ fn pack_dna_quads(values: &[u8]) -> Vec<u8> {
 /// `esl_randomness_Create(42)` object consumed across the whole build, in block
 /// order, with overlap regions of split sequences re-drawn (because they are
 /// re-read into the next block's text). Because this function is called once per
-/// block in block order from `build_c_stream_payload`, and a block's text walks
+/// block in block order from `write_c_stream_payload`, and a block's text walks
 /// its windows (including the leading-overlap window) in `fm_start` order, the
 /// `rng` draws here occur in exactly the same order as C's.
 fn c_dna_text_without_separators(text: &[u8], rng: &mut Mt19937) -> std::io::Result<Vec<u8>> {
@@ -1384,27 +1386,32 @@ fn compact_ambiguity_ranges(
     // matching loop nesting in `assign_ambiguities_to_blocks`.
     let mut compact_ranges = Vec::new();
     for (seq, &compact_start) in seq_data.iter().zip(compact_starts) {
-        for range in ambig_ranges {
-            if let Some(intersection) = intersect_ambiguity_with_sequence(range, seq) {
-                compact_ranges.push(AmbiguityRange {
-                    lower: compact_start + (intersection.lower - seq.fm_start),
-                    upper: compact_start + (intersection.upper - seq.fm_start),
-                });
-            }
+        for range in window_ambiguities(seq, ambig_ranges) {
+            let lower = range.lower.max(seq.fm_start);
+            let upper = range.upper.min(seq.fm_start + seq.length - 1);
+            compact_ranges.push(AmbiguityRange {
+                lower: compact_start + (lower - seq.fm_start),
+                upper: compact_start + (upper - seq.fm_start),
+            });
         }
     }
     compact_ranges
 }
 
-fn intersect_ambiguity_with_sequence(
-    range: &AmbiguityRange,
+fn window_ambiguities<'a>(
     seq: &SequenceMetadata,
-) -> Option<AmbiguityRange> {
-    let seq_lower = seq.fm_start;
-    let seq_upper = seq.fm_start + seq.length - 1;
-    let lower = range.lower.max(seq_lower);
-    let upper = range.upper.min(seq_upper);
-    (lower <= upper).then_some(AmbiguityRange { lower, upper })
+    ranges: &'a [AmbiguityRange],
+) -> &'a [AmbiguityRange] {
+    if seq.length == 0 {
+        return &[];
+    }
+    // Input ranges are disjoint and ordered as the unwindowed text is read.
+    // Overlapping continuation windows can reuse ranges from either side.
+    let first = ranges.partition_point(|range| range.upper < seq.fm_start);
+    let remaining = &ranges[first..];
+    let end = seq.fm_start + seq.length;
+    let count = remaining.partition_point(|range| range.lower < end);
+    &remaining[..count]
 }
 
 fn write_string<W: Write + ?Sized>(out: &mut W, value: &str) -> std::io::Result<()> {
@@ -1476,6 +1483,71 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fm_database_roundtrips_blocks_with_only_empty_sequences() {
+        let options = FmBuildOptions {
+            alphabet: Some(AlphabetType::Dna),
+            ..FmBuildOptions::default()
+        };
+        for (fasta, residues, block_count) in [
+            (&b">first\n>second\n>third\n"[..], 0, 1),
+            (&b">first\nACGT\n>second\n>third\n"[..], 4, 2),
+        ] {
+            let mut prepared = PreparedFmDatabase::new(fasta, &options).unwrap();
+            // Exercise a full block followed by a block of only empty records
+            // without allocating a megabase of fixture data.
+            (prepared.seq_data, prepared.blocks) =
+                build_readblock_like_records(&prepared.seq_data, 4, 1);
+            assert_eq!(prepared.block_count(), block_count);
+            let mut native = Vec::new();
+            prepared.write_native(&mut native).unwrap();
+            let mut container = Vec::new();
+            prepared.write_container(&mut container).unwrap();
+            for bytes in [native, container] {
+                let db = crate::FmDatabase::from_bytes(&bytes).unwrap();
+                assert_eq!(db.sequence_count(), 3);
+                assert_eq!(db.residues(), residues);
+            }
+        }
+    }
+
+    #[test]
+    fn fm_database_counts_original_targets_and_residues_across_blocks() {
+        let fasta = b">first\nACGTACGTACGTACGTACGTACGTA\n>second\nTTGACCGGAATC\n";
+        let mut prepared = PreparedFmDatabase::new(fasta, &FmBuildOptions::default()).unwrap();
+        // Force several blocks and repeated leading context in a tiny fixture.
+        (prepared.seq_data, prepared.blocks) =
+            build_readblock_like_records(&prepared.seq_data, 10, 3);
+        assert!(prepared.seq_data.len() > 2);
+        assert!(
+            prepared
+                .seq_data
+                .iter()
+                .map(|seq| seq.length)
+                .sum::<usize>()
+                > 37
+        );
+
+        let mut native = Vec::new();
+        prepared.write_native(&mut native).unwrap();
+        let mut container = Vec::new();
+        prepared.write_container(&mut container).unwrap();
+        prepared.blocks.reverse();
+        let mut reordered = Vec::new();
+        prepared.write_native(&mut reordered).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target.fm");
+        for bytes in [native, container, reordered] {
+            std::fs::write(&path, &bytes).unwrap();
+            let mapped = crate::FmDatabase::open(&path).unwrap();
+            let memory = crate::FmDatabase::from_bytes(&bytes).unwrap();
+            for db in [mapped, memory] {
+                assert_eq!(db.sequence_count(), 2);
+                assert_eq!(db.residues(), 37);
+            }
+        }
+    }
+
+    #[test]
     fn readblock_records_retain_overlap_without_stalling() {
         // A single 25-base sequence with block_size=10 and overlap=3, windowed
         // exactly as C `esl_sqio_ReadBlock()` would: each block reads up to 10
@@ -1504,6 +1576,44 @@ mod tests {
         let err = reject_embedded_nul("sequence name", "bad\0name").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("embedded NUL"));
+
+        let mut prepared = PreparedFmDatabase::new(
+            b">sequence\nACGTACGTACGTACGTACGTACGT\n",
+            &FmBuildOptions::default(),
+        )
+        .unwrap();
+        prepared.seq_data[0].name.push('\0');
+        let mut output = Vec::new();
+        let err = prepared.write_native(&mut output).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn native_stream_propagates_writer_errors_without_retrying() {
+        #[derive(Default)]
+        struct BrokenWriter(usize);
+
+        impl Write for BrokenWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                self.0 += 1;
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                panic!("unexpected downstream flush")
+            }
+        }
+
+        let prepared = PreparedFmDatabase::new(
+            b">sequence\nACGTACGTACGTACGTACGTACGT\n",
+            &FmBuildOptions::default(),
+        )
+        .unwrap();
+        let mut output = BrokenWriter::default();
+        let err = prepared.write_native(&mut output).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+        assert_eq!(output.0, 1);
     }
 
     #[test]
@@ -1738,6 +1848,40 @@ mod tests {
             vec![
                 AmbiguityRange { lower: 8, upper: 9 },
                 AmbiguityRange { lower: 1, upper: 3 },
+            ]
+        );
+    }
+
+    #[test]
+    fn fm_ambiguity_offsets_preserve_empty_windows_and_earlier_clear_blocks() {
+        let input = [
+            test_seq(0, 0, 4, 0),
+            test_seq(1, 5, 0, 0),
+            test_seq(2, 6, 6, 0),
+            test_seq(3, 13, 0, 0),
+        ];
+        let (seqs, mut blocks) = build_readblock_like_records(&input, 4, 1);
+        let ambig_ranges = [AmbiguityRange {
+            lower: 9,
+            upper: 10,
+        }];
+        assign_ambiguities_to_blocks(&seqs, &ambig_ranges, &mut blocks);
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|block| (block.ambig_offset, block.ambig_count))
+                .collect::<Vec<_>>(),
+            [(0, 0), (0, 1), (1, 1)]
+        );
+        assert_eq!(
+            compact_ambiguity_ranges(
+                &seqs,
+                &c_block_compact_sequence_starts(&seqs, &blocks),
+                &ambig_ranges,
+            ),
+            [
+                AmbiguityRange { lower: 3, upper: 3 },
+                AmbiguityRange { lower: 0, upper: 1 },
             ]
         );
     }

@@ -31,18 +31,14 @@ use crate::msa::{Msa, StockholmCutoffs};
 use crate::profile::{self, Profile, P7_UNILOCAL};
 use crate::sequence::Sequence;
 use crate::trace::State;
-#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 use crate::{
     dp::generic_backward::g_backward_unchecked,
-    dp::generic_decoding::g_decoding_unchecked,
+    dp::generic_decoding::g_decoding_in_place,
     dp::generic_fwdback::g_forward_unchecked,
     dp::generic_optacc::{g_oa_trace_unchecked, g_optimal_accuracy_unchecked},
 };
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::{
-    simd::oprofile::{OProfile, P7O_C, P7O_J, P7O_LOOP, P7O_N},
-    simd::probmx::{p_decoding_to_gmx, ProbMx},
-};
+use crate::{simd::oprofile::OProfile, simd::probmx::ProbMx};
 
 /// Settings for [`align_sequences`]; `Default` equals the `hmmalign`
 /// defaults.
@@ -104,14 +100,15 @@ struct AlignmentRow {
     name: String,
     acc: Option<String>,
     desc: Option<String>,
-    aseq: String,
-    ppline: Option<String>,
+    aseq: Vec<u8>,
+    ppline: Option<Vec<u8>>,
 }
 
 struct TextMsa {
     rows: Vec<AlignmentRow>,
-    rfline: String,
-    pp_cons: String,
+    rfline: Vec<u8>,
+    pp_cons: Vec<u8>,
+    mm: Option<Vec<u8>>,
 }
 
 /// Align every input sequence to `hmm` (Forward/Backward + posterior decoding +
@@ -156,9 +153,7 @@ fn align_traces_optimized(
     let mut om = OProfile::convert_unchecked(&gm);
     let mut fwd = ProbMx::new_full(hmm.m, 0)?;
     let mut bck = ProbMx::new_full(hmm.m, 0)?;
-    let mut pp = ProbMx::new_full(hmm.m, 0)?;
-    let mut oa = ProbMx::new_full(hmm.m, 0)?;
-    let mut pp_gmx = Gmx::new(hmm.m, 0);
+    let mut generic_dp = None;
 
     let mut out = Vec::with_capacity(sequences.len());
     for sq in sequences {
@@ -169,25 +164,30 @@ fn align_traces_optimized(
         om.reconfig_length(sq.n as i32);
         fwd.resize_full(hmm.m, sq.n)?;
         bck.resize_full(hmm.m, sq.n)?;
-        pp.resize_full(hmm.m, sq.n)?;
-        oa.resize_full(hmm.m, sq.n)?;
-        pp_gmx.grow_to(hmm.m, sq.n);
-
         let fwd_sc =
             unsafe { crate::simd::fwd_filter::forward_parser_pmx(&sq.dsq, sq.n, &om, &mut fwd) };
-        unsafe {
-            crate::simd::bck_filter::backward_parser_pmx(&sq.dsq, sq.n, &om, fwd_sc, &mut bck);
-            crate::simd::optacc::posterior_decoding_pmx(&fwd, &bck, &om, &mut pp);
-            crate::simd::optacc::optimal_accuracy_pmx(&om, &pp, &mut oa);
+        let decoded = unsafe {
+            let bck_sc =
+                crate::simd::bck_filter::backward_parser_pmx(&sq.dsq, sq.n, &om, fwd_sc, &mut bck);
+            fwd_sc.is_finite()
+                && bck_sc.is_finite()
+                && crate::simd::optacc::posterior_decoding_in_place(&fwd, &mut bck, &om)
+        };
+        if !decoded {
+            // In unilocal mode two strong regions can overflow probability-space
+            // decoding. C tracealign recomputes this sequence in log space.
+            let dp = generic_dp.get_or_insert_with(|| std::array::from_fn(|_| Gmx::new(hmm.m, 0)));
+            out.push(align_trace_generic(sq, &mut gm, dp)?);
+            continue;
         }
-        let tr = unsafe { crate::simd::optacc::oa_trace_pmx(&om, &pp, &oa) };
-        let njc_loop = [
-            om.xf[P7O_N][P7O_LOOP],
-            om.xf[P7O_J][P7O_LOOP],
-            om.xf[P7O_C][P7O_LOOP],
-        ];
-        p_decoding_to_gmx(&fwd, &bck, hmm.m, njc_loop, &mut pp_gmx);
-        let pp_z = trace_posteriors(&tr, &pp_gmx);
+        let mut tr = unsafe {
+            crate::simd::optacc::optimal_accuracy_pmx(&om, &bck, &mut fwd);
+            crate::simd::optacc::oa_trace_pmx(&om, &bck, &fwd)
+        };
+        let pp_z = tr
+            .pp
+            .take()
+            .ok_or_else(|| HmmerError::Internal("SIMD alignment trace has no posteriors".into()))?;
         out.push((tr, pp_z));
     }
     Ok(out)
@@ -205,10 +205,7 @@ fn align_traces_generic(
     // which calls p7_ProfileConfig once and p7_ReconfigLength per target.
     let mut gm = Profile::new(hmm.m, abc);
     profile::profile_config(hmm, bg, &mut gm, 100, P7_UNILOCAL)?;
-    let mut fwd = Gmx::new(hmm.m, 0);
-    let mut bck = Gmx::new(hmm.m, 0);
-    let mut pp = Gmx::new(hmm.m, 0);
-    let mut oa = Gmx::new(hmm.m, 0);
+    let mut dp = std::array::from_fn(|_| Gmx::new(hmm.m, 0));
 
     let mut out = Vec::with_capacity(sequences.len());
     for sq in sequences {
@@ -216,21 +213,32 @@ fn align_traces_generic(
             out.push(empty_sequence_trace());
             continue;
         }
-        profile::reconfig_length(&mut gm, sq.n as i32);
-        fwd.grow_to(hmm.m, sq.n);
-        bck.grow_to(hmm.m, sq.n);
-        pp.grow_to(hmm.m, sq.n);
-        oa.grow_to(hmm.m, sq.n);
-
-        g_forward_unchecked(&sq.dsq, sq.n, &gm, &mut fwd);
-        g_backward_unchecked(&sq.dsq, sq.n, &gm, &mut bck);
-        g_decoding_unchecked(&gm, &fwd, &bck, &mut pp);
-        g_optimal_accuracy_unchecked(&gm, &pp, &mut oa);
-        let tr = g_oa_trace_unchecked(&gm, &pp, &oa)?;
-        let pp_z = trace_posteriors(&tr, &pp);
-        out.push((tr, pp_z));
+        out.push(align_trace_generic(sq, &mut gm, &mut dp)?);
     }
     Ok(out)
+}
+
+fn align_trace_generic(
+    sq: &Sequence,
+    gm: &mut Profile,
+    dp: &mut [Gmx; 2],
+) -> HmmerResult<AlignedTrace> {
+    profile::reconfig_length(gm, sq.n as i32);
+    for matrix in dp.iter_mut() {
+        matrix.grow_to(gm.m, sq.n);
+    }
+
+    let [fwd, bck] = dp;
+    g_forward_unchecked(&sq.dsq, sq.n, gm, fwd);
+    g_backward_unchecked(&sq.dsq, sq.n, gm, bck);
+    g_decoding_in_place(gm, fwd, bck);
+    g_optimal_accuracy_unchecked(gm, bck, fwd);
+    let mut tr = g_oa_trace_unchecked(gm, bck, fwd)?;
+    let pp_z = tr
+        .pp
+        .take()
+        .ok_or_else(|| HmmerError::Internal("generic alignment trace has no posteriors".into()))?;
+    Ok((tr, pp_z))
 }
 
 /// C: none (Rust-only)
@@ -248,22 +256,6 @@ fn empty_sequence_trace() -> AlignedTrace {
     (tr, pp_z)
 }
 
-/// Extract the per-residue posterior probability at each trace position, while
-/// the posterior matrix is still alive, so the O(M*L) matrix can be dropped.
-fn trace_posteriors(tr: &crate::trace::Trace, pp: &Gmx) -> Vec<f32> {
-    let mut v = vec![0.0_f32; tr.n];
-    for (z, value) in v.iter_mut().enumerate().take(tr.n) {
-        *value = match tr.st[z] {
-            State::M => pp.mmx(tr.i[z], tr.k[z]),
-            State::I => pp.imx(tr.i[z], tr.k[z]),
-            State::N => pp.xmx(tr.i[z], crate::dp::gmx::P7G_N),
-            State::C => pp.xmx(tr.i[z], crate::dp::gmx::P7G_C),
-            _ => 0.0,
-        };
-    }
-    v
-}
-
 fn build_text_msa(
     hmm: &crate::hmm::Hmm,
     abc: &Alphabet,
@@ -273,13 +265,23 @@ fn build_text_msa(
 ) -> HmmerResult<TextMsa> {
     let traces = align_traces(hmm, abc, bg, sequences)?;
 
-    let (inscount, matuse, matmap, alen) = map_new_msa(hmm.m, &traces, trim)?;
+    let (inscount, matuse, matmap, alen) =
+        map_new_msa(hmm.m, traces.iter().map(|(trace, _)| trace), trim)?;
     let mut rows = Vec::with_capacity(sequences.len());
     let mut pp_cons_sum = vec![0.0_f32; alen];
     let mut pp_cons_n = vec![0usize; alen];
 
     for (sq, (tr, pp_z)) in sequences.iter().zip(traces.iter()) {
-        let (aseq, ppline) = make_text_row(abc, sq, tr, pp_z, &matuse, &matmap, alen, trim);
+        let (mut aseq, mut ppline) = make_text_row(abc, sq, tr, pp_z, &matuse, &matmap, alen, trim);
+        rejustify_insertions_text(
+            abc,
+            &mut aseq,
+            &mut ppline,
+            &inscount,
+            &matmap,
+            &matuse,
+            hmm.m,
+        );
         for z in 0..tr.n {
             if tr.st[z] == State::M {
                 let apos = matmap[tr.k[z]] - 1;
@@ -296,20 +298,6 @@ fn build_text_msa(
         });
     }
 
-    for row in &mut rows {
-        if let Some(ppline) = &mut row.ppline {
-            rejustify_insertions_text(
-                abc,
-                &mut row.aseq,
-                ppline,
-                &inscount,
-                &matmap,
-                &matuse,
-                hmm.m,
-            );
-        }
-    }
-
     let mut rfline = vec![b'.'; alen];
     for k in 1..=hmm.m {
         if matuse[k] {
@@ -317,19 +305,20 @@ fn build_text_msa(
         }
     }
 
-    let mut pp_cons = String::with_capacity(alen);
+    let mut pp_cons = Vec::with_capacity(alen);
     for apos in 0..alen {
         if pp_cons_n[apos] > 0 {
-            pp_cons.push(pp_to_char(pp_cons_sum[apos] / pp_cons_n[apos] as f32));
+            pp_cons.push(pp_to_byte(pp_cons_sum[apos] / pp_cons_n[apos] as f32));
         } else {
-            pp_cons.push('.');
+            pp_cons.push(b'.');
         }
     }
 
     Ok(TextMsa {
         rows,
-        rfline: ascii_text(rfline),
+        rfline,
         pp_cons,
+        mm: alignment_model_mask(hmm, &matuse, &matmap, alen),
     })
 }
 
@@ -371,17 +360,16 @@ fn build_text_msa_with_mapali(
     let mapped_pairs = faux_from_mapped_msa(mapped, map, abc, hmm.m);
     let traces = align_traces(hmm, abc, bg, sequences)?;
 
-    let mut all_traces = Vec::with_capacity(mapped_pairs.len() + traces.len());
-    all_traces.extend(mapped_pairs.iter().map(|(_, tr)| (tr.clone(), Vec::new())));
-    all_traces.extend(traces.iter().cloned());
-
-    let (inscount, matuse, matmap, alen) = map_new_msa(hmm.m, &all_traces, trim)?;
+    let all_traces = mapped_pairs
+        .iter()
+        .map(|(_, trace)| trace)
+        .chain(traces.iter().map(|(trace, _)| trace));
+    let (inscount, matuse, matmap, alen) = map_new_msa(hmm.m, all_traces, trim)?;
 
     let mut rows = Vec::with_capacity(mapped.nseq + sequences.len());
-    for (idx, (sq, tr)) in mapped_pairs.iter().enumerate() {
-        let dummy_pp = vec![0.0_f32; tr.n];
+    for (sq, tr) in mapped_pairs {
         let (mut aseq, mut ppline) =
-            make_text_row(abc, sq, tr, &dummy_pp, &matuse, &matmap, alen, trim);
+            make_text_row(abc, &sq, &tr, &[], &matuse, &matmap, alen, trim);
         rejustify_insertions_text(
             abc,
             &mut aseq,
@@ -392,9 +380,9 @@ fn build_text_msa_with_mapali(
             hmm.m,
         );
         rows.push(AlignmentRow {
-            name: mapped.sqname[idx].clone(),
-            acc: (!mapped.sqacc[idx].is_empty()).then(|| mapped.sqacc[idx].clone()),
-            desc: (!mapped.sqdesc[idx].is_empty()).then(|| mapped.sqdesc[idx].clone()),
+            name: sq.name,
+            acc: (!sq.acc.is_empty()).then_some(sq.acc),
+            desc: (!sq.desc.is_empty()).then_some(sq.desc),
             aseq,
             ppline: None,
         });
@@ -435,24 +423,21 @@ fn build_text_msa_with_mapali(
             rfline[matmap[k] - 1] = b'x';
         }
     }
-    let mut pp_cons = String::with_capacity(alen);
+    let mut pp_cons = Vec::with_capacity(alen);
     for apos in 0..alen {
         if pp_cons_n[apos] > 0 {
-            pp_cons.push(pp_to_char(pp_cons_sum[apos] / pp_cons_n[apos] as f32));
+            pp_cons.push(pp_to_byte(pp_cons_sum[apos] / pp_cons_n[apos] as f32));
         } else {
-            pp_cons.push('.');
+            pp_cons.push(b'.');
         }
     }
 
-    let mut msa = TextMsa {
+    Ok(TextMsa {
         rows,
-        rfline: ascii_text(rfline),
+        rfline,
         pp_cons,
-    };
-    if trim {
-        trim_terminal_residueless_columns(&mut msa);
-    }
-    Ok(msa)
+        mm: alignment_model_mask(hmm, &matuse, &matmap, alen),
+    })
 }
 
 /// C: none (Rust-only)
@@ -546,43 +531,43 @@ fn faux_from_mapped_msa(
         .collect()
 }
 
-fn trim_terminal_residueless_columns(msa: &mut TextMsa) {
-    let alen = msa.rfline.len();
-    let first = (0..alen).find(|&apos| {
-        msa.rows
-            .iter()
-            .any(|row| row.aseq.as_bytes()[apos].is_ascii_alphabetic())
-    });
-    let Some(first) = first else {
-        return;
-    };
-    let last = (0..alen)
-        .rfind(|&apos| {
-            msa.rows
-                .iter()
-                .any(|row| row.aseq.as_bytes()[apos].is_ascii_alphabetic())
-        })
-        .unwrap_or(first);
-    if first == 0 && last + 1 == alen {
-        return;
-    }
+fn alignment_model_mask(
+    hmm: &Hmm,
+    matuse: &[bool],
+    matmap: &[usize],
+    alen: usize,
+) -> Option<Vec<u8>> {
+    let columns = (1..=hmm.m).map(|k| matuse[k].then(|| matmap[k] - 1));
+    project_model_mask(hmm, alen, columns)
+}
 
-    for row in &mut msa.rows {
-        row.aseq = row.aseq[first..=last].to_string();
-        if let Some(ppline) = row.ppline.as_mut() {
-            *ppline = ppline[first..=last].to_string();
+/// C: tracealign.c annotate_mm. The terminal match column keeps the
+/// default dot, just as in Easel's Stockholm output from HMMER.
+pub(crate) fn project_model_mask(
+    hmm: &Hmm,
+    alen: usize,
+    columns: impl IntoIterator<Item = Option<usize>>,
+) -> Option<Vec<u8>> {
+    let mask = hmm.mm.as_ref()?;
+    let mut annotation = vec![b'.'; alen];
+    for (column, &value) in columns
+        .into_iter()
+        .take(hmm.m.saturating_sub(1))
+        .zip(mask.iter().skip(1))
+    {
+        if let Some(column) = column {
+            annotation[column] = value;
         }
     }
-    msa.rfline = msa.rfline[first..=last].to_string();
-    msa.pp_cons = msa.pp_cons[first..=last].to_string();
+    Some(annotation)
 }
 
 /// Build the merged-MSA coordinate system (insert widths, matuse flags, matmap,
 /// total `alen`) from a set of traces. Mirrors Easel's `esl_msa_MapNew` /
 /// HMMER's `p7_tracealign_Seqs()` map-construction step.
-fn map_new_msa(
+fn map_new_msa<'a>(
     m: usize,
-    traces: &[AlignedTrace],
+    traces: impl IntoIterator<Item = &'a crate::trace::Trace>,
     trim: bool,
 ) -> HmmerResult<(Vec<usize>, Vec<bool>, Vec<usize>, usize)> {
     let mut inscount = vec![0usize; m + 1];
@@ -590,7 +575,7 @@ fn map_new_msa(
     matuse[0] = false;
     let mut insnum = vec![0usize; m + 1];
 
-    for (tr, _) in traces {
+    for tr in traces {
         insnum.fill(0);
         for z in 1..tr.n {
             match tr.st[z] {
@@ -644,7 +629,7 @@ fn make_text_row(
     matmap: &[usize],
     alen: usize,
     trim: bool,
-) -> (String, String) {
+) -> (Vec<u8>, Vec<u8>) {
     let mut aseq = vec![b'.'; alen];
     let mut ppline = vec![b'.'; alen];
     for k in 1..matuse.len() {
@@ -659,7 +644,9 @@ fn make_text_row(
             State::M => {
                 let idx = matmap[tr.k[z]] - 1;
                 aseq[idx] = (abc.sym[sq.dsq[tr.i[z]] as usize] as char).to_ascii_uppercase() as u8;
-                ppline[idx] = pp_to_char(pp_z[z].min(1.0)) as u8;
+                if let Some(&pp) = pp_z.get(z) {
+                    ppline[idx] = pp_to_byte(pp.min(1.0));
+                }
                 apos = matmap[tr.k[z]];
             }
             State::D => {
@@ -669,10 +656,13 @@ fn make_text_row(
                 apos = matmap[tr.k[z]];
             }
             State::I => {
-                if apos < alen {
+                let node = tr.k[z];
+                if apos < alen && (!trim || (node != 0 && node != matmap.len() - 1)) {
                     aseq[apos] =
                         (abc.sym[sq.dsq[tr.i[z]] as usize] as char).to_ascii_lowercase() as u8;
-                    ppline[apos] = pp_to_char(pp_z[z].min(1.0)) as u8;
+                    if let Some(&pp) = pp_z.get(z) {
+                        ppline[apos] = pp_to_byte(pp.min(1.0));
+                    }
                     apos += 1;
                 }
             }
@@ -680,18 +670,30 @@ fn make_text_row(
                 if !trim && tr.i[z] > 0 && apos < alen {
                     aseq[apos] =
                         (abc.sym[sq.dsq[tr.i[z]] as usize] as char).to_ascii_lowercase() as u8;
-                    ppline[apos] = pp_to_char(pp_z[z].min(1.0)) as u8;
+                    if let Some(&pp) = pp_z.get(z) {
+                        ppline[apos] = pp_to_byte(pp.min(1.0));
+                    }
                     apos += 1;
                 }
             }
             State::E => {
                 apos = matmap[matmap.len() - 1];
             }
+            State::X if z > 0 && tr.st[z - 1] == State::B => {
+                // In a mapped fragment the next state identifies the first
+                // match or insert region. M and D will overwrite their own
+                // match column when it is present in the fragment.
+                apos = matmap[tr.k[z + 1]];
+                aseq[..apos].fill(b'~');
+            }
+            State::X if tr.st.get(z + 1) == Some(&State::E) => {
+                aseq[apos..].fill(b'~');
+            }
             _ => {}
         }
     }
 
-    (ascii_text(aseq), ascii_text(ppline))
+    (aseq, ppline)
 }
 
 /// Right-justify the second half of each insert region in `aseq`/`ppline` so
@@ -699,8 +701,8 @@ fn make_text_row(
 /// `rejustify_inserts_text` behavior.
 fn rejustify_insertions_text(
     abc: &Alphabet,
-    aseq: &mut String,
-    ppline: &mut String,
+    aseq: &mut [u8],
+    ppline: &mut [u8],
     inserts: &[usize],
     matmap: &[usize],
     matuse: &[bool],
@@ -711,9 +713,6 @@ fn rejustify_insertions_text(
     let is_text_gap = |c: u8| abc.is_gap(abc.digitize_symbol(c));
     let is_text_residue = |c: u8| abc.is_residue(abc.digitize_symbol(c));
 
-    let mut aseq_bytes = aseq.as_bytes().to_vec();
-    let mut pp_bytes = ppline.as_bytes().to_vec();
-
     for k in 0..m {
         if inserts[k] <= 1 {
             continue;
@@ -722,7 +721,7 @@ fn rejustify_insertions_text(
         let start = matmap[k];
         let end = matmap[k + 1] - usize::from(matuse[k + 1]);
         let mut nins = (start..end)
-            .filter(|&apos| is_text_residue(aseq_bytes[apos]))
+            .filter(|&apos| is_text_residue(aseq[apos]))
             .count();
         if k == 0 {
             nins = 0;
@@ -734,61 +733,52 @@ fn rejustify_insertions_text(
         let mut opos = end as isize - 1;
         let mut npos = end as isize - 1;
         while opos >= floor {
-            if is_text_gap(aseq_bytes[opos as usize]) {
+            if is_text_gap(aseq[opos as usize]) {
                 opos -= 1;
                 continue;
             }
-            aseq_bytes[npos as usize] = aseq_bytes[opos as usize];
-            pp_bytes[npos as usize] = pp_bytes[opos as usize];
+            aseq[npos as usize] = aseq[opos as usize];
+            ppline[npos as usize] = ppline[opos as usize];
             opos -= 1;
             npos -= 1;
         }
         while npos >= floor {
-            aseq_bytes[npos as usize] = b'.';
-            pp_bytes[npos as usize] = b'.';
+            aseq[npos as usize] = b'.';
+            ppline[npos as usize] = b'.';
             npos -= 1;
         }
     }
-
-    *aseq = ascii_text(aseq_bytes);
-    *ppline = ascii_text(pp_bytes);
 }
 
 /// Convert a posterior probability in [0,1] to its single-character bin
 /// (`0`-`9`, `*`, or `.`) used in Stockholm PP annotation lines.
-fn pp_to_char(pp: f32) -> char {
+fn pp_to_byte(pp: f32) -> u8 {
     let p = pp.clamp(0.0, 1.0);
     if p >= 0.95 {
-        '*'
+        b'*'
     } else if p >= 0.85 {
-        '9'
+        b'9'
     } else if p >= 0.75 {
-        '8'
+        b'8'
     } else if p >= 0.65 {
-        '7'
+        b'7'
     } else if p >= 0.55 {
-        '6'
+        b'6'
     } else if p >= 0.45 {
-        '5'
+        b'5'
     } else if p >= 0.35 {
-        '4'
+        b'4'
     } else if p >= 0.25 {
-        '3'
+        b'3'
     } else if p >= 0.15 {
-        '2'
+        b'2'
     } else if p >= 0.05 {
-        '1'
+        b'1'
     } else if p > 0.0 {
-        '0'
+        b'0'
     } else {
-        '.'
+        b'.'
     }
-}
-
-/// C: none (Rust-only). Alignment text is ASCII; keep the fast UTF-8 check
-/// (no panic: anything else is converted lossily).
-fn ascii_text(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 impl TextMsa {
@@ -810,19 +800,19 @@ impl TextMsa {
             pp: Vec::with_capacity(nseq),
             nseq,
             alen,
-            rf: Some(self.rfline.into_bytes()),
-            mm: None,
+            rf: Some(self.rfline),
+            mm: self.mm,
             ss_cons: None,
             sa_cons: None,
-            pp_cons: Some(self.pp_cons.into_bytes()),
+            pp_cons: Some(self.pp_cons),
             cutoffs: StockholmCutoffs::default(),
         };
         for row in self.rows {
             msa.sqname.push(row.name);
             msa.sqacc.push(row.acc.unwrap_or_default());
             msa.sqdesc.push(row.desc.unwrap_or_default());
-            msa.aseq.push(row.aseq.into_bytes());
-            msa.pp.push(row.ppline.map(String::into_bytes));
+            msa.aseq.push(row.aseq);
+            msa.pp.push(row.ppline);
         }
         msa
     }

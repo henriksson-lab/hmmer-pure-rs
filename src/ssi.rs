@@ -4,7 +4,7 @@
 //! Easel SSI v3 files compatible with C HMMER's `hmmfetch --index`.
 
 use std::collections::HashMap;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::errors::{HmmerError, HmmerResult};
@@ -80,7 +80,10 @@ impl Index {
     /// or accessions. Offsets refer to the file as read; rebuilding is required
     /// if its contents change.
     pub fn build_from_hmm_file(path: &Path) -> HmmerResult<Self> {
-        let records = scan_hmm_records(path)?;
+        Self::from_records(scan_hmm_records(path, false)?)
+    }
+
+    fn from_records(records: Vec<HmmRecord>) -> HmmerResult<Self> {
         let mut name_to_offset = HashMap::new();
         let mut acc_to_offset = HashMap::new();
         let mut primary_keys = Vec::with_capacity(records.len());
@@ -154,17 +157,41 @@ struct HmmRecord {
     offset: u64,
 }
 
-fn scan_hmm_records(path: &Path) -> HmmerResult<Vec<HmmRecord>> {
+fn scan_hmm_records(path: &Path, strict_database: bool) -> HmmerResult<Vec<HmmRecord>> {
+    let mut records = Vec::new();
+    let mut alphabet = None;
+    let mut add = |hmm: crate::hmm::Hmm, offset| {
+        if strict_database {
+            if alphabet.is_some_and(|expected| hmm.abc_type != expected) {
+                return Err(HmmerError::Alphabet(
+                    "HMM file contains different alphabets".into(),
+                ));
+            }
+            alphabet = Some(hmm.abc_type);
+        }
+        records.push(HmmRecord {
+            name: hmm.name,
+            acc: hmm.acc,
+            offset,
+        });
+        Ok(())
+    };
     if hmmfile_binary::looks_like_binary_hmm_file(path)? {
-        return scan_binary_hmm_records(path);
+        scan_binary_hmm_records(path, strict_database, &mut add)?;
+    } else if strict_database {
+        hmmfile::scan_ascii_hmm_offsets(path, &mut add)?;
+    } else {
+        scan_ascii_hmm_records(path, &mut add)?;
     }
-    scan_ascii_hmm_records(path)
+    Ok(records)
 }
 
-fn scan_ascii_hmm_records(path: &Path) -> HmmerResult<Vec<HmmRecord>> {
+fn scan_ascii_hmm_records(
+    path: &Path,
+    add: &mut impl FnMut(crate::hmm::Hmm, u64) -> HmmerResult<()>,
+) -> HmmerResult<()> {
     let file = std::fs::File::open(path).map_err(HmmerError::Io)?;
     let mut reader = BufReader::new(file);
-    let mut records = Vec::new();
     let mut record_offset: Option<u64> = None;
     let mut record_text = String::new();
 
@@ -177,7 +204,9 @@ fn scan_ascii_hmm_records(path: &Path) -> HmmerResult<Vec<HmmRecord>> {
         };
 
         let trimmed = line.trim();
-        if trimmed.starts_with("HMMER3/") {
+        if trimmed.starts_with("HMMER3/")
+            || trimmed.split_ascii_whitespace().next() == Some(hmmfile::HMMER2_ASCII_MAGIC)
+        {
             if record_offset.is_some() {
                 return Err(HmmerError::Format(
                     "Missing // terminator before next HMM record".to_string(),
@@ -189,8 +218,11 @@ fn scan_ascii_hmm_records(path: &Path) -> HmmerResult<Vec<HmmRecord>> {
         if record_offset.is_some() {
             record_text.push_str(&line);
         }
-        if trimmed == "//" {
-            finish_ascii_record(&mut records, record_offset.take(), &record_text)?;
+        if hmmfile::is_ascii_record_end(trimmed) {
+            if let Some(offset) = record_offset.take() {
+                let hmm = parse_indexed_ascii_record(offset, &record_text)?;
+                add(hmm, offset)?;
+            }
             record_text.clear();
         }
     }
@@ -200,39 +232,39 @@ fn scan_ascii_hmm_records(path: &Path) -> HmmerResult<Vec<HmmRecord>> {
             "Missing // terminator at end of HMM file".to_string(),
         ));
     }
-    Ok(records)
+    Ok(())
 }
 
-fn scan_binary_hmm_records(path: &Path) -> HmmerResult<Vec<HmmRecord>> {
+fn scan_binary_hmm_records(
+    path: &Path,
+    strict_database: bool,
+    add: &mut impl FnMut(crate::hmm::Hmm, u64) -> HmmerResult<()>,
+) -> HmmerResult<()> {
     let file = std::fs::File::open(path).map_err(HmmerError::Io)?;
     let mut reader = BufReader::new(file);
-    let mut records = Vec::new();
+    let mut expected = None;
 
     loop {
         let offset = reader.stream_position().map_err(HmmerError::Io)?;
-        let Some(hmm) = hmmfile_binary::read_binary_hmm(&mut reader)? else {
+        let Some((hmm, magic)) = hmmfile_binary::read_binary_hmm_with_magic(&mut reader)? else {
             break;
         };
-        records.push(HmmRecord {
-            name: hmm.name,
-            acc: hmm.acc,
-            offset,
-        });
+        if strict_database {
+            if expected.is_some_and(|expected| expected != magic) {
+                return Err(HmmerError::Format(
+                    "Binary HMM file contains mixed format versions".into(),
+                ));
+            }
+            expected = Some(magic);
+        }
+        add(hmm, offset)?;
     }
 
-    Ok(records)
+    Ok(())
 }
 
-fn finish_ascii_record(
-    records: &mut Vec<HmmRecord>,
-    record_offset: Option<u64>,
-    record_text: &str,
-) -> HmmerResult<()> {
-    let Some(offset) = record_offset else {
-        return Ok(());
-    };
-    let mut hmms =
-        hmmfile::read_hmms(BufReader::new(Cursor::new(record_text.as_bytes().to_vec())))?;
+fn parse_indexed_ascii_record(offset: u64, record_text: &str) -> HmmerResult<crate::hmm::Hmm> {
+    let mut hmms = hmmfile::read_hmms(BufReader::new(record_text.as_bytes()))?;
     if hmms.len() != 1 {
         return Err(HmmerError::Format(format!(
             "Expected one HMM record at offset {offset}, found {}",
@@ -240,15 +272,12 @@ fn finish_ascii_record(
         )));
     }
     let hmm = hmms.remove(0);
-    let name = hmm.name;
-    if name.is_empty() {
+    if hmm.name.is_empty() {
         return Err(HmmerError::Format(
             "Every HMM must have a name to be indexed".to_string(),
         ));
     }
-    let acc = hmm.acc;
-    records.push(HmmRecord { name, acc, offset });
-    Ok(())
+    Ok(hmm)
 }
 
 /// Write a C/Easel-compatible SSI v3 sidecar for an ASCII or binary HMM file.
@@ -260,7 +289,18 @@ fn finish_ascii_record(
 /// Returns an error if that sidecar already exists, input records cannot be
 /// indexed, or output fails. The original HMM file is read without modification.
 pub fn write_hmm_ssi(hmm_path: &Path) -> HmmerResult<(PathBuf, usize, usize)> {
-    let index = Index::build_from_hmm_file(hmm_path)?;
+    write_hmm_ssi_impl(hmm_path, false)
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn write_hmm_ssi_for_cli(hmm_path: &Path) -> HmmerResult<(PathBuf, usize, usize)> {
+    write_hmm_ssi_impl(hmm_path, true)
+}
+
+fn write_hmm_ssi_impl(
+    hmm_path: &Path,
+    strict_database: bool,
+) -> HmmerResult<(PathBuf, usize, usize)> {
     let ssi_path = path_with_appended_suffix(hmm_path, ".ssi");
     if ssi_path.exists() {
         return Err(HmmerError::Format(format!(
@@ -272,21 +312,26 @@ pub fn write_hmm_ssi(hmm_path: &Path) -> HmmerResult<(PathBuf, usize, usize)> {
     // C `hmmfetch --index` passes the full filename to esl_newssi_AddFile (which
     // sizes flen from strlen(path)+1) but stores only the basename via
     // esl_FileTail. Mirror that: size from the full path, store the basename.
-    let stored_path = path_file_name(hmm_path);
-    write_hmm_ssi_records_with_stored_path(
+    let mut index = Index::from_records(scan_hmm_records(hmm_path, strict_database)?)?;
+    if strict_database && index.is_empty() {
+        return Err(HmmerError::Format("No HMM records found".into()));
+    }
+    index.secondary_keys.retain(|entry| !entry.key.is_empty());
+    let mut out = std::io::BufWriter::new(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&ssi_path)?,
+    );
+    let (names, accessions) = write_hmm_ssi_tables(
+        &mut out,
         hmm_path,
-        &stored_path,
-        &ssi_path,
-        index.primary_keys.iter().map(|p| {
-            let acc = index
-                .secondary_keys
-                .iter()
-                .find(|s| s.primary_key == p.key)
-                .map(|s| s.key.clone());
-            (p.key.clone(), acc, p.offset)
-        }),
-        false,
-    )
+        &path_file_name(hmm_path),
+        index.primary_keys,
+        index.secondary_keys,
+    )?;
+    out.flush()?;
+    Ok((ssi_path, names, accessions))
 }
 
 /// Load `<hmm_path>.ssi`, returning `Ok(None)` when the sidecar is absent.
@@ -300,15 +345,20 @@ pub fn read_hmm_ssi(hmm_path: &Path) -> HmmerResult<Option<OnDiskIndex>> {
         return Ok(None);
     }
     let on_disk = read_ssi_path(&ssi_path)?;
-    if on_disk.indexed_path.file_name() != hmm_path.file_name() {
+    check_indexed_path(&ssi_path, &on_disk.indexed_path, hmm_path)?;
+    Ok(Some(on_disk))
+}
+
+fn check_indexed_path(ssi_path: &Path, indexed_path: &Path, hmm_path: &Path) -> HmmerResult<()> {
+    if indexed_path.file_name() != hmm_path.file_name() {
         return Err(HmmerError::Format(format!(
             "SSI index {} was built for {} not {}",
             ssi_path.display(),
-            on_disk.indexed_path.display(),
+            indexed_path.display(),
             hmm_path.display()
         )));
     }
-    Ok(Some(on_disk))
+    Ok(())
 }
 
 /// Read an Easel SSI v3 file from the explicit sidecar path `ssi_path`.
@@ -318,28 +368,263 @@ pub fn read_hmm_ssi(hmm_path: &Path) -> HmmerResult<Option<OnDiskIndex>> {
 /// The indexed HMM file itself is not opened or checked.
 pub fn read_ssi_path(ssi_path: &Path) -> HmmerResult<OnDiskIndex> {
     let mut file = std::fs::File::open(ssi_path).map_err(HmmerError::Io)?;
+    let SsiHeader {
+        indexed_path,
+        offsz,
+        nprimary,
+        nsecondary,
+        plen,
+        slen,
+        poffset,
+        soffset,
+    } = read_ssi_header(ssi_path, &mut file)?;
+
+    let mut file = BufReader::new(file);
+    let mut primary_offsets = HashMap::new();
+    file.seek(SeekFrom::Start(poffset))
+        .map_err(HmmerError::Io)?;
+    for _ in 0..nprimary {
+        let key = read_fixed_string(&mut file, plen)?;
+        if key.is_empty() {
+            return Err(HmmerError::Format(format!(
+                "SSI index {} contains empty primary key",
+                ssi_path.display()
+            )));
+        }
+        let offset = read_primary_offset(&mut file, offsz, ssi_path, &key, false)?;
+        if primary_offsets.insert(key.clone(), offset).is_some() {
+            return Err(HmmerError::Format(format!(
+                "SSI index {} contains duplicate primary key {key}",
+                ssi_path.display()
+            )));
+        }
+    }
+
+    let mut secondary_to_primary = HashMap::new();
+    file.seek(SeekFrom::Start(soffset))
+        .map_err(HmmerError::Io)?;
+    for _ in 0..nsecondary {
+        let key = read_fixed_string(&mut file, slen)?;
+        let primary = read_fixed_string(&mut file, plen)?;
+        if key.is_empty() || primary.is_empty() {
+            return Err(HmmerError::Format(format!(
+                "SSI index {} contains empty secondary key",
+                ssi_path.display()
+            )));
+        }
+        if !primary_offsets.contains_key(&primary) {
+            return Err(HmmerError::Format(format!(
+                "SSI index {} secondary key {key} references missing primary {primary}",
+                ssi_path.display()
+            )));
+        }
+        if secondary_to_primary.insert(key.clone(), primary).is_some() {
+            return Err(HmmerError::Format(format!(
+                "SSI index {} contains duplicate secondary key {key}",
+                ssi_path.display()
+            )));
+        }
+    }
+
+    Ok(OnDiskIndex {
+        indexed_path,
+        primary_offsets,
+        secondary_to_primary,
+    })
+}
+
+fn read_primary_offset(
+    file: &mut impl Read,
+    offsz: u32,
+    ssi_path: &Path,
+    key: &str,
+    sequence_records: bool,
+) -> HmmerResult<u64> {
+    let file_idx = read_u16(file)?;
+    let offset = read_offset(file, offsz)?;
+    let data_offset = read_offset(file, offsz)?;
+    let record_len = read_i64(file)?;
+    let valid_metadata = if sequence_records {
+        record_len >= 0 && (data_offset == 0 || data_offset >= offset)
+    } else {
+        data_offset == 0 && record_len == 0
+    };
+    if file_idx != 0 || !valid_metadata {
+        return Err(HmmerError::Format(format!(
+            "SSI index {} contains unsupported primary record for {key}",
+            ssi_path.display()
+        )));
+    }
+    Ok(offset)
+}
+
+/// A reusable reader for the sorted on-disk SSI key tables.
+#[cfg(feature = "cli")]
+pub(crate) struct SparseIndex<'a> {
+    path: &'a Path,
+    file: BufReader<std::fs::File>,
+    header: SsiHeader,
+    sequence_records: bool,
+    key_buffer: Vec<u8>,
+}
+
+#[cfg(feature = "cli")]
+impl<'a> SparseIndex<'a> {
+    pub(crate) fn open(path: &'a Path, expected_path: Option<&Path>) -> HmmerResult<Self> {
+        Self::open_impl(path, expected_path, false)
+    }
+
+    /// A sequence index can carry subsequence offsets and lengths in
+    /// addition to the whole-record offsets used by lookup. Easel uses
+    /// those offsets in the open sequence file regardless of its basename.
+    pub(crate) fn open_sequence(path: &'a Path) -> HmmerResult<Self> {
+        Self::open_impl(path, None, true)
+    }
+
+    fn open_impl(
+        path: &'a Path,
+        expected_path: Option<&Path>,
+        sequence_records: bool,
+    ) -> HmmerResult<Self> {
+        let mut file = std::fs::File::open(path)?;
+        let header = read_ssi_header(path, &mut file)?;
+        if let Some(expected_path) = expected_path {
+            check_indexed_path(path, &header.indexed_path, expected_path)?;
+        }
+        let key_buffer = vec![0; header.plen.max(header.slen)];
+        Ok(Self {
+            path,
+            file: BufReader::new(file),
+            header,
+            sequence_records,
+            key_buffer,
+        })
+    }
+
+    /// C: esl_ssi_FindName. Only read the records visited by binary search.
+    pub(crate) fn lookup(&mut self, key: &str) -> HmmerResult<Option<u64>> {
+        let header = &self.header;
+        let primary = SsiTable {
+            start: header.poffset,
+            count: header.nprimary,
+            key_len: header.plen,
+            stride: header.plen + 2 + 2 * header.offsz as usize + 8,
+        };
+        if primary.find(&mut self.file, key, &mut self.key_buffer)? {
+            return self.read_offset(key).map(Some);
+        }
+        let secondary = SsiTable {
+            start: header.soffset,
+            count: header.nsecondary,
+            key_len: header.slen,
+            stride: header.slen + header.plen,
+        };
+        if !secondary.find(&mut self.file, key, &mut self.key_buffer)? {
+            return Ok(None);
+        }
+        let primary_key = read_fixed_string(&mut self.file, header.plen)?;
+        if !primary.find(&mut self.file, &primary_key, &mut self.key_buffer)? {
+            return Err(HmmerError::Format(format!(
+                "SSI index {} secondary key {key} references missing primary {primary_key}",
+                self.path.display(),
+            )));
+        }
+        self.read_offset(&primary_key).map(Some)
+    }
+
+    fn read_offset(&mut self, key: &str) -> HmmerResult<u64> {
+        read_primary_offset(
+            &mut self.file,
+            self.header.offsz,
+            self.path,
+            key,
+            self.sequence_records,
+        )
+    }
+}
+
+#[cfg(feature = "cli")]
+struct SsiTable {
+    start: u64,
+    count: u64,
+    key_len: usize,
+    stride: usize,
+}
+
+#[cfg(feature = "cli")]
+impl SsiTable {
+    /// Leave the cursor immediately after the matching key.
+    fn find(
+        &self,
+        file: &mut (impl Read + Seek),
+        key: &str,
+        buffer: &mut [u8],
+    ) -> HmmerResult<bool> {
+        let buffer = &mut buffer[..self.key_len];
+        let mut lo = 0;
+        let mut hi = self.count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            // read_ssi_header has already validated each table's extent.
+            file.seek(SeekFrom::Start(self.start + mid * self.stride as u64))?;
+            file.read_exact(buffer)?;
+            let end = validate_fixed_string_padding(buffer)?;
+            let current = String::from_utf8_lossy(&buffer[..end]);
+            if current.is_empty() {
+                return Err(HmmerError::Format("SSI index contains an empty key".into()));
+            }
+            match current.as_ref().cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(true),
+            }
+        }
+        Ok(false)
+    }
+}
+
+struct SsiHeader {
+    indexed_path: PathBuf,
+    offsz: u32,
+    nprimary: u64,
+    nsecondary: u64,
+    plen: usize,
+    slen: usize,
+    poffset: u64,
+    soffset: u64,
+}
+
+/// Open the index as Easel does for sequential HMM consumers, without
+/// allocating or reading its key tables.
+#[cfg(feature = "cli")]
+pub(crate) fn check_ssi_header(path: &Path) -> HmmerResult<()> {
+    let mut file = std::fs::File::open(path)?;
+    read_ssi_header(path, &mut file).map(drop)
+}
+
+fn read_ssi_header(ssi_path: &Path, file: &mut std::fs::File) -> HmmerResult<SsiHeader> {
     let file_len = file.metadata().map_err(HmmerError::Io)?.len();
-    let magic = read_u32(&mut file)?;
+    let magic = read_u32(file)?;
     if magic != SSI_V30_MAGIC {
         return Err(HmmerError::Format(format!(
             "Bad SSI magic in {}: {magic:#x}",
             ssi_path.display()
         )));
     }
-    let _flags = read_u32(&mut file)?;
-    let offsz = read_u32(&mut file)?;
-    let nfiles = read_u16(&mut file)?;
-    let nprimary = read_u64(&mut file)?;
-    let nsecondary = read_u64(&mut file)?;
-    let flen = read_u32(&mut file)? as usize;
-    let plen = read_u32(&mut file)? as usize;
-    let slen = read_u32(&mut file)? as usize;
-    let frecsize = read_u32(&mut file)? as usize;
-    let precsize = read_u32(&mut file)? as usize;
-    let srecsize = read_u32(&mut file)? as usize;
-    let foffset = read_offset(&mut file, offsz)?;
-    let poffset = read_offset(&mut file, offsz)?;
-    let soffset = read_offset(&mut file, offsz)?;
+    let _flags = read_u32(file)?;
+    let offsz = read_u32(file)?;
+    let nfiles = read_u16(file)?;
+    let nprimary = read_u64(file)?;
+    let nsecondary = read_u64(file)?;
+    let flen = read_u32(file)? as usize;
+    let plen = read_u32(file)? as usize;
+    let slen = read_u32(file)? as usize;
+    let frecsize = read_u32(file)? as usize;
+    let precsize = read_u32(file)? as usize;
+    let srecsize = read_u32(file)? as usize;
+    let foffset = read_offset(file, offsz)?;
+    let poffset = read_offset(file, offsz)?;
+    let soffset = read_offset(file, offsz)?;
 
     if (offsz != SSI_OFFSZ && offsz != SSI_OFFSZ_32) || nfiles != 1 {
         return Err(HmmerError::Format(format!(
@@ -405,68 +690,18 @@ pub fn read_ssi_path(ssi_path: &Path) -> HmmerResult<OnDiskIndex> {
 
     file.seek(SeekFrom::Start(foffset))
         .map_err(HmmerError::Io)?;
-    let indexed_path = read_fixed_path(&mut file, flen)?;
-    skip_exact(&mut file, 4 * std::mem::size_of::<u32>())?;
+    let indexed_path = read_fixed_path(file, flen)?;
+    skip_exact(file, 4 * std::mem::size_of::<u32>())?;
 
-    let mut primary_offsets = HashMap::new();
-    file.seek(SeekFrom::Start(poffset))
-        .map_err(HmmerError::Io)?;
-    for _ in 0..nprimary {
-        let key = read_fixed_string(&mut file, plen)?;
-        if key.is_empty() {
-            return Err(HmmerError::Format(format!(
-                "SSI index {} contains empty primary key",
-                ssi_path.display()
-            )));
-        }
-        let file_idx = read_u16(&mut file)?;
-        let offset = read_offset(&mut file, offsz)?;
-        let data_offset = read_offset(&mut file, offsz)?;
-        let record_len = read_i64(&mut file)?;
-        if file_idx != 0 || data_offset != 0 || record_len != 0 {
-            return Err(HmmerError::Format(format!(
-                "SSI index {} contains unsupported primary record for {key}",
-                ssi_path.display()
-            )));
-        }
-        if primary_offsets.insert(key.clone(), offset).is_some() {
-            return Err(HmmerError::Format(format!(
-                "SSI index {} contains duplicate primary key {key}",
-                ssi_path.display()
-            )));
-        }
-    }
-
-    let mut secondary_to_primary = HashMap::new();
-    file.seek(SeekFrom::Start(soffset))
-        .map_err(HmmerError::Io)?;
-    for _ in 0..nsecondary {
-        let key = read_fixed_string(&mut file, slen)?;
-        let primary = read_fixed_string(&mut file, plen)?;
-        if key.is_empty() || primary.is_empty() {
-            return Err(HmmerError::Format(format!(
-                "SSI index {} contains empty secondary key",
-                ssi_path.display()
-            )));
-        }
-        if !primary_offsets.contains_key(&primary) {
-            return Err(HmmerError::Format(format!(
-                "SSI index {} secondary key {key} references missing primary {primary}",
-                ssi_path.display()
-            )));
-        }
-        if secondary_to_primary.insert(key.clone(), primary).is_some() {
-            return Err(HmmerError::Format(format!(
-                "SSI index {} contains duplicate secondary key {key}",
-                ssi_path.display()
-            )));
-        }
-    }
-
-    Ok(OnDiskIndex {
+    Ok(SsiHeader {
         indexed_path,
-        primary_offsets,
-        secondary_to_primary,
+        offsz,
+        nprimary,
+        nsecondary,
+        plen,
+        slen,
+        poffset,
+        soffset,
     })
 }
 
@@ -586,6 +821,16 @@ where
         }
     }
 
+    write_hmm_ssi_tables(out, indexed_path, stored_path, primary, secondary)
+}
+
+fn write_hmm_ssi_tables<W: Write>(
+    out: &mut W,
+    indexed_path: &Path,
+    stored_path: &Path,
+    mut primary: Vec<PrimaryKey>,
+    mut secondary: Vec<SecondaryKey>,
+) -> HmmerResult<(usize, usize)> {
     primary.sort_by(|a, b| a.key.as_bytes().cmp(b.key.as_bytes()));
     secondary.sort_by(|a, b| a.key.as_bytes().cmp(b.key.as_bytes()));
 
@@ -1000,6 +1245,51 @@ mod tests {
         assert_eq!(on_disk.indexed_path, PathBuf::from(stored_path));
         assert_eq!(on_disk.lookup(primary), Some(1234));
         assert_eq!(on_disk.lookup(secondary), Some(1234));
+
+        #[cfg(feature = "cli")]
+        {
+            let mut reader = SparseIndex::open(&ssi_path, Some(Path::new(stored_path))).unwrap();
+            for key in [primary, secondary] {
+                assert_eq!(reader.lookup(key).unwrap(), Some(1234));
+            }
+            assert_eq!(reader.lookup("missing").unwrap(), None);
+        }
+    }
+
+    #[cfg(feature = "cli")]
+    #[test]
+    fn sparse_sequence_lookup_accepts_subsequence_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let targets = dir.path().join("targets.fa");
+        let ssi_path = dir.path().join("targets.fa.ssi");
+        std::fs::write(&targets, ">target\nACDE\n").unwrap();
+        write_hmm_ssi_records(
+            &targets,
+            &ssi_path,
+            [("target".into(), Some("alias".into()), 0)],
+            false,
+        )
+        .unwrap();
+
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&ssi_path)
+            .unwrap();
+        let header = read_ssi_header(&ssi_path, &mut file).unwrap();
+        let metadata = header.poffset + header.plen as u64 + 2 + u64::from(header.offsz);
+        file.seek(SeekFrom::Start(metadata)).unwrap();
+        write_u64(&mut file, 8).unwrap();
+        write_i64(&mut file, 4).unwrap();
+        drop(file);
+
+        let mut reader = SparseIndex::open_sequence(&ssi_path).unwrap();
+        assert_eq!(reader.lookup("target").unwrap(), Some(0));
+        assert_eq!(reader.lookup("alias").unwrap(), Some(0));
+        assert_eq!(reader.lookup("missing").unwrap(), None);
+        let mut hmm_reader = SparseIndex::open(&ssi_path, Some(&targets)).unwrap();
+        assert!(hmm_reader.lookup("target").is_err());
+        assert!(read_ssi_path(&ssi_path).is_err());
     }
 
     #[test]

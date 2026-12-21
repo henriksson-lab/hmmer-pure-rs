@@ -524,15 +524,7 @@ pub fn blosum_weights(msa: &Msa, abc: &Alphabet, max_id: f64) -> Vec<f64> {
     if nseq <= 1 {
         return vec![1.0; nseq];
     }
-    let ax = digitize_aligned(msa, abc);
-    let mut dsu = DisjointSet::new(nseq);
-    for i in 0..nseq {
-        for j in i + 1..nseq {
-            if pair_identity(abc, &ax[i], &ax[j]) >= max_id {
-                dsu.union(i, j);
-            }
-        }
-    }
+    let mut dsu = cluster_sequences(msa, abc, max_id);
 
     let mut cluster_id = vec![usize::MAX; nseq];
     let mut cluster_sizes = Vec::<usize>::new();
@@ -562,27 +554,30 @@ pub fn blosum_weights(msa: &Msa, abc: &Alphabet, max_id: f64) -> Vec<f64> {
 /// `abc` must match the MSA alphabet. Pairwise identity counts identical
 /// residue-code matches relative to the shorter sequence's residue count.
 pub fn single_linkage_cluster_count(msa: &Msa, abc: &Alphabet, max_id: f64) -> usize {
-    let nseq = msa.nseq;
-    if nseq <= 1 {
-        return nseq;
+    if msa.nseq <= 1 {
+        return msa.nseq;
     }
-    let ax = digitize_aligned(msa, abc);
-    let mut dsu = DisjointSet::new(nseq);
-    for i in 0..nseq {
-        for j in i + 1..nseq {
-            if pair_identity(abc, &ax[i], &ax[j]) >= max_id {
-                dsu.union(i, j);
+    cluster_sequences(msa, abc, max_id).nclusters
+}
+
+fn cluster_sequences(msa: &Msa, abc: &Alphabet, max_id: f64) -> DisjointSet {
+    let alignment = AlignmentIdentity::new(msa, abc);
+    let mut dsu = DisjointSet::new(msa.nseq);
+    for i in 0..msa.nseq {
+        let mut left_root = dsu.find(i);
+        for j in i + 1..msa.nseq {
+            let right_root = dsu.find(j);
+            // Pairs already in the same component cannot change the
+            // single-linkage clustering.
+            if left_root != right_root && alignment.between(i, j) >= max_id {
+                left_root = dsu.union_roots(left_root, right_root);
+                if dsu.nclusters == 1 {
+                    return dsu;
+                }
             }
         }
     }
-
-    let mut nclusters = 0usize;
-    for seq in 0..nseq {
-        if dsu.find(seq) == seq {
-            nclusters += 1;
-        }
-    }
-    nclusters
+    dsu
 }
 
 /// Gerstein/Sonnhammer/Chothia tree weights, using UPGMA over fractional
@@ -595,13 +590,12 @@ pub fn gsc_weights(msa: &Msa, abc: &Alphabet) -> Vec<f64> {
     if nseq <= 1 {
         return vec![1.0; nseq];
     }
-    let ax = digitize_aligned(msa, abc);
-    let mut distances = vec![vec![0.0_f64; nseq]; nseq];
+    let alignment = AlignmentIdentity::new(msa, abc);
+    let mut distances = PairDistances::new(nseq);
     for i in 0..nseq {
         for j in i + 1..nseq {
-            let distance = 1.0 - pair_identity(abc, &ax[i], &ax[j]);
-            distances[i][j] = distance;
-            distances[j][i] = distance;
+            let distance = 1.0 - alignment.between(i, j);
+            distances.set(i, j, distance);
         }
     }
 
@@ -652,31 +646,45 @@ pub fn gsc_weights(msa: &Msa, abc: &Alphabet) -> Vec<f64> {
     weights
 }
 
-fn pair_identity(abc: &Alphabet, ax1: &[u8], ax2: &[u8]) -> f64 {
-    let mut nid = 0usize;
-    let mut len1 = 0usize;
-    let mut len2 = 0usize;
-    let mut pos = 1usize;
-    while pos < ax1.len()
-        && pos < ax2.len()
-        && ax1[pos] != crate::alphabet::DSQ_SENTINEL
-        && ax2[pos] != crate::alphabet::DSQ_SENTINEL
-    {
-        if abc.is_residue(ax1[pos]) {
-            len1 += 1;
+struct AlignmentIdentity {
+    rows: Vec<Vec<u8>>,
+    residue_counts: Vec<usize>,
+}
+
+impl AlignmentIdentity {
+    fn new(msa: &Msa, abc: &Alphabet) -> Self {
+        let mut rows = digitize_aligned(msa, abc);
+        let residue_counts = rows
+            .iter_mut()
+            .map(|row| {
+                let mut count = 0;
+                for code in row {
+                    if abc.is_residue(*code) {
+                        count += 1;
+                    } else {
+                        *code = crate::alphabet::DSQ_SENTINEL;
+                    }
+                }
+                count
+            })
+            .collect();
+        Self {
+            rows,
+            residue_counts,
         }
-        if abc.is_residue(ax2[pos]) {
-            len2 += 1;
-        }
-        if abc.is_residue(ax1[pos]) && abc.is_residue(ax2[pos]) && ax1[pos] == ax2[pos] {
-            nid += 1;
-        }
-        pos += 1;
     }
-    let denom = len1.min(len2);
-    if denom == 0 {
-        0.0
-    } else {
+
+    fn between(&self, a: usize, b: usize) -> f64 {
+        let denom = self.residue_counts[a].min(self.residue_counts[b]);
+        if denom == 0 {
+            return 0.0;
+        }
+        let nid = self.rows[a]
+            .iter()
+            .zip(&self.rows[b])
+            .fold(0usize, |count, (&x, &y)| {
+                count + usize::from(x == y && x != crate::alphabet::DSQ_SENTINEL)
+            });
         nid as f64 / denom as f64
     }
 }
@@ -685,6 +693,7 @@ fn pair_identity(abc: &Alphabet, ax1: &[u8], ax2: &[u8]) -> f64 {
 struct DisjointSet {
     parent: Vec<usize>,
     rank: Vec<u8>,
+    nclusters: usize,
 }
 
 impl DisjointSet {
@@ -692,6 +701,7 @@ impl DisjointSet {
         Self {
             parent: (0..n).collect(),
             rank: vec![0; n],
+            nclusters: n,
         }
     }
 
@@ -702,19 +712,17 @@ impl DisjointSet {
         self.parent[x]
     }
 
-    fn union(&mut self, a: usize, b: usize) {
-        let mut root_a = self.find(a);
-        let mut root_b = self.find(b);
-        if root_a == root_b {
-            return;
-        }
+    fn union_roots(&mut self, mut root_a: usize, mut root_b: usize) -> usize {
+        debug_assert_ne!(root_a, root_b);
         if self.rank[root_a] < self.rank[root_b] {
             std::mem::swap(&mut root_a, &mut root_b);
         }
         self.parent[root_b] = root_a;
+        self.nclusters -= 1;
         if self.rank[root_a] == self.rank[root_b] {
             self.rank[root_a] += 1;
         }
+        root_a
     }
 }
 
@@ -725,8 +733,55 @@ struct UpgmaTree {
     rd: Vec<f64>,
 }
 
-fn upgma_tree(mut distances: Vec<Vec<f64>>) -> UpgmaTree {
-    let ntaxa = distances.len();
+/// Store one copy of each symmetric distance, in the same row/column order
+/// Easel uses to choose the first minimum. The diagonal is never examined.
+struct PairDistances {
+    offsets: Vec<usize>,
+    values: Vec<f64>,
+}
+
+impl PairDistances {
+    fn new(n: usize) -> Self {
+        let mut offsets = Vec::with_capacity(n);
+        let mut len = 0;
+        for i in 0..n {
+            offsets.push(len);
+            len += n - i - 1;
+        }
+        Self {
+            offsets,
+            values: vec![0.0; len],
+        }
+    }
+
+    fn index(&self, a: usize, b: usize) -> usize {
+        debug_assert_ne!(a, b);
+        let (row, col) = (a.min(b), a.max(b));
+        self.offsets[row] + col - row - 1
+    }
+
+    fn get(&self, a: usize, b: usize) -> f64 {
+        self.values[self.index(a, b)]
+    }
+
+    fn set(&mut self, a: usize, b: usize, value: f64) {
+        let index = self.index(a, b);
+        self.values[index] = value;
+    }
+
+    fn swap_indices(&mut self, a: usize, b: usize, n_active: usize) {
+        for other in 0..n_active {
+            if other != a && other != b {
+                let i = self.index(a, other);
+                let j = self.index(b, other);
+                self.values.swap(i, j);
+            }
+        }
+    }
+}
+
+fn upgma_tree(mut distances: PairDistances) -> UpgmaTree {
+    let ntaxa = distances.offsets.len();
     let mut idx: Vec<i32> = (0..ntaxa).map(|i| -(i as i32)).collect();
     let mut nin = vec![1usize; ntaxa];
     let mut height = vec![0.0_f64; ntaxa - 1];
@@ -740,13 +795,15 @@ fn upgma_tree(mut distances: Vec<Vec<f64>>) -> UpgmaTree {
     for n_active in (2..=ntaxa).rev() {
         let mut best_i = 0usize;
         let mut best_j = 1usize;
-        let mut min_distance = distances[0][1];
-        for (row, row_vals) in distances.iter().enumerate().take(n_active) {
-            for (col, &distance) in row_vals.iter().enumerate().take(n_active).skip(row + 1) {
+        let mut min_distance = distances.get(0, 1);
+        for row in 0..n_active - 1 {
+            let start = distances.offsets[row];
+            let active_row = &distances.values[start..start + n_active - row - 1];
+            for (offset, &distance) in active_row.iter().enumerate() {
                 if distance < min_distance {
                     min_distance = distance;
                     best_i = row;
-                    best_j = col;
+                    best_j = row + 1 + offset;
                 }
             }
         }
@@ -765,38 +822,29 @@ fn upgma_tree(mut distances: Vec<Vec<f64>>) -> UpgmaTree {
         }
 
         if best_j != n_active - 1 {
-            swap_distance_index(&mut distances, best_j, n_active - 1, n_active);
+            distances.swap_indices(best_j, n_active - 1, n_active);
             idx.swap(best_j, n_active - 1);
             nin.swap(best_j, n_active - 1);
         }
         if best_i != n_active - 2 {
-            swap_distance_index(&mut distances, best_i, n_active - 2, n_active);
+            distances.swap_indices(best_i, n_active - 2, n_active);
             idx.swap(best_i, n_active - 2);
             nin.swap(best_i, n_active - 2);
         }
 
         let i = n_active - 2;
         let j = n_active - 1;
-        let mut col = 0usize;
-        while col < n_active {
-            distances[i][col] = (nin[i] as f64 * distances[i][col]
-                + nin[j] as f64 * distances[j][col])
+        for col in 0..i {
+            let distance = (nin[i] as f64 * distances.get(i, col)
+                + nin[j] as f64 * distances.get(j, col))
                 / (nin[i] + nin[j]) as f64;
-            distances[col][i] = distances[i][col];
-            col += 1;
+            distances.set(i, col, distance);
         }
         nin[i] += nin[j];
         idx[i] = node as i32;
     }
 
     tree
-}
-
-fn swap_distance_index(distances: &mut [Vec<f64>], a: usize, b: usize, n_active: usize) {
-    for row in distances.iter_mut().take(n_active) {
-        row.swap(a, b);
-    }
-    distances.swap(a, b);
 }
 
 fn child_clade_size(child: i32, clade_size: &[usize]) -> usize {
@@ -907,16 +955,43 @@ pub fn model_mask_from_msa(
     hand_arch: bool,
     weighting_strategy: RelativeWeighting,
 ) -> Vec<u8> {
+    let weights = alignment_weights(msa, abc, hand_arch, weighting_strategy);
+    weighted_model_mask(
+        msa,
+        abc,
+        symfrac,
+        f64::from(fragthresh),
+        hand_arch,
+        &weights,
+    )
+}
+
+pub(crate) fn weighted_model_mask(
+    msa: &Msa,
+    abc: &Alphabet,
+    symfrac: f32,
+    fragthresh: f64,
+    hand_arch: bool,
+    weights: &[f64],
+) -> Vec<u8> {
     let mut ax = digitize_aligned(msa, abc);
-    let weights = match weighting_strategy {
+    mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
+    model_mask_from_digitized(msa, abc, &ax, weights, symfrac, hand_arch)
+}
+
+pub(crate) fn alignment_weights(
+    msa: &Msa,
+    abc: &Alphabet,
+    hand_arch: bool,
+    weighting_strategy: RelativeWeighting,
+) -> Vec<f64> {
+    match weighting_strategy {
         RelativeWeighting::PositionBased => pb_weights(msa, abc, !hand_arch),
         RelativeWeighting::Gsc => gsc_weights(msa, abc),
         RelativeWeighting::Blosum { identity_cutoff } => blosum_weights(msa, abc, identity_cutoff),
         RelativeWeighting::Given => given_weights(msa),
         RelativeWeighting::None => vec![1.0; msa.nseq],
-    };
-    mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
-    model_mask_from_digitized(msa, abc, &ax, &weights, symfrac, hand_arch)
+    }
 }
 
 /// Return aligned text rows with fragment flanks marked as missing (`~`),
@@ -926,7 +1001,7 @@ pub fn model_mask_from_msa(
 /// alignment width. The input MSA is unchanged and `abc` must match it.
 pub fn fragment_marked_msa_rows(msa: &Msa, abc: &Alphabet, fragthresh: f32) -> Vec<Vec<u8>> {
     let mut ax = digitize_aligned(msa, abc);
-    mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
+    mark_fragments_old(&mut ax, abc, msa.alen, f64::from(fragthresh));
     let missing = abc.missing_code();
     let mut rows = msa.aseq.clone();
     for (row, ax_row) in rows.iter_mut().zip(&ax) {
@@ -962,12 +1037,22 @@ pub fn tracealigned_post_msa_rows(
         )));
     }
     let mut ax = digitize_aligned(msa, abc);
-    mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
+    mark_fragments_old(&mut ax, abc, msa.alen, f64::from(fragthresh));
+    do_modelmask(&mut ax, abc, msa);
     let matassign: Vec<bool> = model_mask.iter().map(|&ch| ch == b'x').collect();
     let traces = faux_trace_from_msa(&ax, &matassign, abc);
     let model_len = matassign.iter().filter(|&&is_match| is_match).count();
-    let (inscount, matuse, matmap, alen) = tracealign_map_new_msa(model_len, &traces)?;
-    let mut rows = tracealign_make_text_rows(abc, &ax, &traces, &matuse, &matmap, model_len, alen);
+    post_msa_rows(abc, &ax, &traces, model_len)
+}
+
+fn post_msa_rows(
+    abc: &Alphabet,
+    ax: &[Vec<u8>],
+    traces: &[Trace],
+    model_len: usize,
+) -> HmmerResult<(Vec<u8>, Vec<Vec<u8>>)> {
+    let (inscount, matuse, matmap, alen) = tracealign_map_new_msa(model_len, traces)?;
+    let mut rows = tracealign_make_text_rows(abc, ax, traces, &matuse, &matmap, model_len, alen);
     tracealign_rejustify_insertions(abc, &mut rows, &inscount, &matmap, &matuse, model_len);
     let rf = tracealign_rf(model_len, alen, &matuse, &matmap);
     Ok((rf, rows))
@@ -1245,6 +1330,40 @@ pub fn build_hmm_from_msa_with_prior_and_max_insert(
     seed: u32,
     max_insert_len: Option<usize>,
 ) -> Result<Hmm, String> {
+    build_msa_model(
+        msa,
+        abc,
+        bg,
+        symfrac,
+        fragthresh,
+        hand_arch,
+        weighting_strategy,
+        effn_strategy,
+        prior_strategy,
+        calibration_config,
+        seed,
+        max_insert_len,
+        false,
+    )
+    .map(|(hmm, _)| hmm)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_msa_model(
+    msa: &Msa,
+    abc: &Alphabet,
+    bg: &Bg,
+    symfrac: f32,
+    fragthresh: f32,
+    hand_arch: bool,
+    weighting_strategy: RelativeWeighting,
+    effn_strategy: EffectiveSeqNumber,
+    prior_strategy: PriorStrategy,
+    calibration_config: CalibrationConfig,
+    seed: u32,
+    max_insert_len: Option<usize>,
+    save_processed: bool,
+) -> Result<(Hmm, Option<msa::FullStockholm>), String> {
     check_msa_shape(msa, abc).map_err(|e| e.to_string())?;
     if bg.f.len() != abc.k {
         return Err("background does not match the alphabet".to_string());
@@ -1256,14 +1375,8 @@ pub fn build_hmm_from_msa_with_prior_and_max_insert(
     // before architecture assignment and faux-trace counting, matching
     // esl_msa_MarkFragments_old() in the C builder flow.
     let mut ax = digitize_aligned(msa, abc);
-    let weights = match weighting_strategy {
-        RelativeWeighting::PositionBased => pb_weights(msa, abc, !hand_arch),
-        RelativeWeighting::Gsc => gsc_weights(msa, abc),
-        RelativeWeighting::Blosum { identity_cutoff } => blosum_weights(msa, abc, identity_cutoff),
-        RelativeWeighting::Given => given_weights(msa),
-        RelativeWeighting::None => vec![1.0; nseq],
-    };
-    mark_fragments_old(&mut ax, abc, msa.alen, fragthresh);
+    let weights = alignment_weights(msa, abc, hand_arch, weighting_strategy);
+    mark_fragments_old(&mut ax, abc, msa.alen, f64::from(fragthresh));
 
     let matassign: Vec<bool> =
         model_mask_from_digitized(msa, abc, &ax, &weights, symfrac, hand_arch)
@@ -1412,17 +1525,76 @@ pub fn build_hmm_from_msa_with_prior_and_max_insert(
     // Parameterize emission/transition counts with the selected prior strategy.
     crate::prior::apply_priors_with_strategy(&mut hmm, prior_strategy);
 
-    set_hmm_composition(&mut hmm);
-    set_hmm_consensus(&mut hmm, abc);
+    hmm.compo[hmm.abc_k..].fill(0.0);
+    crate::hmm::set_composition(&mut hmm);
+    crate::hmm::set_consensus(&mut hmm, abc, None);
 
     // E-value calibration by simulation (p7_builder.c:1010 -> p7_Calibrate).
     // A failed fit is fatal in C ("build failed: failed to determine fwd tau").
     crate::calibrate::calibrate_with_config(&mut hmm, abc, bg, seed, calibration_config)?;
+
+    // C p7_Builder replaces masked emissions after composition and calibration.
+    // Its loop excludes the terminal match state.
+    if let Some(mm) = &hmm.mm {
+        for (row, &mask) in hmm.mat[1..m].iter_mut().zip(&mm[1..m]) {
+            if mask == b'm' {
+                row.copy_from_slice(&bg.f);
+            }
+        }
+    }
+
     if abc.abc_type != AlphabetType::Amino {
         set_max_length_from_beta(&mut hmm, DEFAULT_WINDOW_BETA);
     }
 
-    Ok(hmm)
+    let processed = if save_processed {
+        let (rf, rows) = post_msa_rows(abc, &ax, &traces, m).map_err(|e| e.to_string())?;
+        Some(processed_stockholm(
+            msa,
+            rf,
+            rows,
+            weights,
+            weighting_strategy,
+        ))
+    } else {
+        None
+    };
+    Ok((hmm, processed))
+}
+
+pub(crate) fn processed_stockholm(
+    msa: &Msa,
+    rf: Vec<u8>,
+    rows: Vec<Vec<u8>>,
+    mut weights: Vec<f64>,
+    weighting: RelativeWeighting,
+) -> msa::FullStockholm {
+    let has_wgts = msa.weights.is_some()
+        || !matches!(
+            weighting,
+            RelativeWeighting::None | RelativeWeighting::Given
+        );
+    if !has_wgts {
+        weights.fill(-1.0);
+    }
+    let nseq = msa.nseq;
+    msa::FullStockholm {
+        name: (!msa.name.is_empty()).then(|| msa.name.clone()),
+        acc: msa.acc.clone(),
+        desc: msa.desc.clone(),
+        sqname: msa.sqname.clone(),
+        aseq: rows,
+        has_wgts,
+        wgt: weights,
+        sqacc: vec![None; nseq],
+        sqdesc: vec![None; nseq],
+        ss: vec![None; nseq],
+        sa: vec![None; nseq],
+        pp: vec![None; nseq],
+        alen: rf.len(),
+        rf: Some(rf),
+        ..Default::default()
+    }
 }
 
 /// Copy optional Stockholm GA, TC, and NC bit-score cutoffs into `hmm`.
@@ -1600,7 +1772,7 @@ fn model_mask_from_digitized(
     if hand_arch {
         if let Some(ref rf) = msa.rf {
             for col in 0..msa.alen.min(rf.len()) {
-                mask[col] = if rf[col] != b'.' && rf[col] != b'-' && rf[col] != b' ' {
+                mask[col] = if rf[col] != b' ' && !abc.is_gap(abc.digitize_symbol(rf[col])) {
                     b'x'
                 } else {
                     b'.'
@@ -1610,80 +1782,6 @@ fn model_mask_from_digitized(
     }
 
     mask
-}
-
-/// Compute the average residue composition implied by the HMM's match and
-/// insert emissions, weighted by per-node occupancy, and store in `hmm.compo`.
-/// Counterpart to C's `p7_hmm_SetComposition()`.
-fn set_hmm_composition(hmm: &mut Hmm) {
-    let mut mocc = vec![0.0_f32; hmm.m + 1];
-    let mut iocc = vec![0.0_f32; hmm.m + 1];
-
-    mocc[0] = 0.0;
-    if hmm.m >= 1 {
-        mocc[1] = hmm.t[0][MI] + hmm.t[0][MM];
-    }
-    for k in 2..=hmm.m {
-        mocc[k] = mocc[k - 1] * (hmm.t[k - 1][MM] + hmm.t[k - 1][MI])
-            + (1.0 - mocc[k - 1]) * hmm.t[k - 1][DM];
-    }
-
-    if hmm.t[0][IM] > 0.0 {
-        iocc[0] = hmm.t[0][MI] / hmm.t[0][IM];
-    }
-    for k in 1..=hmm.m {
-        if hmm.t[k][IM] > 0.0 {
-            iocc[k] = mocc[k] * hmm.t[k][MI] / hmm.t[k][IM];
-        }
-    }
-
-    hmm.compo.fill(0.0);
-    for x in 0..hmm.abc_k {
-        hmm.compo[x] += hmm.ins[0][x] * iocc[0];
-    }
-    for k in 1..=hmm.m {
-        for x in 0..hmm.abc_k {
-            hmm.compo[x] += hmm.mat[k][x] * mocc[k];
-            hmm.compo[x] += hmm.ins[k][x] * iocc[k];
-        }
-    }
-
-    let sum: f32 = hmm.compo[..hmm.abc_k].iter().sum();
-    if sum > 0.0 {
-        for x in 0..hmm.abc_k {
-            hmm.compo[x] /= sum;
-        }
-    }
-    hmm.flags |= P7H_COMPO;
-}
-
-/// Derive a consensus residue string from the most-probable match emission
-/// per node. Uppercase if its probability >= threshold (0.9 for nucleic,
-/// 0.5 for amino), otherwise lowercase. Counterpart to C's `p7_hmm_SetConsensus()`.
-fn set_hmm_consensus(hmm: &mut Hmm, abc: &Alphabet) {
-    let threshold = match hmm.abc_type {
-        crate::alphabet::AlphabetType::Dna | crate::alphabet::AlphabetType::Rna => 0.9,
-        _ => 0.5,
-    };
-    let mut cons = vec![b' '; hmm.m + 2];
-    for (node, cons_slot) in cons.iter_mut().enumerate().take(hmm.m + 1).skip(1) {
-        let mut best_x = 0usize;
-        let mut best_p = f32::NEG_INFINITY;
-        for x in 0..abc.k {
-            if hmm.mat[node][x] > best_p {
-                best_p = hmm.mat[node][x];
-                best_x = x;
-            }
-        }
-        let symbol = abc.sym[best_x];
-        *cons_slot = if best_p >= threshold {
-            symbol.to_ascii_uppercase()
-        } else {
-            symbol.to_ascii_lowercase()
-        };
-    }
-    hmm.consensus = Some(cons);
-    hmm.flags |= P7H_CONS;
 }
 
 /// Generate one faux traceback per MSA row consistent with the `matassign[]`
@@ -1725,7 +1823,7 @@ fn faux_trace_from_msa(ax: &[Vec<u8>], matassign: &[bool], abc: &Alphabet) -> Ve
 /// Mark short fragment sequences' leading/trailing gaps as missing-data
 /// symbols so they don't contribute spurious counts at flanking positions.
 /// Counterpart to Easel's `esl_msa_MarkFragments_old()`.
-fn mark_fragments_old(ax: &mut [Vec<u8>], abc: &Alphabet, alen: usize, fragthresh: f32) {
+fn mark_fragments_old(ax: &mut [Vec<u8>], abc: &Alphabet, alen: usize, fragthresh: f64) {
     let missing = abc.missing_code();
     for row in ax {
         let rlen = row
@@ -1734,7 +1832,7 @@ fn mark_fragments_old(ax: &mut [Vec<u8>], abc: &Alphabet, alen: usize, fragthres
             .take(alen)
             .filter(|&&sym| abc.is_residue(sym))
             .count();
-        if (rlen as f32) <= fragthresh * alen as f32 {
+        if (rlen as f64) <= fragthresh * alen as f64 {
             for sym in row.iter_mut().take(alen + 1).skip(1) {
                 if abc.is_residue(*sym) {
                     break;
@@ -1898,6 +1996,25 @@ fn count_trace(hmm: &mut Hmm, dsq: &[u8], wt: f32, tr: &Trace, abc: &Alphabet) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_excludes_nonresidues_and_clusters_transitively() {
+        let records = b"# STOCKHOLM 1.0\na AAX-\nb AA--\nc ACX~\nd CCC-\ne ----\n//\n";
+        let msa = crate::msa::read_stockholm_from_reader(std::io::BufReader::new(&records[..]))
+            .unwrap()
+            .remove(0);
+        let abc = Alphabet::amino();
+        let identity = AlignmentIdentity::new(&msa, &abc);
+        assert_eq!(identity.between(0, 1), 1.0);
+        assert_eq!(identity.between(0, 2), 2.0 / 3.0);
+        assert_eq!(identity.between(1, 2), 0.5);
+        assert_eq!(identity.between(0, 4), 0.0);
+        assert_eq!(single_linkage_cluster_count(&msa, &abc, 0.62), 3);
+        let weights = blosum_weights(&msa, &abc, 0.62);
+        assert_eq!(&weights[0..3], &[weights[0]; 3]);
+        assert!((weights[3] / weights[0] - 3.0).abs() < 1e-12);
+        assert_eq!(weights[3], weights[4]);
+    }
 
     #[test]
     fn copies_stockholm_cutoffs_to_hmm_flags() {

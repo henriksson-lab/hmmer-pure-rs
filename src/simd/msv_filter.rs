@@ -37,6 +37,7 @@ pub enum MsvResult {
 /// The optimized profile must retain the vector dimensions produced by its
 /// constructor/conversion, and every residue code must index a stored
 /// emission row. The sequence slice must contain all requested positions.
+#[cfg(any(test, feature = "tracehash"))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub unsafe fn p7_msv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> MsvResult {
     let q_count = nqb(om.m);
@@ -45,7 +46,7 @@ pub unsafe fn p7_msv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> MsvResult {
     // a definitive result (eslOK score or eslERANGE overflow) we return it
     // directly. Only when SSV returns eslENORESULT do we run the full MSV DP.
     // (msvfilter.c:102-104)
-    match super::ssv_filter::ssv_filter_q17(dsq, l, om) {
+    match super::ssv_filter::ssv_filter(dsq, l, om) {
         super::ssv_filter::SsvResult::Ok(sc) => return MsvResult::Ok(sc),
         super::ssv_filter::SsvResult::Overflow => return MsvResult::Overflow,
         super::ssv_filter::SsvResult::NoResult => {}
@@ -96,7 +97,7 @@ pub unsafe fn p7_msv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> MsvResult {
         // Test for overflow
         let tempv = _mm_adds_epu8(xev, biasv);
         let tempv = _mm_cmpeq_epi8(tempv, ceilingv);
-        let cmp = _mm_movemask_epi8(tempv);
+        let overflow = any_sign_bit(tempv);
 
         // Horizontal max across the xEv vector
         let mut tempv = _mm_shuffle_epi32::<{ shuffle_mask(2, 3, 0, 1) }>(xev);
@@ -110,7 +111,7 @@ pub unsafe fn p7_msv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> MsvResult {
         // Broadcast the max to all positions
         xev = _mm_shuffle_epi32::<{ shuffle_mask(0, 0, 0, 0) }>(xev);
 
-        if cmp != 0 {
+        if overflow {
             return MsvResult::Overflow;
         }
 
@@ -126,17 +127,12 @@ pub unsafe fn p7_msv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> MsvResult {
     // Extract final J value
     let xj = _mm_extract_epi16::<0>(xjv) as u16 as u8;
 
-    // Convert back to nats
-    let mut sc = (xj.wrapping_sub(om.tjb_b) as f32) - om.base_b as f32;
-    sc /= om.scale_b;
-    sc -= 3.0; // approximate L * log(L/(L+3)) for NN,CC,JJ
-
-    MsvResult::Ok(sc)
+    finish_msv(xj, om, l != 0)
 }
 
 /// Rust helper variant that reuses a caller-owned single DP row.
 ///
-/// Identical math to [`p7_msv_filter`] but skips the per-call allocation by reusing the
+/// Identical math to `p7_msv_filter` but skips the per-call allocation by reusing the
 /// caller's `dp` vector. Keep tracehash builds on `p7_msv_filter()` unless a trace proves
 /// this allocation change is harmless for exact instrumentation-sensitive comparisons.
 ///
@@ -146,7 +142,8 @@ pub unsafe fn p7_msv_filter(dsq: &[Dsq], l: usize, om: &OProfile) -> MsvResult {
 ///
 /// # Safety
 /// Requires the CPU support and valid sequence/profile layout documented
-/// for [`p7_msv_filter`].
+/// for `p7_msv_filter`.
+#[cfg(any(test, not(feature = "tracehash")))]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub unsafe fn p7_msv_filter_with_scratch_rust_helper(
     dsq: &[Dsq],
@@ -158,22 +155,13 @@ pub unsafe fn p7_msv_filter_with_scratch_rust_helper(
     // a definitive result (eslOK score or eslERANGE overflow) we return it
     // directly. Only when SSV returns eslENORESULT do we run the full MSV DP.
     // (msvfilter.c:102-104)
-    //
-    // LANDMINE (`git show 1edc05e:TODO.md`, "Known Bad Or Neutral Experiments"): many earlier
-    // attempts to add a general SSV pre-filter into this hot MSV path were
-    // REVERTED because carrying SSV code/`sbv` storage here perturbed downstream
-    // exact trace hashes (score_domain_null2, define_domains_summary, pipeline
-    // score probes) or were slower. `ssv_filter_q17` is the *accepted* narrow
-    // shortcut: it is restricted to the reference shape (Q=17, band widths 8/9),
-    // returns NoResult on any unsupported shape, and is tracehash-parity verified.
-    // Do NOT broaden this into a generic SSV port without re-verifying trace parity.
-    match super::ssv_filter::ssv_filter_q17(dsq, l, om) {
+    match super::ssv_filter::ssv_filter(dsq, l, om) {
         super::ssv_filter::SsvResult::Ok(sc) => return MsvResult::Ok(sc),
         super::ssv_filter::SsvResult::Overflow => return MsvResult::Overflow,
         super::ssv_filter::SsvResult::NoResult => {}
     }
 
-    p7_msv_filter_dp_only_rust_helper(dsq, l, om, dp)
+    msv_dp(dsq, l, om, dp, true)
 }
 
 /// Runs only the striped MSV dynamic-programming recurrence (C: the body of
@@ -192,13 +180,26 @@ pub unsafe fn p7_msv_filter_with_scratch_rust_helper(
 ///
 /// # Safety
 /// Requires the CPU support and valid sequence/profile layout documented
-/// for [`p7_msv_filter`].
+/// for `p7_msv_filter`.
+#[cfg(test)]
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub unsafe fn p7_msv_filter_dp_only_rust_helper(
     dsq: &[Dsq],
     l: usize,
     om: &OProfile,
     dp: &mut Vec<__m128i>,
+) -> MsvResult {
+    msv_dp(dsq, l, om, dp, false)
+}
+
+#[cfg(any(test, not(feature = "tracehash")))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+unsafe fn msv_dp(
+    dsq: &[Dsq],
+    l: usize,
+    om: &OProfile,
+    dp: &mut Vec<__m128i>,
+    use_ssv_floor: bool,
 ) -> MsvResult {
     let q_count = nqb(om.m);
     let zerov = _mm_setzero_si128();
@@ -250,7 +251,7 @@ pub unsafe fn p7_msv_filter_dp_only_rust_helper(
         // Test for overflow
         let tempv = _mm_adds_epu8(xev, biasv);
         let tempv = _mm_cmpeq_epi8(tempv, ceilingv);
-        let cmp = _mm_movemask_epi8(tempv);
+        let overflow = any_sign_bit(tempv);
 
         // Horizontal max across the xEv vector
         let mut tempv = _mm_shuffle_epi32::<{ shuffle_mask(2, 3, 0, 1) }>(xev);
@@ -264,7 +265,7 @@ pub unsafe fn p7_msv_filter_dp_only_rust_helper(
         // Broadcast the max to all positions
         xev = _mm_shuffle_epi32::<{ shuffle_mask(0, 0, 0, 0) }>(xev);
 
-        if cmp != 0 {
+        if overflow {
             return MsvResult::Overflow;
         }
 
@@ -280,8 +281,30 @@ pub unsafe fn p7_msv_filter_dp_only_rust_helper(
     // Extract final J value
     let xj = _mm_extract_epi16::<0>(xjv) as u16 as u8;
 
-    // Convert back to nats
-    let mut sc = (xj.wrapping_sub(om.tjb_b) as f32) - om.base_b as f32;
+    finish_msv(xj, om, use_ssv_floor && l != 0)
+}
+
+#[inline]
+fn finish_msv(xj: u8, om: &OProfile, use_ssv_floor: bool) -> MsvResult {
+    let mut xj = i32::from(xj);
+    if use_ssv_floor {
+        // C's SSV recurrence starts its maximum at the empty diagonal. When
+        // MSV finds nothing better and C's byte-range check permits SSV, C
+        // returns that baseline score instead of the lower nonempty score.
+        let entry = i32::from(om.tjb_b) + i32::from(om.tbm_b);
+        let exit = i32::from(om.tec_b);
+        let bias = i32::from(om.bias_b);
+        let xe = i32::from(om.base_b) - entry;
+        let empty_diagonal = xe - exit;
+        if xj < empty_diagonal && entry + exit + bias < 127 {
+            if xe >= 255 - bias {
+                return MsvResult::Overflow;
+            }
+            xj = empty_diagonal;
+        }
+    }
+
+    let mut sc = (xj - i32::from(om.tjb_b)) as f32 - om.base_b as f32;
     sc /= om.scale_b;
     sc -= 3.0; // approximate L * log(L/(L+3)) for NN,CC,JJ
 
@@ -297,6 +320,56 @@ mod tests {
     use crate::bg::Bg;
     use crate::profile::*;
     use std::path::Path;
+
+    #[test]
+    fn msv_subtracts_the_final_length_cost_without_wrapping() {
+        let hmm = crate::hmmfile::read_first_hmm_file_auto(Path::new("test_data/Globin_pfam.hmm"))
+            .unwrap();
+        let abc = Alphabet::amino();
+        let bg = Bg::new(&abc);
+        let length = 19;
+        let gm = Profile::from_hmm(&hmm, &bg, length, SearchMode::LocalMultihit).unwrap();
+        let om = OProfile::convert_unchecked(&gm);
+        let dsq = abc.digitize(&[b'*'; 19]);
+        let expected = (-f32::from(om.tjb_b) - f32::from(om.base_b)) / om.scale_b - 3.0;
+        let mut dp = Vec::new();
+
+        assert!(
+            matches!(unsafe { p7_msv_filter_dp_only_rust_helper(&dsq, length, &om, &mut dp) },
+            MsvResult::Ok(score) if score == expected)
+        );
+    }
+
+    #[test]
+    fn striped_ssv_matches_full_msv_with_empty_diagonal() {
+        if !crate::simd::sse::available() {
+            return;
+        }
+        let abc = Alphabet::amino();
+        let bg = Bg::new(&abc);
+        let mut dp = Vec::new();
+        let sequence = b"ACDEFGHIKLMNPQRSTVWYBXZ".repeat(12);
+        for hmm in
+            crate::hmmfile::read_hmm_file(Path::new("test_data/gecco_cluster1_hmms.hmm")).unwrap()
+        {
+            let gm = Profile::from_hmm(&hmm, &bg, 100, SearchMode::LocalMultihit).unwrap();
+            let mut om = OProfile::convert_unchecked(&gm);
+            for len in [1, 16, 57, sequence.len()] {
+                om.reconfig_msv_length(len as i32);
+                let dsq = abc.digitize(&sequence[..len]);
+                let actual =
+                    unsafe { p7_msv_filter_with_scratch_rust_helper(&dsq, len, &om, &mut dp) };
+                let expected = unsafe { msv_dp(&dsq, len, &om, &mut dp, true) };
+                match (actual, expected) {
+                    (MsvResult::Ok(a), MsvResult::Ok(b)) => {
+                        assert_eq!(a, b, "{} L={len}", hmm.name)
+                    }
+                    (MsvResult::Overflow, MsvResult::Overflow) => (),
+                    _ => panic!("saturation mismatch for {} L={len}", hmm.name),
+                }
+            }
+        }
+    }
 
     /// Smoke test: MSV filter returns a finite score (or overflow) on a tiny model.
     #[test]

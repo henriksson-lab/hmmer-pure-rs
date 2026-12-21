@@ -128,26 +128,168 @@ pub unsafe fn p7_ssv_filter_longtarget(
     p_thresh: f64,
     max_length: i32,
 ) -> Vec<HmmWindow> {
-    let m = om.m;
-    let kp = om.abc_kp;
+    let ssv_scores = get_ssv_score_array(om);
+    unsafe {
+        p7_ssv_filter_longtarget_with_scores(
+            dsq,
+            l,
+            om,
+            p_thresh,
+            max_length,
+            om.tjb_b,
+            &ssv_scores,
+        )
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct SsvProfile<'a> {
+    m: usize,
+    evparam: &'a [f32; 6],
+    scale_b: f32,
+    base_b: u8,
+    bias_b: u8,
+    tec_b: u8,
+    tbm_b: u8,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub(crate) unsafe fn p7_ssv_filter_longtarget_with_scores(
+    dsq: &[Dsq],
+    l: usize,
+    om: &OProfile,
+    p_thresh: f64,
+    max_length: i32,
+    tjb_b: u8,
+    ssv_scores: &[u8],
+) -> Vec<HmmWindow> {
+    let profile = SsvProfile {
+        m: om.m,
+        evparam: &om.evparam,
+        scale_b: om.scale_b,
+        base_b: om.base_b,
+        bias_b: om.bias_b,
+        tec_b: om.tec_b,
+        tbm_b: om.tbm_b,
+    };
+    ssv_filter_longtarget(
+        dsq,
+        l,
+        profile,
+        p_thresh,
+        max_length,
+        tjb_b,
+        |code| &om.rbv[code],
+        |node, code| ssv_scores[node * om.abc_kp + code],
+    )
+}
+
+/// Score a pressed MSV record's borrowed striped byte scores. Only the
+/// residue lookup during a significant diagonal needs individual lanes.
+#[cfg(all(feature = "cli", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub(crate) unsafe fn p7_ssv_filter_longtarget_pressed(
+    dsq: &[Dsq],
+    l: usize,
+    msv: &crate::pressed::MsvFilterData,
+    kp: usize,
+    p_thresh: f64,
+) -> Vec<HmmWindow> {
+    let profile = SsvProfile {
+        m: msv.m,
+        evparam: &msv.evparam,
+        scale_b: msv.scale_b,
+        base_b: msv.base_b,
+        bias_b: msv.bias_b,
+        tec_b: msv.tec_b,
+        tbm_b: msv.tbm_b,
+    };
+    let q = crate::simd::oprofile::nqb(msv.m);
+    // read_h3f_record validates the complete SSV/MSV table. The MSV
+    // vectors are the last Kp rows, each with Q vectors.
+    let (vectors, _) = msv.msv_scores.as_chunks::<16>();
+    let rbv = &vectors[vectors.len() - kp * q..];
+    let row = |code| &rbv[code * q..][..q];
+    let emission = |node: usize, code| {
+        let idx = node - 1;
+        row(code)[idx % q][idx / q]
+    };
+    ssv_filter_longtarget(
+        dsq,
+        l,
+        profile,
+        p_thresh,
+        msv.max_length,
+        crate::simd::oprofile::msv_length_cost(msv.scale_b, msv.max_length),
+        row,
+        emission,
+    )
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ssv_filter_longtarget<'a>(
+    dsq: &[Dsq],
+    l: usize,
+    profile: SsvProfile<'_>,
+    p_thresh: f64,
+    max_length: i32,
+    tjb_b: u8,
+    row: impl Fn(usize) -> &'a [[u8; 16]],
+    emission: impl Fn(usize, usize) -> u8,
+) -> Vec<HmmWindow> {
+    // Short nucleotide profiles fit in registers. Give the compiler a
+    // fixed stripe count so it can unroll the recurrence and keep the
+    // previous row live across residues. Zero selects the general loop.
+    macro_rules! run {
+        ($q:literal) => {
+            longtarget_stripes::<$q>(dsq, l, profile, p_thresh, max_length, tjb_b, row, emission)
+        };
+    }
+    match crate::simd::oprofile::nqb(profile.m) {
+        2 => run!(2),
+        3 => run!(3),
+        4 => run!(4),
+        5 => run!(5),
+        6 => run!(6),
+        7 => run!(7),
+        8 => run!(8),
+        _ => run!(0),
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+#[allow(clippy::too_many_arguments)]
+unsafe fn longtarget_stripes<'a, const Q: usize>(
+    dsq: &[Dsq],
+    l: usize,
+    profile: SsvProfile<'_>,
+    p_thresh: f64,
+    max_length: i32,
+    tjb_b: u8,
+    row: impl Fn(usize) -> &'a [[u8; 16]],
+    emission: impl Fn(usize, usize) -> u8,
+) -> Vec<HmmWindow> {
+    let m = profile.m;
     // Match C p7O_NQB: `ESL_MAX(2, ((M-1)/16 + 1))`. For small M (<=16) C
     // uses 2 vectors, not 1. Using `(m+15)/16` gives 1 for M=6, which
     // produces a different striping layout than C and misses peaks on
     // tiny HMMs (e.g. ecori, M=6).
-    let q_count = crate::simd::oprofile::nqb(m);
+    let q_count = if Q == 0 {
+        crate::simd::oprofile::nqb(m)
+    } else {
+        Q
+    };
 
-    // Get flat SSV score array for diagonal traceback
-    let ssv_scores = get_ssv_score_array(om);
-
-    // Compute score threshold from P-value.
-    // Matches C: uses om->max_length for length config, om->tjb_b for thresholds.
-    // C calls p7_bg_SetLength + p7_oprofile_ReconfigMSVLength + p7_bg_NullOne
-    // before computing the threshold. We use om's existing tjb_b which should
-    // already be configured for om->max_length.
+    // C computes the threshold with the MSV entry cost configured for
+    // max_length (ReconfigMSVLength).
     let inv_p = stats::gumbel::invsurv(
         p_thresh,
-        om.evparam[crate::hmm::P7_MMU] as f64,
-        om.evparam[crate::hmm::P7_MLAMBDA] as f64,
+        profile.evparam[crate::hmm::P7_MMU] as f64,
+        profile.evparam[crate::hmm::P7_MLAMBDA] as f64,
     );
 
     // Null score: p7_bg_NullOne computes L * log(p1) + log(1-p1) where p1 = L/(L+1).
@@ -165,11 +307,6 @@ pub unsafe fn p7_ssv_filter_longtarget(
     let nullsc: f32 = (ml as f64 * crate::util::cmath::c_log_f64(p1 as f64)
         + crate::util::cmath::c_log_f64(1.0_f64 - p1 as f64)) as f32;
 
-    // Use om->tjb_b directly (matching C line 324, 334, 385, 420)
-    // C reconfigures om->tjb_b via ReconfigMSVLength before calling this function.
-    // The tjb_b in om should already be set for max_length.
-    let tjb_b = om.tjb_b;
-
     // Match C msvfilter.c:324 exactly:
     //   sc_thresh = (int) ceil(((nullsc + invP*eslCONST_LOG2 + 3.0) * om->scale_b)
     //                          + om->base_b + om->tec_b + om->tjb_b);
@@ -179,24 +316,18 @@ pub unsafe fn p7_ssv_filter_longtarget(
     // boundary for a few sequences and produces different SSV peak sets.
     let inv_p_f32 = inv_p as f32;
     let sc_thresh_d: f64 = (((nullsc as f64) + (inv_p_f32 as f64 * ESL_CONST_LOG2) + 3.0)
-        * (om.scale_b as f64))
-        + (om.base_b as f64)
-        + (om.tec_b as f64)
+        * (profile.scale_b as f64))
+        + (profile.base_b as f64)
+        + (profile.tec_b as f64)
         + (tjb_b as f64);
-    let sc_thresh: u8 = if sc_thresh_d >= 255.0 {
-        255
-    } else if sc_thresh_d <= 0.0 {
-        0
-    } else {
-        sc_thresh_d.ceil() as u8
-    };
+    let sc_thresh = filter_threshold_int(sc_thresh_d) as u8;
 
     let sc_thresh_v = _mm_set1_epi8((255u8.wrapping_sub(sc_thresh)) as i8);
-    let bias_v = _mm_set1_epi8(om.bias_b as i8);
+    let bias_v = _mm_set1_epi8(profile.bias_b as i8);
     let ceiling_v = _mm_cmpeq_epi8(bias_v, bias_v); // all 0xFF
-    let base_v = _mm_set1_epi8(om.base_b as i8);
+    let base_v = _mm_set1_epi8(profile.base_b as i8);
     // C line 334: tjbmv = set1(om->tjb_b + om->tbm_b)
-    let tjbm_v = _mm_set1_epi8((tjb_b.wrapping_add(om.tbm_b)) as i8);
+    let tjbm_v = _mm_set1_epi8((tjb_b.wrapping_add(profile.tbm_b)) as i8);
     let xb_v = _mm_subs_epu8(base_v, tjbm_v);
 
     // DP row: q_count vectors of 16 u8s
@@ -206,16 +337,15 @@ pub unsafe fn p7_ssv_filter_longtarget(
 
     let mut i = 1usize;
     while i <= l {
-        let x = dsq[i] as usize;
+        let row = &row(dsq[i] as usize)[..q_count];
 
         let mut xe_v = _mm_setzero_si128();
 
         // Shift previous row right by 1 byte (diagonal propagation)
         let mut mpv = _mm_slli_si128::<1>(dp[q_count - 1]);
 
-        for q in 0..q_count {
-            // Load emission score for this residue at this vector position
-            let bytes = om.rbv[x][q];
+        for (cell, bytes) in dp.iter_mut().zip(row) {
+            // Load emission score for this residue at this vector position.
             let rsc = _mm_loadu_si128(bytes.as_ptr() as *const __m128i);
 
             // sv = max(mpv, xBv): continue diagonal or start from B
@@ -227,16 +357,14 @@ pub unsafe fn p7_ssv_filter_longtarget(
             // Track max
             xe_v = _mm_max_epu8(xe_v, sv);
 
-            mpv = dp[q];
-            dp[q] = sv;
+            mpv = *cell;
+            *cell = sv;
         }
 
         // Test if threshold exceeded
         let temp_v = _mm_adds_epu8(xe_v, sc_thresh_v);
         let temp_v = _mm_cmpeq_epi8(temp_v, ceiling_v);
-        let cmp = _mm_movemask_epi8(temp_v);
-
-        if cmp != 0 {
+        if any_sign_bit(temp_v) {
             // Find which model state exceeded threshold.
             // rem_sc is int (signed) in C to allow traceback to subtract past 0.
             let mut end = 0usize;
@@ -267,7 +395,7 @@ pub unsafe fn p7_ssv_filter_longtarget(
             let mut target_end = i;
             let sc_val = rem_sc;
             // C: entry_cost = base_b - tjb_b - tbm_b (all uint8_t, subtraction in int)
-            let entry_cost: i32 = om.base_b as i32 - tjb_b as i32 - om.tbm_b as i32;
+            let entry_cost: i32 = profile.base_b as i32 - tjb_b as i32 - profile.tbm_b as i32;
 
             // Match C msvfilter.c:385: the score table is indexed directly.
             // The remaining zero-bound break avoids Rust underflow if an invalid
@@ -279,9 +407,8 @@ pub unsafe fn p7_ssv_filter_longtarget(
                 if start == 0 || target_start == 0 {
                     break;
                 }
-                let score_idx = start * kp + dsq[target_start] as usize;
-                let emission = ssv_scores[score_idx];
-                rem_sc -= om.bias_b as i32 - emission as i32;
+                let emission = emission(start, dsq[target_start] as usize);
+                rem_sc -= profile.bias_b as i32 - emission as i32;
                 start -= 1;
                 target_start -= 1;
             }
@@ -298,9 +425,8 @@ pub unsafe fn p7_ssv_filter_longtarget(
 
             // Match C: `while (k<om->M && n<=L)` — k strictly less than M.
             while k < m && n <= l {
-                let score_idx = k * kp + dsq[n] as usize;
-                let emission = ssv_scores[score_idx];
-                running_sc += om.bias_b as i32 - emission as i32;
+                let emission = emission(k, dsq[n] as usize);
+                running_sc += profile.bias_b as i32 - emission as i32;
 
                 if running_sc >= max_sc {
                     max_sc = running_sc;
@@ -321,12 +447,13 @@ pub unsafe fn p7_ssv_filter_longtarget(
 
             // Convert score to nats (matching C line 420-422)
             // ret_sc = ((float)(max_sc - om->tjb_b) - (float)om->base_b) / om->scale_b - 3.0
-            let ret_sc = ((max_sc as f32 - tjb_b as f32) - om.base_b as f32) / om.scale_b - 3.0;
+            let ret_sc =
+                ((max_sc as f32 - tjb_b as f32) - profile.base_b as f32) / profile.scale_b - 3.0;
 
             windows.push(HmmWindow {
                 n: target_start,
                 k: end,
-                length: end - start + 1,
+                length: end + 1 - start,
                 score: ret_sc,
                 target_len: l,
                 complement: false,
@@ -520,11 +647,16 @@ pub(crate) fn p7_pli_extend_and_merge_windows(
     for w in windows.iter_mut() {
         debug_assert!(w.k < suffix_lengths.len());
         debug_assert!(w.length <= w.k + 1);
-        debug_assert!(w.k + 1 - w.length < prefix_lengths.len());
 
         let k = w.k;
         let prefix_k = w.k + 1 - w.length;
-        let pre_ext_f = ml * (base_frac + prefix_lengths[prefix_k] as f64);
+        // A permissive SSV cutoff can produce an empty diagonal at the last
+        // node. Its prefix position is one past the model and adds no length.
+        debug_assert!(
+            prefix_k < prefix_lengths.len() || (w.length == 0 && prefix_k == prefix_lengths.len())
+        );
+        let prefix = prefix_lengths.get(prefix_k).copied().unwrap_or(0.0);
+        let pre_ext_f = ml * (base_frac + prefix as f64);
         let suf_ext_f = ml * (base_frac + suffix_lengths[k] as f64);
 
         let (window_start, window_end): (i64, i64);
@@ -566,7 +698,9 @@ pub(crate) fn p7_pli_extend_and_merge_windows(
             window_end = end_raw.min(tlen);
         }
 
-        let window_start = window_start.max(1);
+        // Position zero is valid at the reverse edge of an FM segment.
+        let min_start = i64::from(!w.needs_complement_extension_flip());
+        let window_start = window_start.max(min_start);
         let window_end = window_end.min(tlen).max(window_start);
         // C p7_pipeline.c:489-492: length, then fm_n -= (n - window_start), n.
         w.length = (window_end - window_start + 1) as usize;
@@ -650,59 +784,36 @@ fn merge_windows_impl(windows: &mut Vec<HmmWindow>, pct_overlap: f32) {
 /// }
 /// ```
 ///
-/// LOW-1 (audit 02-nhmmer-longtarget): the C structure is a `do/while`, so it
-/// ALWAYS emits at least one tail window per oversized input window — including
-/// a 0-length (or, via C `int32_t` underflow, negative-length) tail when
-/// `new_len` lands exactly on a `shift` multiple. The previous Rust code broke
-/// out on `new_len == 0` BEFORE pushing, dropping that final tail. We reproduce
-/// C exactly with signed `i64` arithmetic; non-positive `ESL_MIN(max_window_len,
-/// new_len)` becomes a 0-length window that the Forward stage of
-/// `p7_pipeline_longtarget` skips, matching C (where such a window cannot pass
-/// F3 and contributes nothing).
+/// Keep the original window order and append split tails, as in C.
 pub(crate) fn split_long_windows(
-    windows: &[HmmWindow],
+    windows: &mut Vec<HmmWindow>,
     max_window_len: usize,
     overlap_len: usize,
-) -> Vec<HmmWindow> {
-    let mut out: Vec<HmmWindow> = Vec::with_capacity(windows.len());
-    for w in windows {
-        if w.length <= max_window_len {
-            out.push(w.clone());
+) {
+    debug_assert!(overlap_len < max_window_len);
+    let shift = max_window_len - overlap_len;
+    let originals = windows.len();
+    for index in 0..originals {
+        if windows[index].length <= max_window_len {
             continue;
         }
-        let mut head = w.clone();
-        head.length = max_window_len;
-        out.push(head);
-        let mut new_n = w.n as i64;
-        let mut new_len = w.length as i64;
-        let shift = (max_window_len - overlap_len) as i64;
-        loop {
-            new_n += shift;
-            new_len -= shift;
-            let chunk = (max_window_len as i64).min(new_len);
-            let fm_n = if w.fm_n >= 0 {
-                w.fm_n + new_n - w.n as i64
-            } else {
-                -1
-            };
-            out.push(HmmWindow {
-                n: new_n.max(0) as usize,
-                k: 0,
-                length: chunk.max(0) as usize,
-                score: 0.0,
-                target_len: w.target_len,
-                complement: w.complement,
-                id: w.id,
-                fm_n,
-                fm_start: w.fm_start,
-                fm_bwt_len: w.fm_bwt_len,
-            });
-            if new_len <= max_window_len as i64 {
-                break;
+        let mut tail = windows[index].clone();
+        windows[index].length = max_window_len;
+
+        // Before each subtraction length > max_window_len >= shift.
+        while tail.length > max_window_len {
+            tail.n += shift;
+            tail.length -= shift;
+            if tail.fm_n >= 0 {
+                tail.fm_n += shift as i64;
             }
+            let mut chunk = tail.clone();
+            chunk.length = chunk.length.min(max_window_len);
+            chunk.k = 0;
+            chunk.score = 0.0;
+            windows.push(chunk);
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -724,13 +835,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn extends_empty_diagonal_at_last_model_node() {
+        let mut diagonal = win(5, 0, false, 0);
+        diagonal.k = 1;
+        let mut windows = vec![diagonal];
+        p7_pli_extend_and_merge_windows(&mut windows, 10, 10, 0.0, &[0.0; 2], &[0.0; 2]);
+        assert_eq!((windows[0].n, windows[0].length), (4, 3));
+    }
+
     // LOW-1: C's do/while always emits at least one tail per oversized window.
     #[test]
     fn split_long_windows_emits_tail_at_exact_shift_multiple() {
         let max = 80000;
         let overlap = 40000; // shift = 40000
         let w = win(1, max + (max - overlap), false, 0); // 120000
-        let out = split_long_windows(&[w], max, overlap);
+        let mut out = vec![w];
+        split_long_windows(&mut out, max, overlap);
         assert!(
             out.len() >= 2,
             "expected head plus a tail, got {}",
@@ -746,7 +867,8 @@ mod tests {
         let max = 80000;
         let overlap = 40000; // shift 40000
         let w = win(1, 120001, false, 0);
-        let out = split_long_windows(&[w], max, overlap);
+        let mut out = vec![w];
+        split_long_windows(&mut out, max, overlap);
         // head=80000; iter1 new_len=80001 (>max) push 80000; iter2 new_len=40001
         // (<=max) push 40001, stop.
         assert_eq!(out[0].length, 80000);
@@ -755,7 +877,8 @@ mod tests {
         assert_eq!(out.len(), 3);
 
         let w2 = win(1, max + 2 * 40000, false, 0); // 160000
-        let out2 = split_long_windows(&[w2], max, overlap);
+        let mut out2 = vec![w2];
+        split_long_windows(&mut out2, max, overlap);
         // head 80000; iter1 new_len 120000 push 80000; iter2 new_len 80000 push
         // 80000 stop.
         assert_eq!(out2.len(), 3);

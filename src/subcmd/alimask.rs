@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use clap::{ArgAction, Parser};
 
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
-use hmmer_pure_rs::builder::{self, RelativeWeighting};
+use hmmer_pure_rs::builder::RelativeWeighting;
 use hmmer_pure_rs::mask::{self, ModelColumnOptions};
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::output::fmt_fixed3;
@@ -200,25 +200,18 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }
     let informat = args.informat.as_ref().map(|informat| {
-        // Easel's names, plus this port's long-standing `sto` alias.
-        msa::MsaFormat::from_name(informat)
-            .or_else(|| {
-                informat
-                    .eq_ignore_ascii_case("sto")
-                    .then_some(msa::MsaFormat::Stockholm)
-            })
-            .unwrap_or_else(|| {
-                eprintln!("{informat} is not a recognized input sequence file format");
-                std::process::exit(1);
-            })
+        alignment_format(informat).unwrap_or_else(|| {
+            eprintln!("{informat} is not a recognized input sequence file format");
+            std::process::exit(1);
+        })
     });
-    if !is_stockholm_format(&args.outformat) {
+    let Some(outformat) = alignment_format(&args.outformat) else {
         eprintln!(
             "{} is not a recognized output MSA file format",
             args.outformat
         );
         std::process::exit(1);
-    }
+    };
     // C parses the ranges before opening the alignment.
     let coordinate_ranges = args
         .alirange
@@ -248,11 +241,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e));
     let file_abc = afp.alphabet().clone();
     let needs_model_map = args.modelrange.is_some() || mapping_mode;
-    let inferred_abc = if needs_model_map && !args.hand {
-        Some(file_abc.clone())
-    } else {
-        None
-    };
     let weighting_strategy = if args.wnone {
         RelativeWeighting::None
     } else if args.wgsc {
@@ -267,24 +255,32 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         RelativeWeighting::PositionBased
     };
 
+    let mut model_options = ModelColumnOptions::default();
+    model_options.architecture = if args.hand {
+        Architecture::Hand
+    } else {
+        Architecture::Fast {
+            symfrac: args.symfrac as f32,
+        }
+    };
+    model_options.weighting = weighting_strategy;
+
     if mapping_mode {
         write_summary_report(&args, seed_was_requested, wid_was_requested).unwrap_or_else(|e| {
             eprintln!("Error writing summary output: {}", e);
             std::process::exit(1);
         });
         {
-            let (alignment, _full) = read_one(&mut afp);
-            let alignment = &alignment;
-            let model_to_ali = make_model_to_alignment_map(
-                alignment,
-                inferred_abc.as_ref(),
-                args.hand,
-                args.symfrac,
+            let alignment = read_one(&mut afp);
+            let (model_to_ali, _) = mask::model_columns_and_weights(
+                &alignment,
+                file_abc.abc_type,
+                &model_options,
                 args.fragthresh,
-                weighting_strategy,
+                false,
             )
             .unwrap_or_else(|e| {
-                eprintln!("{e}");
+                eprintln!("{}", crate::subcmd::error_detail(&e));
                 std::process::exit(1);
             });
             let ranges = coordinate_ranges.as_deref().unwrap_or(&[]);
@@ -306,18 +302,18 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
 
     let outfile = outfile.expect("checked above");
-    let mut out = std::fs::File::create(outfile).unwrap_or_else(|e| {
+    let file = std::fs::File::create(outfile).unwrap_or_else(|e| {
         eprintln!("Error: {}", e);
         std::process::exit(1);
     });
+    let mut out = std::io::BufWriter::new(file);
     write_summary_report(&args, seed_was_requested, wid_was_requested).unwrap_or_else(|e| {
         eprintln!("Error writing summary output: {}", e);
         std::process::exit(1);
     });
 
     {
-        let (alignment, full) = read_one(&mut afp);
-        let (alignment, full) = (&alignment, &full);
+        let mut alignment = read_one(&mut afp);
         if let Some(ref mask) = args.modelmask {
             if mask.len() != alignment.alen {
                 eprintln!(
@@ -333,19 +329,20 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             }
         }
 
+        let mut computed_weights = None;
         let ali_ranges = if args.modelrange.is_some() {
-            let model_to_ali = make_model_to_alignment_map(
-                alignment,
-                inferred_abc.as_ref(),
-                args.hand,
-                args.symfrac,
+            let (model_to_ali, weights) = mask::model_columns_and_weights(
+                &alignment,
+                file_abc.abc_type,
+                &model_options,
                 args.fragthresh,
-                weighting_strategy,
+                true,
             )
             .unwrap_or_else(|e| {
-                eprintln!("{e}");
+                eprintln!("{}", crate::subcmd::error_detail(&e));
                 std::process::exit(1);
             });
+            computed_weights = weights;
             coordinate_ranges
                 .as_ref()
                 .map(|ranges| model_ranges_to_alignment_ranges(ranges, &model_to_ali))
@@ -394,34 +391,70 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         // which rewrites leading/trailing non-residues in short fragments to
         // missing data '~'. We apply the same mutation to the full-fidelity
         // text model before writing.
-        let write_abc = &file_abc;
-        let mut full = full.clone();
-        if needs_model_map {
-            mark_fragments_old_full(&mut full, write_abc, args.fragthresh);
-        }
-        if let Some(mask) = range_mask.as_deref() {
-            full.mm = Some(mask.to_vec());
-        }
-        // C (alimask.c:380-396): in --modelrange mode the MSA is relative-weighted
-        // before the map is built. --wpb/--wgsc/--wblosum raise eslMSA_HASWGTS, so
-        // the output MSA carries #=GS ... WT lines; --wnone/--wgiven do not.
-        if args.modelrange.is_some() {
-            if let Some(weights) =
-                compute_output_weights(alignment, write_abc, args.hand, weighting_strategy)
-            {
-                full.has_wgts = true;
-                full.wgt = weights;
+        match outformat {
+            msa::MsaFormat::Stockholm | msa::MsaFormat::Pfam | msa::MsaFormat::Selex => {
+                let mut full = match afp.format() {
+                    msa::MsaFormat::Stockholm | msa::MsaFormat::Pfam => {
+                        msa::read_stockholm_full_from_reader(BufReader::new(afp.last_record_text()))
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| msa::FullStockholm::from_msa(&alignment));
+                if afp.format() == msa::MsaFormat::Selex {
+                    msa::retain_selex_row_annotations(&mut full, afp.last_record_text())
+                        .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+                }
+                if let Some(weights) = computed_weights {
+                    // --wnone replaces the values but preserves the input weight flag.
+                    full.has_wgts |= weighting_strategy != RelativeWeighting::None;
+                    full.wgt = weights;
+                }
+                if needs_model_map {
+                    mark_fragment_rows(&mut full.aseq, full.alen, &file_abc, args.fragthresh);
+                }
+                if range_mask.is_some() {
+                    full.mm = range_mask;
+                }
+                if outformat == msa::MsaFormat::Selex {
+                    msa::textize_alignment_rows(&mut full.aseq, &file_abc);
+                    msa::write_selex_full(&mut out, &full)
+                } else {
+                    let cpl = if outformat == msa::MsaFormat::Pfam {
+                        full.alen
+                    } else {
+                        200
+                    };
+                    msa::write_stockholm_full(&mut out, &full, cpl, Some(&file_abc))
+                }
+            }
+            _ => {
+                if needs_model_map {
+                    mark_fragment_rows(
+                        &mut alignment.aseq,
+                        alignment.alen,
+                        &file_abc,
+                        args.fragthresh,
+                    );
+                }
+                msa::textize_alignment_rows(&mut alignment.aseq, &file_abc);
+                if range_mask.is_some() {
+                    alignment.mm = range_mask;
+                }
+                msa::write_msa(
+                    &mut out,
+                    &alignment,
+                    outformat,
+                    file_abc.abc_type == AlphabetType::Amino,
+                )
             }
         }
-        let cpl = if is_pfam_format(&args.outformat) {
-            full.alen
-        } else {
-            200
-        };
-        msa::write_stockholm_full(&mut out, &full, cpl, Some(write_abc))
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
 
+    out.flush()
+        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
 }
 
@@ -599,8 +632,8 @@ fn write_summary_report_to<W: Write + ?Sized>(
     Ok(())
 }
 
-fn mark_fragments_old_full(msa: &mut msa::FullStockholm, abc: &Alphabet, fragthresh: f64) {
-    for row in &mut msa.aseq {
+fn mark_fragment_rows(rows: &mut [Vec<u8>], alen: usize, abc: &Alphabet, fragthresh: f64) {
+    for row in rows {
         let rlen = row
             .iter()
             .filter(|&&ch| {
@@ -610,7 +643,7 @@ fn mark_fragments_old_full(msa: &mut msa::FullStockholm, abc: &Alphabet, fragthr
                     && abc.is_residue(code)
             })
             .count();
-        if (rlen as f64) > fragthresh * (msa.alen as f64) {
+        if (rlen as f64) > fragthresh * (alen as f64) {
             continue;
         }
 
@@ -643,28 +676,6 @@ fn model_ranges_to_alignment_ranges(
 ) -> Result<Vec<(usize, usize)>, String> {
     mask::model_ranges_to_alignment(ranges, model_to_ali)
         .map_err(|e| crate::subcmd::error_detail(&e))
-}
-
-fn make_model_to_alignment_map(
-    alignment: &msa::Msa,
-    abc: Option<&Alphabet>,
-    hand: bool,
-    symfrac: f64,
-    fragthresh: f64,
-    weighting_strategy: RelativeWeighting,
-) -> Result<Vec<usize>, String> {
-    let mut options = ModelColumnOptions::default();
-    options.architecture = if hand {
-        Architecture::Hand
-    } else {
-        Architecture::Fast {
-            symfrac: symfrac as f32,
-        }
-    };
-    options.fragment_threshold = fragthresh as f32;
-    options.weighting = weighting_strategy;
-    let alphabet = abc.map_or(AlphabetType::Unknown, |a| a.abc_type);
-    mask::model_columns(alignment, alphabet, &options).map_err(|e| crate::subcmd::error_detail(&e))
 }
 
 fn write_model_to_alignment_map(
@@ -731,54 +742,18 @@ fn write_alignment_to_model_map(
     Ok(())
 }
 
-/// Compute the relative weights that C's `alimask` would write as `#=GS ... WT`
-/// in `--modelrange` mode. Returns `Some` only for the weighting schemes that
-/// raise `eslMSA_HASWGTS` in C (`--wpb`/`--wgsc`/`--wblosum`); `--wnone` and
-/// `--wgiven` return `None` (no WT lines written), matching C.
-fn compute_output_weights(
-    alignment: &msa::Msa,
-    abc: &Alphabet,
-    hand: bool,
-    weighting_strategy: RelativeWeighting,
-) -> Option<Vec<f64>> {
-    match weighting_strategy {
-        RelativeWeighting::PositionBased => Some(builder::pb_weights(alignment, abc, !hand)),
-        RelativeWeighting::Gsc => Some(builder::gsc_weights(alignment, abc)),
-        RelativeWeighting::Blosum { identity_cutoff } => {
-            Some(builder::blosum_weights(alignment, abc, identity_cutoff))
-        }
-        RelativeWeighting::None | RelativeWeighting::Given => None,
-    }
-}
-
-/// C: the esl_msafile_Read call in alimask.c: read the one alignment
-/// alimask masks, exiting as esl_msafile_ReadFailure does when it is
-/// malformed or missing. Returns it in the model the mask computations use
-/// and in the full-fidelity model the Stockholm writer uses.
-fn read_one(afp: &mut msa::MsaFile) -> (msa::Msa, msa::FullStockholm) {
-    let alignment = match afp.read() {
+/// Read the one alignment alimask masks, as esl_msafile_ReadFailure does.
+fn read_one(afp: &mut msa::MsaFile) -> msa::Msa {
+    match afp.read() {
         Ok(Some(m)) => m,
         Ok(None) => crate::subcmd::exit_on_msa_error(afp.empty_error()),
         Err(e) => crate::subcmd::exit_on_msa_error(e),
-    };
-    let full = match afp.format() {
-        msa::MsaFormat::Stockholm | msa::MsaFormat::Pfam => {
-            msa::read_stockholm_full_from_reader(BufReader::new(afp.last_record_text()))
-                .ok()
-                .and_then(|v| v.into_iter().next())
-        }
-        _ => None,
     }
-    .unwrap_or_else(|| msa::FullStockholm::from_msa(&alignment));
-    (alignment, full)
 }
 
-fn is_stockholm_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("stockholm")
-        || format.eq_ignore_ascii_case("sto")
-        || format.eq_ignore_ascii_case("pfam")
-}
-
-fn is_pfam_format(format: &str) -> bool {
-    format.eq_ignore_ascii_case("pfam")
+fn alignment_format(name: &str) -> Option<msa::MsaFormat> {
+    msa::MsaFormat::from_name(name).or_else(|| {
+        name.eq_ignore_ascii_case("sto")
+            .then_some(msa::MsaFormat::Stockholm)
+    })
 }

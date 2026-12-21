@@ -13,6 +13,84 @@ fn fn3() -> msa::Msa {
 }
 
 #[test]
+fn converted_alignment_outputs_match_easel() {
+    let c = root().join("hmmer/src/alimask");
+    if !c.is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("input.sto");
+    let expected = dir.path().join("c.aln");
+    let actual = dir.path().join("rust.aln");
+    std::fs::write(
+        &source,
+        "# STOCKHOLM 1.0\n#=GS first DE test sequence\nfirst ...aCdEFgh\n#=GR first SS ...HHHH...\nsecond ---ACDE---\n#=GR second SA ...0123...\n#=GC SS_cons ...HHHH...\n#=GC RF ...xx.xxxx\n//\n",
+    )
+    .unwrap();
+    for mode in ["--alirange", "--modelrange"] {
+        for format in [
+            "Stockholm",
+            "Pfam",
+            "AFA",
+            "A2M",
+            "Clustal",
+            "Clustallike",
+            "SELEX",
+            "PSIBLAST",
+            "PHYLIP",
+            "PHYLIPS",
+        ] {
+            let args = ["--amino", mode, "1-3", "--outformat", format];
+            let ref_run = std::process::Command::new(&c)
+                .args(args)
+                .args([&source, &expected])
+                .output()
+                .unwrap();
+            assert!(
+                ref_run.status.success(),
+                "{mode} {format}: {:?}",
+                ref_run.stderr
+            );
+            let run = std::process::Command::new(env!("CARGO_BIN_EXE_hmmer"))
+                .arg("alimask")
+                .args(args)
+                .args([&source, &actual])
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "{mode} {format}: {:?}", run.stderr);
+            assert_eq!(
+                std::fs::read_to_string(&actual).unwrap(),
+                std::fs::read_to_string(&expected).unwrap(),
+                "{mode} {format}"
+            );
+            if format == "SELEX" {
+                let c_roundtrip = dir.path().join("c-roundtrip.sto");
+                let rust_roundtrip = dir.path().join("rust-roundtrip.sto");
+                let args = ["--amino", "--informat", "selex", "--alirange", "2-4"];
+                let reference = std::process::Command::new(&c)
+                    .args(args)
+                    .args([&expected, &c_roundtrip])
+                    .output()
+                    .unwrap();
+                assert!(reference.status.success(), "{:?}", reference.stderr);
+                let run = std::process::Command::new(env!("CARGO_BIN_EXE_hmmer"))
+                    .arg("alimask")
+                    .args(args)
+                    .args([&expected, &rust_roundtrip])
+                    .output()
+                    .unwrap();
+                assert!(run.status.success(), "{:?}", run.stderr);
+                assert_eq!(
+                    std::fs::read_to_string(&rust_roundtrip).unwrap(),
+                    std::fs::read_to_string(&c_roundtrip).unwrap(),
+                    "SELEX input to Stockholm output"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn model_to_alignment_map_matches_cli() {
     let msa = fn3();
     let alphabet = msa.guess_alphabet().unwrap();

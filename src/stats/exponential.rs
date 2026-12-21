@@ -73,14 +73,21 @@ pub fn cdf(x: f64, mu: f64, lambda: f64) -> f64 {
 pub fn fit_complete(x: &[f64]) -> (f64, f64) {
     let n = x.len() as f64;
     let mu = x.iter().copied().fold(f64::INFINITY, f64::min);
-    let mean: f64 = x.iter().sum::<f64>() / n;
-    let lambda = 1.0 / (mean - mu);
+    let mean_offset = x.iter().map(|&sample| sample - mu).sum::<f64>() / n;
+    let lambda = 1.0 / mean_offset;
     (mu, lambda)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fit_uses_offsets_before_averaging() {
+        let next = f64::from_bits(1.0_f64.to_bits() + 1);
+        assert_eq!(fit_complete(&[1.0, next]), (1.0, 9_007_199_254_740_992.0));
+        assert_eq!(fit_complete(&[1.0]), (1.0, f64::INFINITY));
+    }
 
     #[test]
     fn test_surv_basic() {

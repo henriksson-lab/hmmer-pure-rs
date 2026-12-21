@@ -140,17 +140,7 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
             Some(d) => d,
             None => continue,
         };
-        let (hmmfrom, hmm_to, alifrom, ali_to) = if let Some(ref ad) = best.ad {
-            (ad.hmmfrom, ad.hmmto, ad.sqfrom, ad.sqto)
-        } else {
-            (0, 0, 0, 0)
-        };
-        // C passes the 6-char literal "   +  " / "   -  " to %6s.
-        let strand_field = if best.iali <= best.jali {
-            "   +  "
-        } else {
-            "   -  "
-        };
+        let (hmmfrom, hmm_to) = best.ad.as_ref().map_or((0, 0), |ad| (ad.hmmfrom, ad.hmmto));
         let acc_s = hit.acc.as_str();
         let acc_display: &str = if acc_s.is_empty() { "-" } else { acc_s };
         let qacc_display = qacc.filter(|s| !s.is_empty()).unwrap_or("-");
@@ -171,12 +161,12 @@ pub(crate) fn write_nhmmer_tblout<W: std::io::Write>(
             qacc = crate::output::pad_right(qacc_display, qaccw),
             hf = hmmfrom,
             ht = hmm_to,
-            af = alifrom,
-            at = ali_to,
+            af = best.iali,
+            at = best.jali,
             ef = best.ienv,
             et = best.jenv,
             sl = hit.n,
-            strand = strand_field,
+            strand = domain_strand(best),
             ev = ev_str,
             sc = crate::output::fmt_score(hit.score),
             bi = crate::output::fmt_bias(best.dombias),
@@ -285,16 +275,7 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
         let Some(dom) = hit.dcl.first() else {
             continue;
         };
-        let (hmmfrom, hmmto, alifrom, alito) = if let Some(ref ad) = dom.ad {
-            (ad.hmmfrom, ad.hmmto, ad.sqfrom, ad.sqto)
-        } else {
-            (0, 0, dom.iali as usize, dom.jali as usize)
-        };
-        let strand = if dom.iali <= dom.jali {
-            "   +  "
-        } else {
-            "   -  "
-        };
+        let (hmmfrom, hmmto) = dom.ad.as_ref().map_or((0, 0), |ad| (ad.hmmfrom, ad.hmmto));
         let acc = qacc
             .filter(|acc| !acc.is_empty())
             .or_else(|| (!hit.acc.is_empty()).then_some(hit.acc.as_str()))
@@ -315,9 +296,9 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
             crate::output::fmt_bias(dom.dombias),
             hmmfrom,
             hmmto,
-            strand,
-            alifrom,
-            alito,
+            domain_strand(dom),
+            dom.iali,
+            dom.jali,
             dom.ienv,
             dom.jenv,
             hit.n,
@@ -330,6 +311,14 @@ pub(crate) fn write_nhmmer_dfamtblout<W: std::io::Write>(
 
 pub(crate) fn search_dfam_query_accession(qacc: Option<&str>) -> &str {
     qacc.filter(|acc| !acc.is_empty()).unwrap_or("-")
+}
+
+fn domain_strand(domain: &crate::tophits::Domain) -> &'static str {
+    if domain.iali < domain.jali {
+        "   +  "
+    } else {
+        "   -  "
+    }
 }
 
 /// Write nhmmer `--aliscoresout` rows.
@@ -765,4 +754,59 @@ pub(crate) fn long_target_pos_output(th: &crate::tophits::TopHits) -> u64 {
         }
     }
     pos_output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tophits::{AliDisplay, Domain, TopHits, P7_IS_REPORTED};
+
+    #[test]
+    fn tabular_output_uses_domain_coordinates_and_c_strand_rule() {
+        let mut hits = TopHits::new();
+        let hit = hits.create_next_hit();
+        hit.name = "target".into();
+        hit.n = 20;
+        hit.flags = P7_IS_REPORTED;
+        hit.dcl.push(Domain {
+            iali: 17,
+            jali: 17,
+            ienv: 16,
+            jenv: 18,
+            bitscore: 20.0,
+            lnp: -10.0,
+            dombias: 0.0,
+            oasc: 0.0,
+            envsc: 20.0,
+            domcorrection: 0.0,
+            is_reported: true,
+            is_included: false,
+            ad: Some(AliDisplay {
+                hmmfrom: 2,
+                hmmto: 3,
+                sqfrom: 3,
+                sqto: 7,
+                ..AliDisplay::default()
+            }),
+        });
+
+        let mut table = Vec::new();
+        write_nhmmer_tblout(&mut table, "query", None, &hits, false, None, 1.0, "sq len").unwrap();
+        let table = String::from_utf8(table).unwrap();
+        let fields = table.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(
+            &fields[4..12],
+            &["2", "3", "17", "17", "16", "18", "20", "-"]
+        );
+
+        let mut xfam = Vec::new();
+        write_nhmmer_dfamtblout(&mut xfam, "query", None, "sq len", &hits, 1.0).unwrap();
+        let xfam = String::from_utf8(xfam).unwrap();
+        let row = xfam.lines().find(|line| !line.starts_with('#')).unwrap();
+        let fields = row.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(
+            &fields[6..14],
+            &["2", "3", "-", "17", "17", "16", "18", "20"]
+        );
+    }
 }

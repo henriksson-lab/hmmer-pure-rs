@@ -2,7 +2,7 @@
 
 #![allow(clippy::if_same_then_else, clippy::needless_range_loop)]
 
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -10,8 +10,6 @@ use clap::{ArgAction, FromArgMatches, Parser};
 
 use hmmer_pure_rs::alphabet::AlphabetType;
 use hmmer_pure_rs::emit::{consensus, fancy_consensus, EmitSource, Emitter};
-use hmmer_pure_rs::hmm::Hmm;
-use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::profile::SearchMode;
 use hmmer_pure_rs::util::random::MersenneTwister;
@@ -122,6 +120,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     use clap::parser::ValueSource;
     use clap::CommandFactory;
 
+    let args = crate::subcmd::expand_long_option_abbrevs(&Args::command(), args);
     // Parse once via ArgMatches so we can tell apart values that were given on
     // the command line from those that came from a clap `default_value`. This is
     // needed to faithfully reproduce C's `reqs` semantics on `-L`/`--minl`/`--minu`,
@@ -154,11 +153,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }
 
-    let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
+    let hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
         eprintln!("Error reading HMM file: {}", e);
         std::process::exit(1);
     });
-    if hmms.is_empty() {
+    let mut hmms = hmms.peekable();
+    if hmms.peek().is_none() {
         eprintln!(
             "Empty HMM file {}? No HMM data found.",
             args.hmmfile.display()
@@ -194,15 +194,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error: {}", crate::subcmd::error_detail(&e));
         std::process::exit(1);
     };
-    for h in &hmms {
+    for hmm in hmms {
+        let h = match hmm {
+            Ok(h) => h,
+            Err(error) => {
+                eprintln!("Error reading HMM file: {error}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
         if args.consensus {
-            let seq = consensus(h).unwrap_or_else(|e| fail(e));
+            let seq = consensus(&h).unwrap_or_else(|e| fail(e));
             write_fasta(out, &format!("{}-consensus", h.name), &seq);
         } else if args.fancy_consensus {
-            let seq = fancy_consensus(h, args.minl, args.minu).unwrap_or_else(|e| fail(e));
+            let seq = fancy_consensus(&h, args.minl, args.minu).unwrap_or_else(|e| fail(e));
             write_fasta(out, &format!("{}-consensus", h.name), &seq);
         } else {
-            let emitter = Emitter::new(h, source).unwrap_or_else(|e| fail(e));
+            let emitter = Emitter::new(&h, source).unwrap_or_else(|e| fail(e));
             if args.alignment {
                 let msa = emitter
                     .emit_alignment(n, &mut rng)
@@ -215,27 +222,24 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 )
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             } else {
+                let mut seq = crate::sequence::Sequence::new();
+                let mut text = Vec::new();
                 for i in 0..n {
-                    let seq = emitter.emit(&mut rng).unwrap_or_else(|e| fail(e));
-                    write_fasta(
-                        out,
-                        &format!("{}-sample{}", h.name, i + 1),
-                        &seq.residue_text(emitter.alphabet()),
+                    emitter
+                        .emit_into(&mut rng, &mut seq)
+                        .unwrap_or_else(|e| fail(e));
+                    text.clear();
+                    text.extend(
+                        seq.dsq[1..=seq.n]
+                            .iter()
+                            .map(|&x| emitter.alphabet().sym[x as usize]),
                     );
+                    write_fasta(out, &format!("{}-sample{}", h.name, i + 1), &text);
                 }
             }
         }
     }
     std::process::ExitCode::SUCCESS
-}
-
-fn read_hmms_maybe_stdin(path: &std::path::Path) -> hmmer_pure_rs::errors::HmmerResult<Vec<Hmm>> {
-    if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
-        hmmfile::read_hmms_auto(BufReader::new(stdin.lock()))
-    } else {
-        hmmfile::read_hmm_file_auto(path)
-    }
 }
 
 fn profile_mode(args: &Args) -> SearchMode {

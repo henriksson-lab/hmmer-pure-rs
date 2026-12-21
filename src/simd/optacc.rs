@@ -50,42 +50,35 @@ unsafe fn hmax_ps(v: __m128) -> f32 {
     out
 }
 
-/// Posterior decoding of residue assignment from striped Forward/Backward.
-///
-/// Ports C `p7_Decoding()` (SSE) — fills the striped posterior matrix `pp`
-/// from filled Forward `fwd` and Backward `bck` matrices and profile `om`.
-/// D-state posteriors are zeroed (D is not a residue assignment); N/J/C
-/// specials use `fwd[i-1] * bck[i] * loop * scaleproduct`. The C function
-/// returns `eslERANGE` on overflow; here `scaleproduct` saturating to inf is
-/// the analogous failure mode (caller should fall back to the generic path).
+/// Overwrite the Backward matrix with striped residue posteriors as C's
+/// `p7_Decoding` does. Returns false when decoding encounters a range error.
 ///
 /// # Safety
-/// Requires SSE2 support and full striped matrices in `fwd` and `bck`
-/// with identical dimensions matching `om`; `pp` is resized internally.
-///
-/// `fwd` and `bck` must be full Forward/Backward matrices for the same
-/// sequence and profile `om`, with compatible scale metadata. `pp` is
-/// resized automatically and overwritten with linear posterior probabilities.
+/// Requires SSE2 support and full Forward/Backward matrices for the same
+/// sequence and profile, with identical dimensions and compatible scaling.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
-pub unsafe fn posterior_decoding_pmx(fwd: &ProbMx, bck: &ProbMx, om: &OProfile, pp: &mut ProbMx) {
+pub(crate) unsafe fn posterior_decoding_in_place(
+    fwd: &ProbMx,
+    pp: &mut ProbMx,
+    om: &OProfile,
+) -> bool {
     let l = fwd.l;
     let m = om.m;
-    pp.resize_full_like(fwd);
 
     let q = fwd.q_count();
     let row_width = fwd.striped_row_width();
     let fdp = fwd.striped_dp.as_ptr().add(fwd.striped_dp_offset);
-    let bdp = bck.striped_dp.as_ptr().add(bck.striped_dp_offset);
     let pdp = pp.striped_dp.as_mut_ptr().add(pp.striped_dp_offset);
     let fx = fwd.xmx.as_ptr();
-    let bx = bck.xmx.as_ptr();
     let px = pp.xmx.as_mut_ptr();
+    // As in C, each backward value is read before its own cell is overwritten.
+    let bdp = pdp.cast_const();
+    let bx = px.cast_const();
+    let own_scales = pp.has_own_scales;
+    let bck_scales = pp.row_scale.as_slice();
 
-    let inv_total = if *bx.add(PXN) > 0.0 {
-        1.0 / *bx.add(PXN)
-    } else {
-        0.0
-    };
+    let bck_n0 = *bx.add(PXN);
+    let inv_total = if bck_n0 > 0.0 { 1.0 / bck_n0 } else { 0.0 };
     pp.m = m;
     pp.l = l;
 
@@ -147,10 +140,11 @@ pub unsafe fn posterior_decoding_pmx(fwd: &ProbMx, bck: &ProbMx, om: &OProfile, 
             * om.xf[P7O_C][P7O_LOOP]
             * scaleproduct;
 
-        if bck.has_own_scales {
-            scaleproduct *= *fwd.row_scale.as_ptr().add(i) / *bck.row_scale.as_ptr().add(i);
+        if own_scales {
+            scaleproduct *= *fwd.row_scale.as_ptr().add(i) / *bck_scales.as_ptr().add(i);
         }
     }
+    bck_n0 > 0.0 && scaleproduct.is_finite()
 }
 
 /// DP fill of an optimal-accuracy alignment over a striped posterior matrix.
@@ -168,7 +162,7 @@ pub unsafe fn posterior_decoding_pmx(fwd: &ProbMx, bck: &ProbMx, om: &OProfile, 
 /// completed OA calculation; the fill routine resizes `ox` internally.
 ///
 /// `pp` must contain full striped linear posterior probabilities for
-/// `om`, as produced by [`posterior_decoding_pmx`]. `ox` is resized
+/// `om`, as produced by [`posterior_decoding_in_place`]. `ox` is resized
 /// automatically and overwritten. The return value is an expected count
 /// of correct residue assignments, not a score in nats or bits.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
@@ -428,10 +422,8 @@ pub unsafe fn oa_trace_coords_pmx(
 /// Optimal-accuracy decoding: traceback over the striped OA matrix.
 ///
 /// Ports C `p7_OATrace()` (Kall '05): walks back from C through the OA matrix
-/// `ox` (filled by `optimal_accuracy_pmx`) and emits a reversed `Trace` of
-/// states + (k, i) coordinates. Posterior-probability per-residue annotation
-/// is not needed for domtblout extraction so it is omitted. Includes a
-/// runaway safety break (`tr.n > L + M + 100`).
+/// `ox` (filled by `optimal_accuracy_pmx`) and returns a forward-ordered
+/// trace with posterior probabilities for its emitting states.
 ///
 /// # Safety
 /// Requires SSE2 support and a full striped `pp` matching `om`.
@@ -444,12 +436,20 @@ pub unsafe fn oa_trace_coords_pmx(
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
 pub unsafe fn oa_trace_pmx(om: &OProfile, pp: &ProbMx, ox: &ProbMx) -> Trace {
     let mut tr = Trace::new();
+    oa_trace_pmx_into(om, pp, ox, &mut tr);
+    tr
+}
+
+/// Fill a reusable trace under the same safety requirements as [`oa_trace_pmx`].
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "sse2"))]
+pub(crate) unsafe fn oa_trace_pmx_into(om: &OProfile, pp: &ProbMx, ox: &ProbMx, tr: &mut Trace) {
+    tr.clear();
     let mut i = ox.l;
     let mut k = 0usize;
     let mut sprv = State::C;
 
-    tr.append(State::T, 0, i);
-    tr.append(State::C, 0, i);
+    tr.append_with_pp(State::T, 0, i, 0.0);
+    tr.append_with_pp(State::C, 0, i, 0.0);
 
     while sprv != State::S {
         let scur = match sprv {
@@ -483,17 +483,24 @@ pub unsafe fn oa_trace_pmx(om: &OProfile, pp: &ProbMx, ox: &ProbMx) -> Trace {
             _ => State::S,
         };
 
-        tr.append(scur, k, i);
+        let posterior = match scur {
+            State::M => pp.mmx(i, k),
+            State::I => pp.imx(i, k),
+            State::N if scur == sprv => pp.xmx(i, PXN),
+            State::J if scur == sprv => pp.xmx(i, PXJ),
+            State::C if scur == sprv => pp.xmx(i, PXC),
+            _ => 0.0,
+        };
+        tr.append_with_pp(scur, k, i, posterior);
         if matches!(scur, State::N | State::J | State::C) && scur == sprv {
             i -= 1;
         }
         sprv = scur;
     }
 
-    tr.st.reverse();
-    tr.k.reverse();
-    tr.i.reverse();
-    tr
+    tr.m = om.m;
+    tr.l = ox.l;
+    tr.reverse_traceback();
 }
 
 /// Read a single lane of the striped OA cell `(i, q, state)`.

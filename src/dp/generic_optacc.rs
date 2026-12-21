@@ -314,9 +314,9 @@ pub(crate) fn g_oa_trace_unchecked(gm: &Profile, pp: &Gmx, ox: &Gmx) -> HmmerRes
         sprv = scur;
     }
 
-    tr.st.reverse();
-    tr.k.reverse();
-    tr.i.reverse();
+    tr.m = gm.m;
+    tr.l = ox.l;
+    tr.reverse_traceback();
     Ok(tr)
 }
 

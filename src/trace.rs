@@ -96,6 +96,30 @@ impl Trace {
         self.append_internal(state, k, i, Some(pp));
     }
 
+    /// Convert a backwards traceback to a forward trace, retaining the
+    /// coordinate and posterior for each emitted residue.
+    pub(crate) fn reverse_traceback(&mut self) {
+        for z in 0..self.n.saturating_sub(1) {
+            let state = self.st[z];
+            if matches!(state, State::N | State::J | State::C)
+                && state == self.st[z + 1]
+                && self.i[z] == 0
+                && self.i[z + 1] > 0
+            {
+                self.i.swap(z, z + 1);
+                if let Some(pp) = &mut self.pp {
+                    pp.swap(z, z + 1);
+                }
+            }
+        }
+        self.st.reverse();
+        self.k.reverse();
+        self.i.reverse();
+        if let Some(pp) = &mut self.pp {
+            pp.reverse();
+        }
+    }
+
     /// Shared implementation backing both `append` and `append_with_pp`.
     /// Encodes the state-specific rules for which of (k, i, pp) get stored.
     #[inline(always)]
@@ -242,27 +266,45 @@ fn esl_fcompare_old(a: f32, b: f32, tol: f32) -> bool {
 /// [`HmmerError::InvalidArg`]: crate::errors::HmmerError::InvalidArg
 pub fn g_trace(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> HmmerResult<Trace> {
     crate::dp::check_seq_args(dsq, l, gm, gx)?;
-    Ok(g_trace_unchecked(dsq, l, gm, gx))
+    let mut tr = Trace::new();
+    visit_viterbi_trace(dsq, l, gm, gx, |state, k, i| tr.append(state, k, i));
+    if tr.n != 0 {
+        tr.m = gm.m;
+        tr.l = l;
+        tr.reverse_traceback();
+    }
+    Ok(tr)
 }
 
-/// C: p7_GTrace (generic_vtrace.c)
-///
-/// [`g_trace`] without its profile and residue checks, for callers that
-/// built the profile, sequence and matrix together. An undersized matrix or
-/// sequence still gives an empty trace.
-pub(crate) fn g_trace_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> Trace {
+/// Count the core states in a Viterbi traceback for a matching sequence,
+/// profile and DP matrix.
+pub(crate) fn viterbi_alignment_length(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -> usize {
+    let mut length = 0;
+    visit_viterbi_trace(dsq, l, gm, gx, |state, _, _| {
+        length += usize::from(matches!(state, State::M | State::D | State::I));
+    });
+    length
+}
+
+/// Walk the traceback from T to S for either trace materialization or counting.
+fn visit_viterbi_trace(
+    dsq: &[Dsq],
+    l: usize,
+    gm: &Profile,
+    gx: &Gmx,
+    mut visit: impl FnMut(State, usize, usize),
+) {
     let m = gm.m;
-    let mut tr = Trace::new();
     let tol = 1e-5_f32;
     if dsq.len() <= l || !gmx_covers(gx, m, l) {
-        return tr;
+        return;
     }
 
     let mut i = l; // position in seq (1..L)
     let mut k = 0usize; // position in model (1..M)
 
-    tr.append(State::T, k, i);
-    tr.append(State::C, k, i);
+    visit(State::T, k, i);
+    visit(State::C, k, i);
     let mut sprv = State::C;
 
     while sprv != State::S {
@@ -453,8 +495,7 @@ pub(crate) fn g_trace_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -
             _ => break, // bogus state
         };
 
-        // Append this state and the current i,k to be explained.
-        tr.append(scur, k, i);
+        visit(scur, k, i);
 
         // For NCJ, we had to defer the i decrement.
         if (scur == State::N || scur == State::J || scur == State::C) && scur == sprv {
@@ -463,37 +504,6 @@ pub(crate) fn g_trace_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &Gmx) -
 
         sprv = scur;
     }
-
-    tr.m = gm.m;
-    tr.l = l;
-
-    // Faithful port of p7_trace_Reverse (p7_trace.c:1108-1151).
-    // For emit-on-transition N/C/J runs built backwards, pull residues back by
-    // one (C-,Cx,Cx,Cx -> Cx,Cx,Cx,C-) before the in-place reversal.
-    if tr.n > 0 {
-        for z in 0..(tr.n - 1) {
-            let run = (tr.st[z] == State::N && tr.st[z + 1] == State::N)
-                || (tr.st[z] == State::C && tr.st[z + 1] == State::C)
-                || (tr.st[z] == State::J && tr.st[z + 1] == State::J);
-            if run && tr.i[z] == 0 && tr.i[z + 1] > 0 {
-                tr.i[z] = tr.i[z + 1];
-                tr.i[z + 1] = 0;
-                if let Some(pp) = &mut tr.pp {
-                    pp[z] = pp[z + 1];
-                    pp[z + 1] = 0.0;
-                }
-            }
-        }
-    }
-
-    tr.st.reverse();
-    tr.k.reverse();
-    tr.i.reverse();
-    if let Some(pp) = &mut tr.pp {
-        pp.reverse();
-    }
-
-    tr
 }
 
 /// C: none (Rust-only)
@@ -580,6 +590,31 @@ pub fn alignment_display_with_pp_emission_odds(
     bg_override: Option<&[f32]>,
     emission_odds: Option<&dyn Fn(usize, usize) -> Option<f32>>,
 ) -> Option<AlignmentDisplay> {
+    display_alignment(tr, dsq, hmm, abc, pp, bg_override, emission_odds, false)
+}
+
+/// Render per-step posteriors and all optimized emission odds as C does.
+pub(crate) fn alignment_display_from_optimized_trace(
+    tr: &Trace,
+    dsq: &[Dsq],
+    hmm: &crate::hmm::Hmm,
+    abc: &Alphabet,
+    emission_odds: &dyn Fn(usize, usize) -> Option<f32>,
+) -> Option<AlignmentDisplay> {
+    display_alignment(tr, dsq, hmm, abc, None, None, Some(emission_odds), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn display_alignment(
+    tr: &Trace,
+    dsq: &[Dsq],
+    hmm: &crate::hmm::Hmm,
+    abc: &Alphabet,
+    pp: Option<&crate::dp::gmx::Gmx>,
+    bg_override: Option<&[f32]>,
+    emission_odds: Option<&dyn Fn(usize, usize) -> Option<f32>>,
+    optimized_trace: bool,
+) -> Option<AlignmentDisplay> {
     // C anchors the display window on M states ONLY (p7_alidisplay.c:108-119):
     // z1 = first p7T_M state, z2 = last p7T_M state. Interior D/I between them
     // are still emitted, but leading/trailing D and I (e.g. a `...M D D E`
@@ -588,19 +623,14 @@ pub fn alignment_display_with_pp_emission_odds(
     if tr.st.len() < tr.n || tr.k.len() < tr.n || tr.i.len() < tr.n {
         return None;
     }
-    let mut z1 = None;
-    let mut z2 = None;
-    for z in 0..tr.n {
-        if tr.st[z] == State::M {
-            if z1.is_none() {
-                z1 = Some(z);
-            }
-            z2 = Some(z);
-        }
-    }
-
-    let z1 = z1?;
-    let z2 = z2?;
+    let states = &tr.st[..tr.n];
+    let z1 = states.iter().position(|&state| state == State::M)?;
+    let z2 = states.iter().rposition(|&state| state == State::M)?;
+    let trace_pp = if optimized_trace {
+        tr.pp.as_deref()
+    } else {
+        None
+    };
     // The fields are public: reject a trace whose coordinates fall outside
     // `dsq` or the posterior matrix instead of indexing past them.
     let fits = |z: usize| match tr.st[z] {
@@ -613,13 +643,14 @@ pub fn alignment_display_with_pp_emission_odds(
         return None;
     }
 
-    let mut model = String::new();
-    let mut mline = String::new();
-    let mut aseq = String::new();
-    let mut ppline = String::new();
-    let mut rfline = String::new();
+    let columns = z2 - z1 + 1;
     let rf_annot = hmm.rf.as_ref().filter(|rf| !rf.is_empty() && rf[0] != 0);
     let has_rf = rf_annot.is_some();
+    let mut model = String::with_capacity(columns);
+    let mut mline = String::with_capacity(columns);
+    let mut aseq = String::with_capacity(columns);
+    let mut ppline = String::with_capacity(columns);
+    let mut rfline = String::with_capacity(if has_rf { columns } else { 0 });
     let mut hmmfrom = 0;
     let mut hmmto = 0;
     let mut sqfrom = 0;
@@ -680,14 +711,15 @@ pub fn alignment_display_with_pp_emission_odds(
                     } else {
                         crate::bg::AMINO_FREQUENCIES.get(x).copied().unwrap_or(0.05)
                     };
-                    let positive_emission =
-                        if let Some(get_odds) = emission_odds.filter(|_| hmm.abc_k > 4) {
-                            get_odds(k, x)
-                                .map(|odds| odds > 1.0)
-                                .unwrap_or(x < hmm.abc_k && sc > bg)
-                        } else {
-                            x < hmm.abc_k && sc > bg
-                        };
+                    let positive_emission = if let Some(get_odds) =
+                        emission_odds.filter(|_| optimized_trace || hmm.abc_k > 4)
+                    {
+                        get_odds(k, x)
+                            .map(|odds| odds > 1.0)
+                            .unwrap_or(x < hmm.abc_k && sc > bg)
+                    } else {
+                        x < hmm.abc_k && sc > bg
+                    };
                     if positive_emission {
                         mline.push('+');
                     } else {
@@ -695,7 +727,9 @@ pub fn alignment_display_with_pp_emission_odds(
                     }
                 }
                 // PP for match state
-                if let Some(pp_mx) = pp {
+                if let Some(pp_val) = trace_pp.and_then(|values| values.get(z)) {
+                    ppline.push(crate::dp::generic_optacc::pp_to_char(pp_val.min(1.0)));
+                } else if let Some(pp_mx) = pp {
                     let pp_val = pp_mx.mmx(i, k);
                     ppline.push(crate::dp::generic_optacc::pp_to_char(pp_val.min(1.0)));
                 } else {
@@ -718,7 +752,9 @@ pub fn alignment_display_with_pp_emission_odds(
                 mline.push(' ');
                 // PP for insert state: C HMMER uses the I-state posterior at
                 // (i, k). We look at pp.imx(i, k) when available, else '.'.
-                if let Some(pp_mx) = pp {
+                if let Some(pp_val) = trace_pp.and_then(|values| values.get(z)) {
+                    ppline.push(crate::dp::generic_optacc::pp_to_char(pp_val.min(1.0)));
+                } else if let Some(pp_mx) = pp {
                     let pp_val = pp_mx.imx(i, k);
                     ppline.push(crate::dp::generic_optacc::pp_to_char(pp_val.min(1.0)));
                 } else {

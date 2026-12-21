@@ -19,6 +19,7 @@
 
 use std::collections::HashSet;
 use std::io::{self, Write};
+use std::sync::Arc;
 
 use crate::alphabet::{Alphabet, AlphabetType};
 use crate::bg::Bg;
@@ -32,7 +33,7 @@ use crate::report::ReportOptions;
 use crate::search::{SearchOptions, SearchResults, SearchSession, Searcher};
 use crate::sequence::Sequence;
 use crate::sequence_query::{SequenceModelBuilder, SequenceScoring};
-use crate::tophits::{P7_IS_INCLUDED, P7_IS_NEW};
+use crate::tophits::{P7_IS_DROPPED, P7_IS_INCLUDED, P7_IS_NEW};
 use crate::trace::{State, Trace};
 
 /// Settings for [`IterativeSearch`]; `Default` equals the `jackhmmer`
@@ -45,6 +46,8 @@ pub struct IterativeSearchOptions {
     pub search: SearchOptions,
     /// How round 1 turns the query into a model (`--mx`, `--popen`, ...),
     /// and the calibration settings of every round's model (`--EmL` ...).
+    /// The scoring background is shared across construction and search in
+    /// every round.
     pub scoring: SequenceScoring,
     /// Relative sequence weighting when rebuilding (`--wpb` default,
     /// `--wgsc`, `--wblosum`, `--wnone`).
@@ -101,6 +104,7 @@ pub struct IterativeSearch {
     /// leads every round's alignment.
     query_trace: Trace,
     options: IterativeSearchOptions,
+    cli: bool,
     models: SequenceModelBuilder,
     alphabet: Alphabet,
     background: Bg,
@@ -109,7 +113,7 @@ pub struct IterativeSearch {
     prev_included: HashSet<String>,
     prev_msa_nseq: usize,
     /// The previous round's alignment, from which the next model is built.
-    msa: Option<Msa>,
+    msa: Option<Arc<Msa>>,
     state: IterationState,
 }
 
@@ -139,7 +143,25 @@ impl IterativeSearch {
         models: &SequenceModelBuilder,
         options: IterativeSearchOptions,
     ) -> HmmerResult<Self> {
-        options.search.validate()?;
+        Self::with_models_impl(query, models, options, false)
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn with_models_cli(
+        query: &Sequence,
+        models: &SequenceModelBuilder,
+        options: IterativeSearchOptions,
+    ) -> HmmerResult<Self> {
+        Self::with_models_impl(query, models, options, true)
+    }
+
+    fn with_models_impl(
+        query: &Sequence,
+        models: &SequenceModelBuilder,
+        options: IterativeSearchOptions,
+        cli: bool,
+    ) -> HmmerResult<Self> {
+        options.search.validate_for(cli)?;
         if models.alphabet().abc_type != AlphabetType::Amino {
             return Err(HmmerError::Alphabet(
                 "iterative search requires a protein score system".into(),
@@ -168,10 +190,11 @@ impl IterativeSearch {
         Ok(Self {
             query: query.clone(),
             query_trace: exact_match_trace(query.n),
-            background: Bg::new(&alphabet),
+            background: models.background().clone(),
             alphabet,
             models,
             options,
+            cli,
             round: 0,
             prev_included: HashSet::new(),
             prev_msa_nseq: 1,
@@ -237,7 +260,13 @@ impl IterativeSearch {
             }
             (hmm, Some((msa.nseq, self.prev_included.len())))
         };
-        let searcher = Searcher::for_sequence_model(hmm, &self.query, self.options.search.clone())?;
+        let searcher = Searcher::for_sequence_model(
+            hmm,
+            &self.query,
+            self.options.search.clone(),
+            &self.background,
+            self.cli,
+        )?;
         self.round = number;
         Ok(Some(Round {
             owner: self,
@@ -338,25 +367,21 @@ impl Round<'_> {
     /// `nnew_targets == 0 && msa->nseq <= prv_msa_nseq`).
     pub fn complete(self, mut results: SearchResults) -> HmmerResult<RoundResults> {
         let owner = self.owner;
-        let hmm = self.searcher.hmm();
+        let hmm = self.searcher.into_hmm();
         check_alignments_fit(&results, hmm.m)?;
         results.set_hit_status(true);
         let mut new_targets = 0usize;
         let mut included = HashSet::new();
         let mut msa_nseq = 1usize;
         for hit in &mut results.hits_mut().hits {
+            // Counted per hit, as C's name comparison does.
+            new_targets += usize::from(compare_hit_rank(
+                &mut hit.flags,
+                owner.prev_included.contains(&hit.name),
+            ));
             if hit.flags & P7_IS_INCLUDED != 0 {
-                if owner.prev_included.contains(&hit.name) {
-                    hit.flags &= !P7_IS_NEW;
-                } else {
-                    // Counted per hit, as C's name comparison does.
-                    hit.flags |= P7_IS_NEW;
-                    new_targets += 1;
-                }
                 included.insert(hit.name.clone());
                 msa_nseq += hit.dcl.iter().filter(|d| d.is_included).count();
-            } else {
-                hit.flags &= !P7_IS_NEW;
             }
         }
         let msa = crate::tophits::included_alignment(
@@ -368,15 +393,22 @@ impl Round<'_> {
             &format!("{}-i{}", owner.query.name, self.number),
         )?
         .map(|mut msa| {
+            if !owner.query.acc.is_empty() {
+                msa.acc = Some(owner.query.acc.clone());
+            }
             if !owner.query.desc.is_empty() {
                 msa.desc = Some(owner.query.desc.clone());
             }
             msa.author = Some("jackhmmer (HMMER 3.4)".to_string());
-            msa
+            Arc::new(msa)
         });
         let prev_msa_nseq = owner.prev_msa_nseq;
         let converged = new_targets == 0 && msa_nseq <= prev_msa_nseq;
-        owner.msa = msa.clone();
+        owner.msa = if !converged && self.number < owner.options.max_rounds {
+            msa.clone()
+        } else {
+            None
+        };
         owner.prev_included = included;
         owner.prev_msa_nseq = msa_nseq;
         if converged {
@@ -387,7 +419,7 @@ impl Round<'_> {
         Ok(RoundResults {
             number: self.number,
             max_rounds: owner.options.max_rounds,
-            hmm: hmm.clone(),
+            hmm,
             results,
             msa,
             new_targets,
@@ -398,13 +430,28 @@ impl Round<'_> {
     }
 }
 
+/// Update this hit's status relative to the preceding round and return
+/// whether it was newly included (C: p7_tophits_CompareRanking).
+fn compare_hit_rank(flags: &mut u32, previously_included: bool) -> bool {
+    *flags &= !P7_IS_NEW;
+    if *flags & P7_IS_INCLUDED != 0 {
+        if !previously_included {
+            *flags |= P7_IS_NEW;
+            return true;
+        }
+    } else if previously_included {
+        *flags |= P7_IS_DROPPED;
+    }
+    false
+}
+
 /// The outcome of one round.
 pub struct RoundResults {
     number: usize,
     max_rounds: usize,
     hmm: Hmm,
     results: SearchResults,
-    msa: Option<Msa>,
+    msa: Option<Arc<Msa>>,
     new_targets: usize,
     msa_nseq: usize,
     prev_msa_nseq: usize,
@@ -438,7 +485,7 @@ impl RoundResults {
     /// The query plus every included domain, aligned to the model; the
     /// next round's model is built from it.
     pub fn alignment(&self) -> Option<&Msa> {
-        self.msa.as_ref()
+        self.msa.as_deref()
     }
 
     /// C: none (Rust-only)
@@ -544,4 +591,47 @@ fn exact_match_trace(len: usize) -> Trace {
     tr.m = len;
     tr.l = len;
     tr
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tophits::P7_IS_REPORTED;
+
+    #[test]
+    fn a_hit_can_drop_below_inclusion_and_still_be_reported() {
+        let mut flags = P7_IS_REPORTED | P7_IS_INCLUDED;
+        assert!(compare_hit_rank(&mut flags, false));
+        assert_ne!(flags & P7_IS_NEW, 0);
+
+        assert!(!compare_hit_rank(&mut flags, true));
+        assert_eq!(flags & (P7_IS_NEW | P7_IS_DROPPED), 0);
+
+        flags &= !P7_IS_INCLUDED;
+        assert!(!compare_hit_rank(&mut flags, true));
+        assert_eq!(flags, P7_IS_REPORTED | P7_IS_DROPPED);
+    }
+
+    #[test]
+    fn alignment_preserves_the_query_accession() {
+        let alphabet = Alphabet::amino();
+        let mut query = Sequence::from_text(
+            "query",
+            b"HYKDNLSTQKDGPCKHVCKVTTMMQMYWRRMDHDKCMAQAKDPFNCCARRASLVVNQNPIG",
+            &alphabet,
+        )
+        .unwrap();
+        query.acc = "Q90001".into();
+        let mut target = query.clone();
+        target.name = "target".into();
+
+        let mut search = IterativeSearch::new(&query, IterativeSearchOptions::default()).unwrap();
+        let round = search.run_round(&[target]).unwrap().unwrap();
+        assert_eq!(round.alignment().unwrap().acc.as_deref(), Some("Q90001"));
+        let mut stockholm = Vec::new();
+        round.write_alignment(&mut stockholm, None).unwrap();
+        assert!(String::from_utf8(stockholm)
+            .unwrap()
+            .contains("#=GF AC Q90001\n"));
+    }
 }

@@ -3,6 +3,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+timer=(/usr/bin/time -v)
+if [[ -n "${BENCH_TIMER:-}" ]]; then timer=("$BENCH_TIMER"); fi
 
 rust_bin="${RUST_HMMER:-target/release/hmmer}"
 c_dir="${C_HMMER_DIR:-hmmer/src}"
@@ -164,7 +166,7 @@ elapsed_to_seconds() {
 run_timed() {
   local prefix="$1"
   shift
-  /usr/bin/time -v "$@" > "$out_dir/${prefix}.stdout" 2> "$out_dir/${prefix}.time"
+  "${timer[@]}" "$@" > "$out_dir/${prefix}.stdout" 2> "$out_dir/${prefix}.time"
 }
 
 append_result() {
@@ -281,6 +283,9 @@ verify_hmmpress_sidecars() {
     done
   done
 
+  for ext in h3m h3f h3p; do
+    cmp "$rust_base.$ext" "$c_base.$ext" || return 1
+  done
   require_executable "$c_dir/hmmfetch"
   "$rust_bin" fetch "$c_base" "Alpha-amylase" > "$out_dir/${case_name}.rust_fetch_c_pressed.round${round}.stdout"
   "$c_dir/hmmfetch" "$rust_base" "Alpha-amylase" > "$out_dir/${case_name}.c_fetch_rust_pressed.round${round}.stdout"
@@ -318,6 +323,7 @@ write_metadata() {
 
   {
     echo "timestamp_utc=$stamp"
+    echo "timer=${timer[*]}"
     echo "repo_root=$repo_root"
     echo "git_commit=$(git rev-parse HEAD 2>/dev/null || true)"
     echo "git_status_short_file=$status_file"
@@ -398,8 +404,8 @@ run_case() {
       hmmbuild_20aa)
         require_file "hmmer/testsuite/20aa.sto"
         record_dataset "$case_name input" "hmmer/testsuite/20aa.sto"
-        rust_args+=("$rust_out" "hmmer/testsuite/20aa.sto")
-        c_args+=("$c_out" "hmmer/testsuite/20aa.sto")
+        rust_args+=(--cpu 1 "$rust_out" "hmmer/testsuite/20aa.sto")
+        c_args+=(--cpu 1 "$c_out" "hmmer/testsuite/20aa.sto")
         ;;
       hmmalign_20aa)
         require_file "hmmer/testsuite/20aa.hmm"
@@ -497,6 +503,9 @@ run_case() {
     if [[ "$case_name" == "hmmpress_gecco_cluster1" ]]; then
       verify_hmmpress_sidecars "$case_name" "$round" "$rust_out.hmm" "$c_out.hmm" || failed=1
     fi
+    if [[ "$case_name" == makehmmerdb_dna_target ]]; then
+      [[ -s "$rust_out" ]] && cmp "$rust_out" "$c_out" || failed=1
+    fi
     for kind in "${compare_kinds[@]}"; do
       case "$kind" in
         stdout)
@@ -529,7 +538,7 @@ if should_run_case "hmmstat_gecco_cluster1"; then run_case "hmmstat_gecco_cluste
 if should_run_case "hmmconvert_gecco_cluster1"; then run_case "hmmconvert_gecco_cluster1" "hmmconvert" "convert" "stdout"; fi
 if should_run_case "hmmlogo_pkinase"; then run_case "hmmlogo_pkinase" "hmmlogo" "logo" "stdout"; fi
 if should_run_case "hmmemit_pkinase_N100"; then run_case "hmmemit_pkinase_N100" "hmmemit" "emit" "stdout"; fi
-if should_run_case "hmmsim_pkinase_N10000"; then run_case "hmmsim_pkinase_N10000" "hmmsim" "sim"; fi
+if should_run_case "hmmsim_pkinase_N10000"; then run_case "hmmsim_pkinase_N10000" "hmmsim" "sim" "stdout"; fi
 if should_run_case "alimask_20aa_modelrange"; then run_case "alimask_20aa_modelrange" "alimask" "alimask" "stdout" "primary"; fi
 if should_run_case "makehmmerdb_dna_target"; then run_case "makehmmerdb_dna_target" "makehmmerdb" "makehmmerdb"; fi
 if should_run_case "hmmpress_gecco_cluster1"; then run_case "hmmpress_gecco_cluster1" "hmmpress" "press" "stdout"; fi

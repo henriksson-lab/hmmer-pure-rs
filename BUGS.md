@@ -6,6 +6,32 @@ reproduce the behaviour of the tracked upstream commit
 port does, and why the difference is kept. Unintended divergences belong in
 `TODO.md`, not here.
 
+## Sequence database lookup with `BLASTDB`
+
+Easel documents `BLASTDB` as a search path for sequence databases. The bundled
+C executable failed to locate an ordinary FASTA file present only on that
+path. The Rust search commands follow the documented path order, trying the
+requested path first and using the first available environment path when
+needed.
+
+## Empty terminal diagonals in nucleotide search
+
+Permissive SSV thresholds can yield a zero-length diagonal at the last model
+node. The C prefix table has no entry for that position. Rust uses a zero
+prefix contribution and still applies the fixed window extension.
+
+## One-node glocal emission
+
+When a glocal sample deletes the only model node on entry, C's common
+delete-state advance goes past the end of the model. Rust ends that domain
+at the deleted node.
+
+## SSI indexes for gzipped HMM files
+
+The bundled C `hmmfetch --index` can write an SSI for a gzipped HMM file,
+but subsequent indexed fetches fail. The Rust CLI rejects indexing compressed
+HMM files and supports sequential fetches from them.
+
 ## hmmbuild: `-n` is honoured under `--singlemx`; C ignores it
 
 **Upstream behaviour.** `-n <name>` renames the input alignment before the
@@ -68,3 +94,18 @@ the precedence differs, and only when two errors are present at once.
 
 **Why it is kept.** Error precedence between independent failures is not
 part of the translation's scope. Decision recorded 2026-09-19.
+
+## hmmpress accepts gzipped HMM input
+
+C rejects gzipped inputs to `hmmpress`. The Rust CLI can press a gzip file
+because it stores model offsets in its uncompressed `.h3m` output. The
+sidecar names append their normal suffixes to the supplied path, so pressing
+`models.hmm.gz` creates `models.hmm.gz.h3m` and the other sidecars.
+
+## hmmpress validates staged sidecars before replacing a database
+
+C opens sidecars directly for writing. The Rust CLI stages and validates the
+complete set first so a malformed model or index leaves an existing database
+usable. Forced replacement requires existing sidecars to be regular files,
+since publication replaces their directory entries. C follows symlinks when
+opening sidecars for writing.

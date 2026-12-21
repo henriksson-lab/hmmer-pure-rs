@@ -69,3 +69,122 @@ fn duplicate_names_and_missing_names_are_errors() {
     unnamed.name.clear();
     assert!(HmmDatabase::press(vec![unnamed]).is_err());
 }
+
+#[test]
+fn concurrent_forced_and_normal_presses_leave_one_complete_database() {
+    use std::{
+        fs,
+        process::{Command, Stdio},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.hmm");
+    fs::copy(root().join("hmmer/tutorial/fn3.hmm"), &path).unwrap();
+    let start = |force| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_hmmer"));
+        command.arg("hmmpress");
+        if force {
+            command.arg("-f");
+        }
+        command
+            .arg(&path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let children = [
+        (true, start(true)),
+        (false, start(false)),
+        (true, start(true)),
+    ];
+    for (force, child) in children {
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        if force {
+            assert!(output.status.success(), "{error}");
+        } else if !output.status.success() {
+            assert!(error.contains("already exists"), "{error}");
+        }
+    }
+
+    let expected = HmmDatabase::press(hmmfile::read_hmm_file_auto(&path).unwrap()).unwrap();
+    let actual = ["h3m", "h3f", "h3p", "h3i"]
+        .map(|ext| fs::read(path.with_extension(format!("hmm.{ext}"))).unwrap());
+    assert_eq!(actual, press_to_memory(&expected, &path));
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+}
+
+#[test]
+fn cli_press_separates_primary_names_and_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("models.hmm");
+    let mut first = hmmfile::read_hmm_file_auto(&root().join("test_data/Globin_pfam.hmm"))
+        .unwrap()
+        .remove(0);
+    let mut second = first.clone();
+    first.name = "first".into();
+    second.name = "second".into();
+    second.acc = Some("first".into());
+
+    // The documented public constructor retains its global uniqueness rule.
+    let models = [first, second];
+    assert!(HmmDatabase::press(models.to_vec()).is_err());
+    let mut source = std::fs::File::create(&path).unwrap();
+    for model in &models {
+        hmmfile::write_hmm(&mut source, model).unwrap();
+    }
+    drop(source);
+    run_cli("hmmpress", &[path.as_os_str()]);
+    let fetched = run_cli("hmmfetch", &[path.as_os_str(), "first".as_ref()]);
+    let fetched = hmmfile::read_hmms_from_bytes(fetched.as_bytes()).unwrap();
+    assert_eq!(fetched[0].name, "first");
+    assert_eq!(fetched[0].acc, models[0].acc);
+    let db = HmmDatabase::read_pressed(&path).unwrap();
+    assert_eq!(db.len(), 2);
+    assert_eq!(db.hmms()[1].acc.as_deref(), Some("first"));
+}
+
+#[test]
+fn pressed_reader_visits_each_model_once_and_rejects_an_extra_model() {
+    use std::io::{self, Read, Seek, SeekFrom};
+    struct CountReads<R> {
+        reader: R,
+        bytes: usize,
+    }
+    impl<R: Read> Read for CountReads<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let count = self.reader.read(buf)?;
+            self.bytes += count;
+            Ok(count)
+        }
+    }
+    impl<R: Seek> Seek for CountReads<R> {
+        fn seek(&mut self, offset: SeekFrom) -> io::Result<u64> {
+            self.reader.seek(offset)
+        }
+    }
+
+    let path = models_file("read_once");
+    let db = HmmDatabase::press(hmmfile::read_hmm_file_auto(&path).unwrap()).unwrap();
+    let [m, f, p, _] = press_to_memory(&db, &path);
+    let mut models = CountReads {
+        reader: Cursor::new(&m),
+        bytes: 0,
+    };
+    let hydrated =
+        HmmDatabase::read_pressed_from(&mut models, &mut Cursor::new(&f), &mut Cursor::new(&p))
+            .unwrap();
+    assert_eq!(hydrated.len(), 3);
+    assert_eq!(models.bytes, m.len());
+
+    let mut trailing = m.clone();
+    hmmer_pure_rs::hmmfile_binary::write_binary_hmm(&mut trailing, &db.hmms()[0]).unwrap();
+    let err = HmmDatabase::read_pressed_from(
+        &mut Cursor::new(trailing),
+        &mut Cursor::new(&f),
+        &mut Cursor::new(&p),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("additional records"), "{err}");
+}

@@ -9,6 +9,8 @@
     allow(dead_code, unused_variables)
 )]
 
+use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -61,26 +63,26 @@ pub(crate) const NHMMER_FM_MIN_EXTENDED_DIAG_SCORE_BITS: f32 = 0.0;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NhmmerFmSeedConfig {
     pub(crate) max_depth: usize,
-    pub(crate) score_threshold_bits: f32,
-    pub(crate) score_density_bits: f32,
+    pub(crate) score_threshold_bits: f64,
+    pub(crate) score_density_bits: f64,
     pub(crate) drop_max_len: usize,
-    pub(crate) drop_lim_bits: f32,
+    pub(crate) drop_lim_bits: f64,
     pub(crate) consec_pos_req: usize,
     pub(crate) consensus_match_req: usize,
-    pub(crate) ssv_length: usize,
+    pub(crate) ssv_length: i32,
 }
 
 impl Default for NhmmerFmSeedConfig {
     fn default() -> Self {
         Self {
             max_depth: NHMMER_FM_SEED_MAX_DEPTH,
-            score_threshold_bits: NHMMER_FM_SEED_SCORE_THRESHOLD_BITS,
-            score_density_bits: NHMMER_FM_SEED_SCORE_DENSITY_BITS,
+            score_threshold_bits: NHMMER_FM_SEED_SCORE_THRESHOLD_BITS as f64,
+            score_density_bits: NHMMER_FM_SEED_SCORE_DENSITY_BITS as f64,
             drop_max_len: NHMMER_FM_SEED_DROP_MAX_LEN,
-            drop_lim_bits: NHMMER_FM_SEED_DROP_LIMIT_BITS,
+            drop_lim_bits: NHMMER_FM_SEED_DROP_LIMIT_BITS as f64,
             consec_pos_req: NHMMER_FM_SEED_CONSEC_POS_REQ,
             consensus_match_req: NHMMER_FM_CONSENSUS_MATCH_REQ,
-            ssv_length: NHMMER_FM_SEED_SSV_LENGTH,
+            ssv_length: NHMMER_FM_SEED_SSV_LENGTH as i32,
         }
     }
 }
@@ -221,7 +223,7 @@ pub(crate) fn parse_makehmmerdb_target_database(
         freq_cnt_b,
         block_count,
         totals,
-        sequences,
+        mut sequences,
         ambiguities,
     } = read_makehmmerdb_c_metadata_payload(&mut payload)?;
     // Each FM record has a fixed header of at least 32 bytes; bound the
@@ -272,7 +274,7 @@ pub(crate) fn parse_makehmmerdb_target_database(
     } else {
         Vec::new()
     };
-    validate_makehmmerdb_fm_records(&records_by_block, ambiguities.len())?;
+    validate_makehmmerdb_fm_records(&records_by_block, &ambiguities)?;
     if !container_index_records.is_empty() {
         validate_makehmmerdb_index_records(
             &container_index_records,
@@ -283,15 +285,16 @@ pub(crate) fn parse_makehmmerdb_target_database(
     }
     let (mut fm_index_records, raw_block_texts) = if !container_index_records.is_empty() {
         (container_index_records, Vec::new())
-    } else if !is_container {
+    } else {
+        // The current container writer puts its index extension before the
+        // embedded C stream. Its stream is self-contained, just like a
+        // native database, so use the same search records for both.
         build_raw_c_stream_fm_index_records(
             &mut records_by_block,
             &mut reverse_records_by_block,
             fwd_only,
             mapped_bytes.clone(),
         )?
-    } else {
-        (Vec::new(), Vec::new())
     };
     if !fm_index_records.is_empty() {
         let block_texts = if raw_block_texts.is_empty() {
@@ -340,9 +343,23 @@ pub(crate) fn parse_makehmmerdb_target_database(
 
     let fm_target_has_text =
         !fm_index_records.is_empty() && fm_index_records.iter().any(|record| record.has_text());
+    // Both writers append sequence metadata block by block. Skip finished
+    // blocks in that order, retaining the original lookup for other layouts.
+    let ordered_blocks = records_by_block
+        .windows(2)
+        .all(|pair| pair[0].seq_offset + pair[0].seq_count <= pair[1].seq_offset);
+    let mut remaining_blocks = records_by_block.as_slice();
     let mut out = Vec::with_capacity(sequences.len());
-    for (seq_idx, seq_meta) in sequences.iter().enumerate() {
-        let block = records_by_block
+    for (seq_idx, seq_meta) in sequences.iter_mut().enumerate() {
+        if ordered_blocks {
+            while remaining_blocks
+                .first()
+                .is_some_and(|block| block.seq_offset + block.seq_count <= seq_idx)
+            {
+                remaining_blocks = &remaining_blocks[1..];
+            }
+        }
+        let block = remaining_blocks
             .iter()
             .find(|record| {
                 seq_idx >= record.seq_offset
@@ -355,20 +372,12 @@ pub(crate) fn parse_makehmmerdb_target_database(
                     seq_meta.name
                 )
             })?;
-        let mut seq = Sequence::new();
-        seq.name = seq_meta.name.clone();
-        seq.acc = seq_meta.acc.clone();
-        seq.desc = seq_meta.desc.clone();
-        if fm_target_has_text {
-            seq.dsq = vec![DSQ_SENTINEL, DSQ_SENTINEL];
-            seq.n = seq_meta.length;
-            seq.l = seq_meta.length;
+        let (dsq, n) = if fm_target_has_text {
+            (vec![DSQ_SENTINEL, DSQ_SENTINEL], seq_meta.length)
         } else if !block.packed_text.is_empty() {
             let text =
                 unpack_dna_quads_range(&block.packed_text, seq_meta.fm_start, seq_meta.length)?;
-            seq.dsq = abc.digitize(&text);
-            seq.n = text.len();
-            seq.l = text.len();
+            (abc.digitize(&text), text.len())
         } else if let Some(bytes) = mapped_bytes
             .as_ref()
             .filter(|_| block.packed_text_bytes != 0)
@@ -380,16 +389,21 @@ pub(crate) fn parse_makehmmerdb_target_database(
             };
             let text =
                 unpack_mapped_dna_quads_range(&packed_text, seq_meta.fm_start, seq_meta.length)?;
-            seq.dsq = abc.digitize(&text);
-            seq.n = text.len();
-            seq.l = text.len();
+            (abc.digitize(&text), text.len())
         } else {
             let text = &block.text[seq_meta.fm_start..seq_meta.fm_start + seq_meta.length];
-            seq.dsq = abc.digitize(text);
-            seq.n = text.len();
-            seq.l = text.len();
-        }
-        out.push(seq);
+            (abc.digitize(text), text.len())
+        };
+        // The metadata entry only needs coordinates after the target is made.
+        out.push(Sequence {
+            name: std::mem::take(&mut seq_meta.name),
+            acc: std::mem::take(&mut seq_meta.acc),
+            desc: std::mem::take(&mut seq_meta.desc),
+            dsq,
+            n,
+            l: n,
+            taxid: -1,
+        });
     }
     Ok(NhmmerTargetDb {
         sequences: out,
@@ -649,7 +663,7 @@ pub(crate) fn parse_makehmmerdb_index_extension_mapped(
 
 pub(crate) fn validate_makehmmerdb_fm_records(
     records_by_block: &[NhmmerFmRecord],
-    ambiguity_count: usize,
+    ambiguities: &[(usize, usize)],
 ) -> Result<(), String> {
     for record in records_by_block {
         if record.seq_offset.checked_add(record.seq_count).is_none() {
@@ -658,10 +672,18 @@ pub(crate) fn validate_makehmmerdb_fm_records(
         let Some(ambig_end) = record.ambig_offset.checked_add(record.ambig_count) else {
             return Err("makehmmerdb C stream ambiguity span overflows usize".to_string());
         };
-        if ambig_end > ambiguity_count {
+        let Some(block_ambiguities) = ambiguities.get(record.ambig_offset..ambig_end) else {
             return Err(
                 "makehmmerdb C stream ambiguity span is outside metadata table".to_string(),
             );
+        };
+        // makehmmerdb appends one run at a time in each block's text order.
+        // Both candidate extraction and seed prechecks use that ordering.
+        if block_ambiguities
+            .windows(2)
+            .any(|runs| runs[0].1 >= runs[1].0)
+        {
+            return Err("makehmmerdb C stream ambiguity runs are out of order or overlap".into());
         }
         if record.overlap_bases > record.text_bases_len {
             return Err("makehmmerdb C stream overlap exceeds block text length".to_string());
@@ -897,78 +919,172 @@ pub(crate) fn build_raw_c_stream_fm_index_records(
     Ok((records, block_texts))
 }
 
-pub(crate) fn precompute_c_faithful_fm_windows(
-    target_db: &NhmmerTargetDb,
-    sequences: &[Sequence],
-    hmm: &Hmm,
-    bg: &Bg,
-    max_length: i32,
-    f1: f64,
-    config: NhmmerFmSeedConfig,
-) -> Option<Vec<[Option<Vec<NhmmerCandidateWindow>>; 2]>> {
-    if target_db.fm_index_records.is_empty() {
-        return None;
-    }
-    if !target_db
-        .fm_index_records
-        .iter()
-        .all(NhmmerFmIndexRecord::has_text)
-    {
-        return None;
-    }
+type FmBlock<'a> = (&'a NhmmerFmIndexRecord, &'a NhmmerFmIndexRecord);
+type FmScoredWindows = Vec<(usize, NhmmerScoredCandidateWindow)>;
+type FmSegmentWindows = Vec<(usize, Vec<NhmmerCandidateWindow>)>;
 
-    let mut scored_by_seq: Vec<[Vec<NhmmerScoredCandidateWindow>; 2]> = (0..sequences.len())
-        .map(|_| [Vec::new(), Vec::new()])
-        .collect();
+#[derive(Default)]
+struct FmScoredSegment<'a> {
+    windows: [Vec<NhmmerScoredCandidateWindow>; 2],
+    records: [Option<&'a NhmmerFmIndexRecord>; 2],
+}
 
-    for record in &target_db.fm_index_records {
-        let strand_idx = record.kind as usize;
-        if strand_idx > 1 {
-            continue;
+pub(crate) struct FmPreparedSegment<'a> {
+    pub(crate) index: usize,
+    pub(crate) windows: [Option<Vec<NhmmerCandidateWindow>>; 2],
+    pub(crate) records: [Option<&'a NhmmerFmIndexRecord>; 2],
+}
+
+pub(crate) struct PreparedFmSearch<'a> {
+    db: &'a NhmmerTargetDb,
+    blocks: Vec<FmBlock<'a>>,
+    scoring: PreparedFmScoring,
+    consensus: Vec<usize>,
+    alphabet_size: usize,
+}
+
+impl<'a> PreparedFmSearch<'a> {
+    pub(crate) fn new(
+        db: &'a NhmmerTargetDb,
+        hmm: &Hmm,
+        alphabet: &Alphabet,
+        bg: &Bg,
+        max_length: i32,
+        f1: f64,
+        config: NhmmerFmSeedConfig,
+    ) -> Option<Self> {
+        if db.fm_index_records.is_empty()
+            || !db
+                .fm_index_records
+                .iter()
+                .all(NhmmerFmIndexRecord::has_text)
+        {
+            return None;
         }
-        let sibling_kind = if record.kind == 0 { 1 } else { 0 };
-        let Some(sibling) = target_db
-            .fm_index_records
-            .iter()
-            .find(|r| r.block_id == record.block_id && r.kind == sibling_kind)
-        else {
-            continue;
-        };
-        let is_complement = record.kind == 1;
-        let (fmf, fmb) = if is_complement {
-            (&sibling.fm, &record.fm)
-        } else {
-            (&record.fm, &sibling.fm)
-        };
-        let Some(block_windows) = fm_ssv_collect_block_windows(
-            fmf,
-            fmb,
-            record,
-            &target_db.fm_ambiguities,
-            &target_db.fm_sequence_meta,
-            hmm,
-            bg,
-            config,
-            is_complement,
-            max_length,
-            f1,
-        ) else {
-            continue;
-        };
-        for (seq_idx, windows) in block_windows.into_iter().enumerate() {
-            if seq_idx < scored_by_seq.len() && !windows.is_empty() {
-                scored_by_seq[seq_idx][strand_idx].extend(windows);
+        let mut by_block = BTreeMap::<_, [Option<&NhmmerFmIndexRecord>; 2]>::new();
+        for record in &db.fm_index_records {
+            if record.kind <= 1 {
+                by_block.entry(record.block_id).or_default()[record.kind as usize] = Some(record);
             }
         }
+        let blocks = by_block
+            .into_values()
+            .filter_map(|pair| Some((pair[0]?, pair[1]?)))
+            .collect();
+        Some(Self {
+            db,
+            blocks,
+            scoring: PreparedFmScoring::new(hmm, bg, max_length, f1, config),
+            consensus: fm_consensus_codes(hmm, alphabet),
+            alphabet_size: alphabet.k,
+        })
     }
 
-    let mut out = Vec::with_capacity(sequences.len());
-    for (seq_idx, [watson, crick]) in scored_by_seq.into_iter().enumerate() {
-        let watson = fm_finalize_seed_windows(watson, 1, &sequences[seq_idx], hmm, bg, true);
-        let crick = fm_finalize_seed_windows(crick, 1, &sequences[seq_idx], hmm, bg, true);
-        out.push([watson, crick]);
+    pub(crate) fn samples_consensus(&self) -> bool {
+        self.consensus.iter().any(|&code| code > self.alphabet_size)
     }
-    Some(out)
+
+    pub(crate) fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn search_block(
+        &self,
+        block: FmBlock<'_>,
+        consensus: &[usize],
+        strands: [bool; 2],
+    ) -> [FmScoredWindows; 2] {
+        fm_ssv_collect_block_windows(block, self.db, &self.scoring, consensus, strands)
+    }
+
+    /// The two strands share one sampled consensus. Domain scoring for this
+    /// block must complete before sampling the next block with this RNG.
+    pub(crate) fn sampled_block(
+        &self,
+        block_idx: usize,
+        strands: [bool; 2],
+        rng: &mut crate::util::random::MersenneTwister,
+    ) -> [(&'a NhmmerFmIndexRecord, FmSegmentWindows); 2] {
+        let block = self.blocks[block_idx];
+        let consensus: Vec<_> = self
+            .consensus
+            .iter()
+            .map(|&code| {
+                if code > self.alphabet_size {
+                    rng.roll(self.alphabet_size)
+                } else {
+                    code
+                }
+            })
+            .collect();
+        let [forward, reverse] = self.search_block(block, &consensus, strands);
+        let group = |hits: FmScoredWindows| -> FmSegmentWindows {
+            let mut by_segment = BTreeMap::<usize, Vec<_>>::new();
+            for (seq_idx, window) in hits {
+                by_segment.entry(seq_idx).or_default().push(window);
+            }
+            by_segment
+                .into_iter()
+                .filter_map(|(seq_idx, windows)| {
+                    fm_order_seed_windows(windows).map(|windows| (seq_idx, windows))
+                })
+                .collect()
+        };
+        let mut reverse = group(reverse);
+        // FM diagonals follow the searched strand's coordinates. The Crick
+        // sweep visits sequence segments in reverse order within each block.
+        reverse.reverse();
+        [(block.0, group(forward)), (block.1, reverse)]
+    }
+
+    pub(crate) fn precompute_windows(
+        &self,
+        strands: [bool; 2],
+        parallel: bool,
+    ) -> Vec<FmPreparedSegment<'a>> {
+        let search_block =
+            |&block: &FmBlock<'_>| self.search_block(block, &self.consensus, strands);
+        let mut scored_by_seq = BTreeMap::<usize, FmScoredSegment<'a>>::new();
+
+        // Process a bounded batch of blocks at once. Results are sparse and
+        // collected in block order so changing worker counts preserves tie order.
+        for batch in self.blocks.chunks(32) {
+            let hits: Vec<_> = if parallel && batch.len() > 1 {
+                batch.par_iter().map(search_block).collect()
+            } else {
+                batch.iter().map(search_block).collect()
+            };
+            for block_hits in hits {
+                for (strand, hits) in block_hits.into_iter().enumerate() {
+                    for (seq_idx, window) in hits {
+                        if seq_idx < self.db.sequences.len() {
+                            scored_by_seq.entry(seq_idx).or_default().windows[strand].push(window);
+                        }
+                    }
+                }
+            }
+        }
+        // Keep the first record for each strand and segment, even when
+        // multiple record ranges cover a segment. Visit only candidates.
+        for record in &self.db.fm_index_records {
+            let strand = record.kind as usize;
+            if !strands.get(strand).copied().unwrap_or(false) {
+                continue;
+            }
+            let end = record.seq_offset + record.seq_count;
+            for (_, segment) in scored_by_seq.range_mut(record.seq_offset..end) {
+                segment.records[strand].get_or_insert(record);
+            }
+        }
+        scored_by_seq
+            .into_iter()
+            .map(|(index, segment)| FmPreparedSegment {
+                index,
+                windows: segment.windows.map(fm_order_seed_windows),
+                records: segment.records,
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -1016,7 +1132,7 @@ pub(crate) fn fm_seed_candidate_windows_with_config(
         return None;
     }
 
-    let desired_len = config.ssv_length.max(1).min(seq.n);
+    let desired_len = (config.ssv_length.max(1) as usize).min(seq.n);
     if desired_len == 0 {
         return None;
     }
@@ -1193,6 +1309,12 @@ pub(crate) fn fm_finalize_seed_windows(
             fm_extended_diagonal_passes_window_gate(seq, hmm, bg, &scored.window, scored.score_bits)
         });
     }
+    fm_order_seed_windows(windows)
+}
+
+fn fm_order_seed_windows(
+    mut windows: Vec<NhmmerScoredCandidateWindow>,
+) -> Option<Vec<NhmmerCandidateWindow>> {
     if windows.is_empty() {
         return None;
     }
@@ -1308,6 +1430,7 @@ pub(crate) fn fm_diagonal_has_complete_lod(
 ///
 /// `first` is a 0-based position in FM->T for Watson, or in revcomp(FM->T) for
 /// Crick. The returned DSQ is 1-based with sentinels at both ends.
+#[cfg(test)]
 pub(crate) fn fm_convert_range_to_dsq(
     record: &NhmmerFmIndexRecord,
     ambiguities: &[(usize, usize)],
@@ -1316,6 +1439,28 @@ pub(crate) fn fm_convert_range_to_dsq(
     is_complement: bool,
     fix_ambiguities: bool,
 ) -> Option<Vec<u8>> {
+    let mut dsq = Vec::new();
+    fm_convert_range_to_dsq_into(
+        record,
+        ambiguities,
+        first,
+        length,
+        is_complement,
+        fix_ambiguities,
+        &mut dsq,
+    )?;
+    Some(dsq)
+}
+
+pub(crate) fn fm_convert_range_to_dsq_into(
+    record: &NhmmerFmIndexRecord,
+    ambiguities: &[(usize, usize)],
+    first: usize,
+    length: usize,
+    is_complement: bool,
+    fix_ambiguities: bool,
+    dsq: &mut Vec<u8>,
+) -> Option<()> {
     let mut first = first;
     if is_complement {
         first = record
@@ -1329,7 +1474,8 @@ pub(crate) fn fm_convert_range_to_dsq(
         return None;
     }
 
-    let mut dsq = Vec::with_capacity(length + 2);
+    dsq.clear();
+    dsq.reserve(length + 2);
     dsq.push(DSQ_SENTINEL);
     if let Some(packed_text) = &record.mapped_packed_text {
         for pos in first..end {
@@ -1352,24 +1498,17 @@ pub(crate) fn fm_convert_range_to_dsq(
     }
     dsq.push(DSQ_SENTINEL);
 
-    if fix_ambiguities {
-        let range_end = end.saturating_sub(1);
-        for &(lower, upper) in ambiguities
-            .iter()
-            .skip(record.ambig_offset)
-            .take(record.ambig_count)
-        {
-            if upper < first {
-                continue;
-            }
-            if lower > range_end {
+    if fix_ambiguities && first < end {
+        let past = record.ambig_offset.checked_add(record.ambig_count)?;
+        let runs = ambiguities.get(record.ambig_offset..past)?;
+        for &(lower, upper) in fm_ambiguity_runs_from(runs, first) {
+            if lower >= end {
                 break;
             }
             let start = lower.max(first);
-            let stop = upper.min(range_end);
-            for pos in start..=stop {
-                dsq[pos - first + 1] = 15; // DNA unknown/N = Kp-3 in Easel/HMMER.
-            }
+            let stop = upper.min(end - 1);
+            // DNA unknown/N = Kp-3 in Easel/HMMER.
+            dsq[start - first + 1..=stop - first + 1].fill(15);
         }
     }
 
@@ -1388,7 +1527,7 @@ pub(crate) fn fm_convert_range_to_dsq(
         }
     }
 
-    Some(dsq)
+    Some(())
 }
 
 /// Faithful Rust counterpart of C `fm_computeSequenceOffset()`.
@@ -1450,10 +1589,14 @@ pub(crate) fn fm_get_original_position(
     }
     let segment_id = fm_compute_sequence_offset(record, seq_meta, fm_pos)?;
     let segment = seq_meta.get(segment_id)?;
-    let mut seg_pos = fm_pos.checked_sub(segment.fm_start)?.checked_add(1)?;
-    if is_complement {
-        seg_pos = segment.length.checked_sub(seg_pos)?.checked_add(1)?;
-    }
+    let offset = fm_pos.checked_sub(segment.fm_start)?;
+    // The FM reverse coordinate includes the block terminator. At the
+    // beginning of the reverse complement C reports segment position 0.
+    let seg_pos = if is_complement {
+        segment.length.checked_sub(offset)?
+    } else {
+        offset.checked_add(1)?
+    };
     let crosses_segment = seg_pos
         .checked_add(length)
         .and_then(|value| value.checked_sub(1))
@@ -1651,16 +1794,12 @@ pub(crate) fn fm_window_from_diag_any_segment(
     let fm_pos = diag.n as usize;
     let model_end = (diag.k + diag.length - 1) as usize;
     let pos = fm_get_original_position(record, seq_meta, seed_len, is_complement, fm_pos)?;
-    if pos.seg_pos == 0 {
-        return None;
-    }
     let seq_len = seq_meta.get(pos.segment_id)?.length;
-    let seq_seed_start = pos.seg_pos - 1;
-    if seq_seed_start >= seq_len {
+    if pos.seg_pos > seq_len || (!is_complement && pos.seg_pos == 0) {
         return None;
     }
     let window = NhmmerCandidateWindow {
-        n: seq_seed_start + 1,
+        n: pos.seg_pos,
         length: seed_len,
         k: model_end,
         fm_frame: Some(NhmmerCandidateFmFrame {
@@ -1686,17 +1825,19 @@ pub(crate) fn fm_window_from_diag_any_segment(
 /// Faithful Rust counterpart of C `FM_extendSeed()`: compute the candidate
 /// extension range, extract it through `fm_convertRange2DSQ()`, and keep the
 /// best-scoring sub-diagonal.
-pub(crate) fn fm_extend_seed(
+#[allow(clippy::too_many_arguments)]
+fn fm_extend_seed(
     diag: &mut crate::simd::fm_ssv::FmDiag,
     record: &NhmmerFmIndexRecord,
     ambiguities: &[(usize, usize)],
     scores: &crate::simd::fm_ssv::SsvScores,
     config: &crate::simd::fm_ssv::FmSsvConfig,
     fm_n: i64,
+    dsq: &mut Vec<u8>,
 ) -> bool {
     let m = scores.m;
     let kp = scores.kp;
-    let extend = (config.ssv_length as i32 - diag.length).max(10);
+    let extend = config.ssv_length.saturating_sub(diag.length).max(10);
 
     let mut model_start = (diag.k - extend + 1).max(1);
     let mut model_end = (diag.k + diag.length + extend - 1).min(m);
@@ -1716,16 +1857,19 @@ pub(crate) fn fm_extend_seed(
     }
 
     let is_complement = diag.complementarity == crate::simd::fm_ssv::Complementarity::Complement;
-    let Some(tmp_sq) = fm_convert_range_to_dsq(
+    if fm_convert_range_to_dsq_into(
         record,
         ambiguities,
         target_start as usize,
         (target_end - target_start + 1) as usize,
         is_complement,
         false,
-    ) else {
+        dsq,
+    )
+    .is_none()
+    {
         return false;
-    };
+    }
 
     let mut k = model_start;
     let mut n: usize = 1;
@@ -1736,7 +1880,7 @@ pub(crate) fn fm_extend_seed(
     let mut max_hit_end: i64 = n as i64;
 
     while k <= model_end {
-        let c = tmp_sq[n] as usize;
+        let c = dsq[n] as usize;
         let cidx = (k as usize) * kp + c;
         sc += scores.scores[cidx];
         if sc < 0.0 {
@@ -1758,168 +1902,176 @@ pub(crate) fn fm_extend_seed(
     true
 }
 
-/// Augment the FM candidate windows with the exact two-sweep SSV-over-FM kernel
-/// (`src/simd/fm_ssv.rs`), a faithful port of C `p7_SSVFM_longlarget` /
-/// `FM_Recurse`. The seed-then-rescore loops above only find *exact* model
-/// k-mers in the FM index; this walks the FM index accumulating SSV score over
-/// the *actual* target characters, so it recovers weak diagonals with no exact
-/// high-scoring k-mer match — the historical sensitivity gap vs C.
-///
-/// All score-valued inputs are in NATS (`ln(p/q)`; bit thresholds * ln2),
-/// mirroring C's `ssv_scores_f` / `fm_cfg` units. The kernel only emits seed
-/// *coordinates*; they are turned into windows by the existing validated
-/// `fm_push_seed_window` (which re-scores in bits and whose downstream MSV/Vit/
-/// Fwd gates filter false positives), so the unit choice stays isolated to the
-/// kernel.
-///
-/// `is_complement` selects the strand. The caller passes `fmf` = the block's
-/// kind=0 (reversed-text) index and `fmb` = its kind=1 (forward-text) index for
-/// either strand, and `record` = the strand's own record (kind=0 for Watson,
-/// kind=1 for Crick) used for coordinate mapping. The Crick coordinate matches
-/// C's complement `fm_getOriginalPosition` conversion (validated against
-/// bundled C).
-///
-/// To mirror C `p7_SSVFM_longlarget`, the extended diagonals are filtered by the
-/// Gumbel-derived `sc_thresh` (computed from `max_length`, `f1`, and the model's
-/// MSV evalue parameters) before becoming windows — without it, the exhaustive
-/// kernel's extra raw seeds would survive the lenient seed-then-rescore `>0`
-/// window gate and produce hits C never reports.
-///
-/// Returns `true` when the C-faithful `FM_extendSeed` extension path was taken.
-/// In that mode the augment alone reproduces C `p7_SSVFM_longlarget`'s window
-/// list, so the caller drops the Rust-only seed sources and skips the seed
-/// pre-merge / window gate (`fm_finalize_seed_windows`), matching C's residue
-/// counters. Returns `false` for the fallback (seed-then-rescore) path, where
-/// those Rust-specific guards stay in place.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fm_ssv_collect_block_windows(
-    fmf: &FmIndex,
-    fmb: &FmIndex,
-    record: &NhmmerFmIndexRecord,
-    ambiguities: &[(usize, usize)],
-    seq_meta: &[NhmmerFmSequenceMeta],
-    hmm: &Hmm,
-    bg: &Bg,
-    config: NhmmerFmSeedConfig,
-    is_complement: bool,
-    max_length: i32,
-    f1: f64,
-) -> Option<Vec<Vec<NhmmerScoredCandidateWindow>>> {
-    use crate::simd::fm_ssv;
-    let m = hmm.m;
-    if m == 0 || !record.has_text() {
-        return None;
-    }
-    let kp = 4usize;
-    let ln2 = std::f32::consts::LN_2;
+// C's parser multiplies each double option by log(2), then stores the
+// result in FM_CFG's float field before the kernel applies the score ratio.
+fn fm_bits_to_nats(bits: f64) -> f32 {
+    (bits * crate::util::cmath::ESL_CONST_LOG2) as f32
+}
 
-    let mut scores = fm_ssv::SsvScores::new(m as i32, kp);
-    let mut best_sc_sum = 0.0f64;
-    for k in 1..=m {
-        let mut best = 0.0f32;
-        for x in 0..kp {
-            let p = hmm
-                .mat
-                .get(k)
-                .and_then(|r| r.get(x))
-                .copied()
-                .unwrap_or(0.0);
-            let q = bg.f.get(x).copied().unwrap_or(0.0);
-            let v = if p > 0.0 && q > 0.0 {
-                ((p as f64) / (q as f64)).ln() as f32
-            } else {
-                -1.0e9
-            };
-            scores.set(k as i32, x, v);
-            if v > best {
-                best = v;
+// The two-sweep C kernel uses the same model scoring tables for every FM block.
+struct PreparedFmScoring {
+    scores: crate::simd::fm_ssv::SsvScores,
+    lookahead: crate::simd::fm_ssv::OptExt,
+    alphabet: crate::simd::fm_ssv::FmAlphabet,
+    config: crate::simd::fm_ssv::FmSsvConfig,
+    seed_threshold_nats: f32,
+    window_threshold_nats: f32,
+}
+
+impl PreparedFmScoring {
+    fn new(hmm: &Hmm, bg: &Bg, max_length: i32, f1: f64, config: NhmmerFmSeedConfig) -> Self {
+        use crate::simd::fm_ssv;
+        let m = hmm.m;
+        let kp = 4usize;
+        let ln2 = std::f32::consts::LN_2;
+
+        let mut scores = fm_ssv::SsvScores::new(m as i32, kp);
+        let mut best_sc_sum = 0.0f32;
+        for k in 1..=m {
+            let mut best = 0.0f32;
+            for x in 0..kp {
+                let p = hmm
+                    .mat
+                    .get(k)
+                    .and_then(|r| r.get(x))
+                    .copied()
+                    .unwrap_or(0.0);
+                let q = bg.f.get(x).copied().unwrap_or(0.0);
+                let v = if p > 0.0 && q > 0.0 {
+                    ((p as f64) / (q as f64)).ln() as f32
+                } else {
+                    -1.0e9
+                };
+                scores.set(k as i32, x, v);
+                if v > best {
+                    best = v;
+                }
             }
+            best_sc_sum += best;
         }
-        best_sc_sum += best as f64;
-    }
 
-    let cons_bytes = nhmmer_consensus_bytes(hmm);
-    let mut consensus = vec![0usize; m + 1];
-    for (i, &b) in cons_bytes.iter().enumerate().take(m) {
-        consensus[i + 1] = match b {
-            b'C' => 1,
-            b'G' => 2,
-            b'T' => 3,
-            _ => 0,
+        let best_sc_avg = ((best_sc_sum as f64 / (m as f64).sqrt()) as f32).max(5.0);
+        let ratio = (best_sc_avg as f64 / 7.0).min(1.0) as f32;
+        let sc_thresh_fm = fm_bits_to_nats(config.score_threshold_bits) * ratio;
+        let fm_config = fm_ssv::FmSsvConfig {
+            max_depth: config.max_depth,
+            drop_max_len: config.drop_max_len,
+            drop_lim: fm_bits_to_nats(config.drop_lim_bits),
+            consec_pos_req: config.consec_pos_req,
+            consensus_match_req: config.consensus_match_req,
+            score_density_req: fm_bits_to_nats(config.score_density_bits),
+            ssv_length: config.ssv_length,
         };
+
+        let sc_thresh_bits = {
+            let ml = max_length.max(1) as f32;
+            let tloop_total = (ml / (ml + 3.0)).ln() * ml;
+            let tmove = (3.0 / (ml + 3.0)).ln();
+            let tbmk = (2.0 / (m as f32 * (m as f32 + 1.0))).ln();
+            let tec = (1.0f32 / 2.0).ln();
+            let mut bg_ml = bg.clone();
+            bg_ml.set_length(ml as usize);
+            let nullsc = bg_ml.null_one(ml as usize);
+            let mmu = hmm.evparam[p7hmm::P7_MMU] as f64;
+            let mlambda = hmm.evparam[p7hmm::P7_MLAMBDA] as f64;
+            let inv_p = crate::stats::gumbel::invsurv(f1, mmu, mlambda) as f32;
+            let sc_thresh_nats = inv_p * ln2 + nullsc - (tmove + tloop_total + tmove + tbmk + tec);
+            sc_thresh_nats / ln2
+        };
+
+        Self {
+            lookahead: fm_ssv::OptExt::build(&scores),
+            scores,
+            alphabet: fm_ssv::FmAlphabet::dna(),
+            config: fm_config,
+            seed_threshold_nats: sc_thresh_fm,
+            window_threshold_nats: sc_thresh_bits * ln2,
+        }
     }
+}
 
-    let best_sc_avg = (best_sc_sum / (m as f64).sqrt()).max(5.0);
-    let ratio = (best_sc_avg / 7.0).min(1.0) as f32;
-    let sc_thresh_fm = config.score_threshold_bits * ratio * ln2;
-    let fm_config = fm_ssv::FmSsvConfig {
-        max_depth: config.max_depth,
-        drop_max_len: config.drop_max_len,
-        drop_lim: config.drop_lim_bits * ln2,
-        consec_pos_req: config.consec_pos_req,
-        consensus_match_req: config.consensus_match_req,
-        score_density_req: config.score_density_bits * ln2,
-        ssv_length: config.ssv_length.max(1),
-    };
-
-    let sc_thresh_bits = {
-        let ml = max_length.max(1) as f32;
-        let tloop_total = (ml / (ml + 3.0)).ln() * ml;
-        let tmove = (3.0 / (ml + 3.0)).ln();
-        let tbmk = (2.0 / (m as f32 * (m as f32 + 1.0))).ln();
-        let tec = (1.0f32 / 2.0).ln();
-        let mut bg_ml = bg.clone();
-        bg_ml.set_length(ml as usize);
-        let nullsc = bg_ml.null_one(ml as usize);
-        let mmu = hmm.evparam[p7hmm::P7_MMU] as f64;
-        let mlambda = hmm.evparam[p7hmm::P7_MLAMBDA] as f64;
-        let inv_p = crate::stats::gumbel::invsurv(f1, mmu, mlambda) as f32;
-        let sc_thresh_nats = inv_p * ln2 + nullsc - (tmove + tloop_total + tmove + tbmk + tec);
-        sc_thresh_nats / ln2
-    };
-
-    let want = if is_complement {
-        fm_ssv::Complementarity::Complement
+fn fm_consensus_codes(hmm: &Hmm, alphabet: &Alphabet) -> Vec<usize> {
+    let inferred;
+    let consensus = if let Some(consensus) = hmm.consensus.as_deref() {
+        consensus.get(1..).unwrap_or_default()
     } else {
-        fm_ssv::Complementarity::NoComplement
+        inferred = nhmmer_consensus_bytes(hmm);
+        &inferred
     };
-    let alph = fm_ssv::FmAlphabet::dna();
-    let diags = fm_ssv::fm_get_seeds(
-        fmf,
-        fmb,
-        &alph,
-        &scores,
-        &consensus,
-        sc_thresh_fm,
-        &fm_config,
-        !is_complement,
-        is_complement,
-    );
+    let mut codes = Vec::with_capacity(hmm.m + 1);
+    codes.push(0); // Model positions are 1-based.
+    for node in 0..hmm.m {
+        let code = consensus
+            .get(node)
+            .and_then(|&ch| alphabet.inmap.get(ch as usize))
+            .copied()
+            .unwrap_or(crate::alphabet::DSQ_ILLEGAL);
+        codes.push(code as usize);
+    }
+    codes
+}
 
-    let mut out: Vec<Vec<NhmmerScoredCandidateWindow>> =
-        (0..seq_meta.len()).map(|_| Vec::new()).collect();
-    let fm_n = record.fm.bwt_len() as i64;
+fn fm_ssv_collect_block_windows(
+    (forward, reverse): FmBlock<'_>,
+    db: &NhmmerTargetDb,
+    scoring: &PreparedFmScoring,
+    consensus: &[usize],
+    strands: [bool; 2],
+) -> [FmScoredWindows; 2] {
+    use crate::simd::fm_ssv;
+    let mut out = [Vec::new(), Vec::new()];
+    if strands == [false, false] {
+        return out;
+    }
+    let diags = fm_ssv::fm_get_seeds_with_lookahead(
+        &forward.fm,
+        &reverse.fm,
+        &scoring.alphabet,
+        &scoring.scores,
+        &scoring.lookahead,
+        consensus,
+        scoring.seed_threshold_nats,
+        &scoring.config,
+        !strands[1],
+        !strands[0],
+    );
+    let records = [forward, reverse];
+    let fm_n = forward.fm.bwt_len() as i64;
+    let mut dsq = Vec::new();
     for mut diag in diags {
-        if diag.complementarity != want || diag.length <= 0 || diag.k < 1 {
+        if diag.length <= 0 || diag.k < 1 {
             continue;
         }
-        if !fm_extend_seed(&mut diag, record, ambiguities, &scores, &fm_config, fm_n) {
+        let strand = usize::from(diag.complementarity == fm_ssv::Complementarity::Complement);
+        let record = records[strand];
+        if !fm_extend_seed(
+            &mut diag,
+            record,
+            &db.fm_ambiguities,
+            &scoring.scores,
+            &scoring.config,
+            fm_n,
+            &mut dsq,
+        ) {
             continue;
         }
-        if diag.length <= 0 || diag.score < sc_thresh_bits * ln2 {
+        if diag.length <= 0
+            || diag
+                .score
+                .partial_cmp(&scoring.window_threshold_nats)
+                .is_none_or(|order| order.is_lt())
+        {
             continue;
         }
         let model_end = (diag.k + diag.length - 1) as usize;
-        if model_end == 0 || model_end > hmm.m || diag.n < 0 {
+        if model_end == 0 || model_end > scoring.scores.m as usize || diag.n < 0 {
             continue;
         }
-        if let Some((seq_idx, window)) = fm_window_from_diag_any_segment(record, seq_meta, &diag) {
-            if let Some(windows) = out.get_mut(seq_idx) {
-                windows.push(window);
-            }
+        if let Some(window) = fm_window_from_diag_any_segment(record, &db.fm_sequence_meta, &diag) {
+            out[strand].push(window);
         }
     }
-    Some(out)
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1953,7 +2105,7 @@ pub(crate) fn fm_ssv_augment_windows(
 
     // ssv_scores_f in NATS: ln(mat[k][x] / bg[x]), per model node k and base x.
     let mut scores = fm_ssv::SsvScores::new(m as i32, kp);
-    let mut best_sc_sum = 0.0f64;
+    let mut best_sc_sum = 0.0f32;
     for k in 1..=m {
         let mut best = 0.0f32;
         for x in 0..kp {
@@ -1974,7 +2126,7 @@ pub(crate) fn fm_ssv_augment_windows(
                 best = v;
             }
         }
-        best_sc_sum += best as f64;
+        best_sc_sum += best;
     }
 
     // Consensus codes (0..3) from the model's consensus residues.
@@ -1992,18 +2144,18 @@ pub(crate) fn fm_ssv_augment_windows(
     // sc_thresh_ratio (C nhmmer.c:996-1007): best_sc_avg = sum(max match score)/
     // sqrt(M) in nats, floored at 5; ratio = min(best_sc_avg/7, 1). Then
     // sc_threshFM = user scthreshFM (bits) * ratio, in nats.
-    let best_sc_avg = (best_sc_sum / (m as f64).sqrt()).max(5.0);
-    let ratio = (best_sc_avg / 7.0).min(1.0) as f32;
-    let sc_thresh_fm = config.score_threshold_bits * ratio * ln2;
+    let best_sc_avg = ((best_sc_sum as f64 / (m as f64).sqrt()) as f32).max(5.0);
+    let ratio = (best_sc_avg as f64 / 7.0).min(1.0) as f32;
+    let sc_thresh_fm = fm_bits_to_nats(config.score_threshold_bits) * ratio;
 
     let fm_config = fm_ssv::FmSsvConfig {
         max_depth: config.max_depth,
         drop_max_len: config.drop_max_len,
-        drop_lim: config.drop_lim_bits * ln2,
+        drop_lim: fm_bits_to_nats(config.drop_lim_bits),
         consec_pos_req: config.consec_pos_req,
         consensus_match_req: config.consensus_match_req,
-        score_density_req: config.score_density_bits * ln2,
-        ssv_length: config.ssv_length.max(1),
+        score_density_req: fm_bits_to_nats(config.score_density_bits),
+        ssv_length: config.ssv_length,
     };
 
     // C `p7_SSVFM_longlarget` window threshold `sc_thresh`: the score an
@@ -2054,6 +2206,7 @@ pub(crate) fn fm_ssv_augment_windows(
     // `FmIndex::n` stores only the biological text length, so use the serialized
     // BWT length for faithful FM_extendSeed coordinates.
     let fm_n = record.fm.bwt_len() as i64;
+    let mut dsq = Vec::new();
     for mut diag in diags {
         if diag.complementarity != want || diag.length <= 0 {
             continue;
@@ -2066,7 +2219,15 @@ pub(crate) fn fm_ssv_augment_windows(
             // Faithful C `FM_extendSeed`: extract the diagonal range through
             // `fm_convertRange2DSQ`, extend it with the SSV score table, then
             // window from the extended coordinates.
-            if !fm_extend_seed(&mut diag, record, ambiguities, &scores, &fm_config, fm_n) {
+            if !fm_extend_seed(
+                &mut diag,
+                record,
+                ambiguities,
+                &scores,
+                &fm_config,
+                fm_n,
+                &mut dsq,
+            ) {
                 continue;
             }
             // `scores`/`diag.score` are in NATS; `sc_thresh_bits` is in BITS.
@@ -2442,6 +2603,14 @@ pub(crate) fn fm_seed_is_wholly_in_leading_overlap(
     record.overlap_bases > 0 && seed_end <= record.overlap_bases
 }
 
+/// C: fm_findOverlappingAmbiguityBlock (hmmer/src/fm_general.c).
+/// Each block has disjoint, position-ordered ambiguity runs. Skip runs
+/// ending before the first requested position, including on Crick.
+fn fm_ambiguity_runs_from(runs: &[(usize, usize)], first: usize) -> &[(usize, usize)] {
+    let start = runs.partition_point(|&(_, end)| end < first);
+    &runs[start..]
+}
+
 pub(crate) fn fm_seed_overlaps_ambiguity(
     ambiguities: &[(usize, usize)],
     ambig_offset: usize,
@@ -2452,16 +2621,12 @@ pub(crate) fn fm_seed_overlaps_ambiguity(
     let Some(ambig_end) = ambig_offset.checked_add(ambig_count) else {
         return true;
     };
-    if ambig_end > ambiguities.len() {
+    let Some(runs) = ambiguities.get(ambig_offset..ambig_end) else {
         return true;
-    }
-    for &(lower, upper) in &ambiguities[ambig_offset..ambig_end] {
-        let ambiguity_end = upper.saturating_add(1);
-        if seed_start < ambiguity_end && seed_end > lower {
-            return true;
-        }
-    }
-    false
+    };
+    fm_ambiguity_runs_from(runs, seed_start)
+        .first()
+        .is_some_and(|&(lower, _)| lower < seed_end)
 }
 
 pub(crate) fn reverse_complement_dna_seed(seed: &[u8]) -> Vec<u8> {
@@ -2534,7 +2699,7 @@ impl NhmmerFmScoreState {
             nhmmer_next_consec_consensus(consensus_codes, node, code, self.consec_consensus);
         let (max_score_bits, score_peak_len) = if score_bits > self.max_score_bits {
             (score_bits, depth)
-        } else if score_bits >= self.max_score_bits - config.drop_lim_bits {
+        } else if score_bits >= self.max_score_bits - config.drop_lim_bits as f32 {
             (self.max_score_bits, depth)
         } else {
             (self.max_score_bits, self.score_peak_len)
@@ -2550,7 +2715,7 @@ impl NhmmerFmScoreState {
     }
 
     pub(crate) fn reaches_seed(self, config: NhmmerFmSeedConfig) -> bool {
-        self.score_bits >= config.score_threshold_bits
+        self.score_bits >= config.score_threshold_bits as f32
             || (config.consensus_match_req > 0
                 && self.consec_consensus == config.consensus_match_req)
     }
@@ -2573,10 +2738,10 @@ impl NhmmerFmScoreState {
         self.score_bits <= 0.0
             || depth == max_len
             || (config.drop_max_len > 0 && depth == self.score_peak_len + config.drop_max_len)
-            || (self.score_bits < config.score_threshold_bits
+            || (self.score_bits < config.score_threshold_bits as f32
                 && depth > 4
                 && depth > self.consec_consensus
-                && self.score_bits / (depth as f32) < config.score_density_bits)
+                && self.score_bits / (depth as f32) < config.score_density_bits as f32)
             || (config.consec_pos_req > 0
                 && self.max_consec_pos < config.consec_pos_req
                 && config.consec_pos_req.saturating_sub(self.consec_pos)
@@ -3066,7 +3231,8 @@ pub(crate) fn fm_model_score_seed_dfs(
 
     let depth = current.len() + 1;
     let remaining_after = max_len - depth;
-    if state.score_bits + best_suffix[node][remaining_after + 1] < config.score_threshold_bits
+    if state.score_bits + best_suffix[node][remaining_after + 1]
+        < config.score_threshold_bits as f32
         && !state.can_reach_consensus_seed(remaining_after + 1, config)
     {
         return;
@@ -3088,7 +3254,8 @@ pub(crate) fn fm_model_score_seed_dfs(
             continue;
         }
         let tail_len = max_len - depth;
-        if next_state.score_bits + best_suffix[node + 1][tail_len] < config.score_threshold_bits
+        if next_state.score_bits + best_suffix[node + 1][tail_len]
+            < config.score_threshold_bits as f32
             && !next_state.can_reach_consensus_seed(tail_len, config)
         {
             continue;
@@ -3167,7 +3334,8 @@ pub(crate) fn fm_model_score_seed_reverse_dfs(
 
     let depth = current_rev.len() + 1;
     let remaining_after = max_len - depth;
-    if state.score_bits + best_prefix[node][remaining_after + 1] < config.score_threshold_bits
+    if state.score_bits + best_prefix[node][remaining_after + 1]
+        < config.score_threshold_bits as f32
         && !state.can_reach_consensus_seed(remaining_after + 1, config)
     {
         return;
@@ -3189,7 +3357,8 @@ pub(crate) fn fm_model_score_seed_reverse_dfs(
             continue;
         }
         let tail_len = max_len - depth;
-        if next_state.score_bits + best_prefix[node - 1][tail_len] < config.score_threshold_bits
+        if next_state.score_bits + best_prefix[node - 1][tail_len]
+            < config.score_threshold_bits as f32
             && !next_state.can_reach_consensus_seed(tail_len, config)
         {
             continue;
@@ -3297,7 +3466,8 @@ pub(crate) fn nhmmer_score_seed_dfs(
 
     let depth = current.len() + 1;
     let remaining_after = max_len - depth;
-    if state.score_bits + best_suffix[node][remaining_after + 1] < config.score_threshold_bits
+    if state.score_bits + best_suffix[node][remaining_after + 1]
+        < config.score_threshold_bits as f32
         && !state.can_reach_consensus_seed(remaining_after + 1, config)
     {
         return;
@@ -3319,7 +3489,8 @@ pub(crate) fn nhmmer_score_seed_dfs(
             continue;
         }
         let tail_len = max_len - depth;
-        if next_state.score_bits + best_suffix[node + 1][tail_len] < config.score_threshold_bits
+        if next_state.score_bits + best_suffix[node + 1][tail_len]
+            < config.score_threshold_bits as f32
             && !next_state.can_reach_consensus_seed(tail_len, config)
         {
             continue;
@@ -3383,7 +3554,8 @@ pub(crate) fn nhmmer_score_seed_reverse_dfs(
 
     let depth = current_rev.len() + 1;
     let remaining_after = max_len - depth;
-    if state.score_bits + best_prefix[node][remaining_after + 1] < config.score_threshold_bits
+    if state.score_bits + best_prefix[node][remaining_after + 1]
+        < config.score_threshold_bits as f32
         && !state.can_reach_consensus_seed(remaining_after + 1, config)
     {
         return;
@@ -3405,7 +3577,8 @@ pub(crate) fn nhmmer_score_seed_reverse_dfs(
             continue;
         }
         let tail_len = max_len - depth;
-        if next_state.score_bits + best_prefix[node - 1][tail_len] < config.score_threshold_bits
+        if next_state.score_bits + best_prefix[node - 1][tail_len]
+            < config.score_threshold_bits as f32
             && !next_state.can_reach_consensus_seed(tail_len, config)
         {
             continue;
@@ -3905,18 +4078,22 @@ pub(crate) fn advance_makehmmerdb_cursor(
 }
 
 pub(crate) fn read_nul_string<R: Read>(cursor: &mut R, len: usize) -> Result<String, String> {
-    let mut bytes = vec![0u8; len + 1];
+    let mut bytes = vec![0u8; len];
+    let mut terminator = [0];
     cursor
         .read_exact(&mut bytes)
+        .and_then(|()| cursor.read_exact(&mut terminator))
         .map_err(|e| format!("truncated makehmmerdb string: {e}"))?;
-    if bytes[len] != 0 {
+    if terminator[0] != 0 {
         return Err("makehmmerdb string is missing NUL terminator".to_string());
     }
-    if bytes[..len].contains(&0) {
+    if bytes.contains(&0) {
         return Err("makehmmerdb string contains embedded NUL byte".to_string());
     }
-    String::from_utf8(bytes[..len].to_vec())
-        .map_err(|e| format!("makehmmerdb string is not UTF-8: {e}"))
+    // C stores header text as bytes. Use the same lossy conversion as
+    // SeqFile for labels that cannot be represented directly as Rust strings.
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 pub(crate) fn makehmmerdb_remaining(cursor: &Cursor<&[u8]>) -> usize {

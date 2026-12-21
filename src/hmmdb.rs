@@ -8,7 +8,7 @@
 //! [`HmmDatabase::read_pressed_from`] read them back.
 
 use std::collections::HashSet;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, BufReader, Read, Seek, Write};
 use std::path::Path;
 
 use crate::alphabet::{Alphabet, AlphabetType};
@@ -79,11 +79,7 @@ impl HmmDatabase {
         crate::util::simd_env::init();
         let profiles = hmms
             .iter()
-            .map(|hmm| {
-                let mut gm = Profile::new(hmm.m, &abc);
-                profile::profile_config(hmm, &bg, &mut gm, 400, P7_LOCAL)?;
-                OProfile::convert(&gm)
-            })
+            .map(|hmm| press_profile(hmm, &abc, &bg))
             .collect::<HmmerResult<_>>()?;
         Ok(Self { hmms, profiles })
     }
@@ -93,11 +89,11 @@ impl HmmDatabase {
     /// Read the pressed database `hmm_path.h3m/.h3f/.h3p` (the files
     /// `hmmpress hmm_path` wrote), checking that they agree.
     pub fn read_pressed(hmm_path: &Path) -> HmmerResult<Self> {
-        let h3m = pressed::pressed_h3m_path(hmm_path);
-        let hmms = hmmfile_binary::read_binary_hmm_file(&h3m)?;
-        let profiles = pressed::read_pressed_oprofiles(hmm_path)?;
-        pressed::validate_pressed_oprofiles_match_hmms(&hmms, &profiles)?;
-        Ok(Self { hmms, profiles })
+        let [h3f, h3p, _, h3m] = pressed::pressed_sidecar_paths(hmm_path);
+        let mut h3m = BufReader::new(std::fs::File::open(h3m)?);
+        let mut h3f = BufReader::new(std::fs::File::open(h3f)?);
+        let mut h3p = BufReader::new(std::fs::File::open(h3p)?);
+        Self::read_pressed_from(&mut h3m, &mut h3f, &mut h3p)
     }
 
     /// C: none (Rust-only)
@@ -121,10 +117,8 @@ impl HmmDatabase {
         F: Read + Seek,
         P: Read + Seek,
     {
-        let hmms = hmmfile_binary::read_binary_hmms(h3m)?;
-        h3m.rewind().map_err(HmmerError::Io)?;
-        let profiles = pressed::read_pressed_oprofiles_from(h3f, h3p, h3m)?;
-        pressed::validate_pressed_oprofiles_match_hmms(&hmms, &profiles)?;
+        h3m.rewind()?;
+        let (hmms, profiles) = pressed::read_pressed_pairs_from(h3f, h3p, h3m)?;
         Ok(Self { hmms, profiles })
     }
 
@@ -151,21 +145,12 @@ impl HmmDatabase {
         P: Write,
         I: Write,
     {
-        let mut m = Counting::new(h3m);
-        let mut f = Counting::new(h3f);
-        let mut p = Counting::new(h3p);
-        let mut records = Vec::with_capacity(self.hmms.len());
+        let mut writer = PressedWriter::new(h3m, h3f, h3p);
+        writer.records.reserve(self.hmms.len());
         for (hmm, om) in self.hmms.iter().zip(&self.profiles) {
-            let offsets = [m.position()?, f.position()?, p.position()?];
-            records.push((hmm.name.clone(), hmm.acc.clone(), offsets[0] as u64));
-            hmmfile_binary::write_binary_hmm(&mut m, hmm)?;
-            pressed::write_h3f_record(&mut f, hmm, om, offsets)?;
-            pressed::write_h3p_record(&mut p, hmm, om)?;
+            writer.add(hmm, om)?;
         }
-        let stored = crate::ssi::path_file_name(hmm_file);
-        let (names, accessions) =
-            crate::ssi::write_hmm_ssi_records_to(h3i, hmm_file, &stored, records)?;
-        Ok(PressedIndexCounts { names, accessions })
+        writer.finish(h3i, hmm_file)
     }
 
     /// C: none (Rust-only)
@@ -213,28 +198,120 @@ impl HmmDatabase {
 fn prevalidate_index_keys(hmms: &[Hmm]) -> HmmerResult<()> {
     let mut keys = HashSet::new();
     for (idx, hmm) in hmms.iter().enumerate() {
-        if hmm.name.is_empty() {
+        check_index_name(hmm, idx, &mut keys)?;
+        check_index_accession(hmm, &mut keys)?;
+    }
+    Ok(())
+}
+
+fn check_index_name(hmm: &Hmm, idx: usize, keys: &mut HashSet<String>) -> HmmerResult<()> {
+    if hmm.name.is_empty() {
+        return Err(HmmerError::Format(format!(
+            "Every HMM must have a name to be indexed. Failed to find name of HMM #{}",
+            idx + 1
+        )));
+    }
+    if !keys.insert(hmm.name.clone()) {
+        return Err(HmmerError::Format(format!(
+            "HMM name {} occurs more than once",
+            hmm.name
+        )));
+    }
+    Ok(())
+}
+
+fn check_index_accession(hmm: &Hmm, keys: &mut HashSet<String>) -> HmmerResult<()> {
+    if let Some(acc) = &hmm.acc {
+        if !acc.is_empty() && !keys.insert(acc.clone()) {
             return Err(HmmerError::Format(format!(
-                "Every HMM must have a name to be indexed. Failed to find name of HMM #{}",
-                idx + 1
+                "HMM accession {} occurs more than once",
+                acc
             )));
-        }
-        if !keys.insert(hmm.name.clone()) {
-            return Err(HmmerError::Format(format!(
-                "HMM name {} occurs more than once",
-                hmm.name
-            )));
-        }
-        if let Some(acc) = &hmm.acc {
-            if !acc.is_empty() && !keys.insert(acc.clone()) {
-                return Err(HmmerError::Format(format!(
-                    "HMM accession {} occurs more than once",
-                    acc
-                )));
-            }
         }
     }
     Ok(())
+}
+
+fn press_profile(hmm: &Hmm, abc: &Alphabet, bg: &Bg) -> HmmerResult<OProfile> {
+    let mut gm = Profile::new(hmm.m, abc);
+    profile::profile_config_with_alphabet(hmm, bg, &mut gm, abc, 400, P7_LOCAL)?;
+    OProfile::convert(&gm)
+}
+
+/// Write models and profiles immediately, retaining only the SSI key table.
+#[cfg(feature = "cli")]
+pub(crate) fn write_pressed_stream<M: Write, F: Write, P: Write, I: Write>(
+    models: impl IntoIterator<Item = HmmerResult<Hmm>>,
+    h3m: &mut M,
+    h3f: &mut F,
+    h3p: &mut P,
+    h3i: &mut I,
+    hmm_file: &Path,
+) -> HmmerResult<PressedIndexCounts> {
+    crate::util::simd_env::init();
+    let mut model_env: Option<(Alphabet, Bg)> = None;
+    let mut writer = PressedWriter::new(h3m, h3f, h3p);
+    // Easel SSI stores names and accessions in distinct tables. A primary
+    // name wins lookup if the same string also exists in the alias table.
+    let mut names = HashSet::new();
+    let mut accessions = HashSet::new();
+    for (idx, model) in models.into_iter().enumerate() {
+        let model = model?;
+        check_index_name(&model, idx, &mut names)?;
+        check_index_accession(&model, &mut accessions)?;
+        let (abc, bg) = match &model_env {
+            Some(env) => env,
+            None => {
+                let abc = Alphabet::new(model.abc_type)?;
+                let mut bg = Bg::new(&abc);
+                bg.set_length(400);
+                model_env.insert((abc, bg))
+            }
+        };
+        if model.abc_type != abc.abc_type {
+            return Err(HmmerError::Alphabet(format!(
+                "model {} has a different alphabet from the first model",
+                model.name
+            )));
+        }
+        let om = press_profile(&model, abc, bg)?;
+        writer.add(&model, &om)?;
+    }
+    writer.finish(h3i, hmm_file)
+}
+
+struct PressedWriter<'a, M: Write, F: Write, P: Write> {
+    m: Counting<'a, M>,
+    f: Counting<'a, F>,
+    p: Counting<'a, P>,
+    records: Vec<(String, Option<String>, u64)>,
+}
+
+impl<'a, M: Write, F: Write, P: Write> PressedWriter<'a, M, F, P> {
+    fn new(h3m: &'a mut M, h3f: &'a mut F, h3p: &'a mut P) -> Self {
+        Self {
+            m: Counting::new(h3m),
+            f: Counting::new(h3f),
+            p: Counting::new(h3p),
+            records: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, hmm: &Hmm, om: &OProfile) -> HmmerResult<()> {
+        let offsets = [self.m.position()?, self.f.position()?, self.p.position()?];
+        self.records
+            .push((hmm.name.clone(), hmm.acc.clone(), offsets[0] as u64));
+        hmmfile_binary::write_binary_hmm(&mut self.m, hmm)?;
+        pressed::write_h3f_record(&mut self.f, hmm, om, offsets)?;
+        pressed::write_h3p_record(&mut self.p, hmm, om)
+    }
+
+    fn finish<I: Write>(self, h3i: &mut I, hmm_file: &Path) -> HmmerResult<PressedIndexCounts> {
+        let stored = crate::ssi::path_file_name(hmm_file);
+        let (names, accessions) =
+            crate::ssi::write_hmm_ssi_records_to(h3i, hmm_file, &stored, self.records)?;
+        Ok(PressedIndexCounts { names, accessions })
+    }
 }
 
 /// A writer that knows how many bytes went through it (the record offsets

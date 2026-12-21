@@ -41,6 +41,15 @@ pub fn g_backward(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> HmmerRes
 /// already validated them (or built them consistently).
 pub(crate) fn g_backward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
     let m = gm.m;
+    if l == 0 {
+        // A complete alignment needs at least one match emission.
+        gx.dp_mem[..(m + 1) * P7G_NSCELLS].fill(f32::NEG_INFINITY);
+        gx.xmx[..P7G_NXCELLS].fill(f32::NEG_INFINITY);
+        gx.m = m;
+        gx.l = 0;
+        return f32::NEG_INFINITY;
+    }
+
     let esc: f32 = if gm.is_local() {
         0.0
     } else {
@@ -68,100 +77,96 @@ pub(crate) fn g_backward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut
         gx.set_imx(l, k, f32::NEG_INFINITY);
     }
 
-    // Main recursion
+    let transitions = gm.tsc.as_chunks::<P7P_NTRANS>().0;
     for i in (1..l).rev() {
-        // rsc points to emissions for residue x_{i+1}
-        let xi1 = dsq[i + 1] as usize;
+        let next_j = gx.xmx(i + 1, P7G_J);
+        let next_c = gx.xmx(i + 1, P7G_C);
+        let next_n = gx.xmx(i + 1, P7G_N);
+        let emissions = gm.rsc[dsq[i + 1] as usize].as_chunks::<P7P_NR>().0;
+        let (next, row) = gx.core_rows_for_update(i + 1, i, m);
 
-        // B state
-        let mut xb = gx.mmx(i + 1, 1) + gm.tsc(0, P7P_BM) + gm.msc(1, xi1);
-        for k in 2..=m {
-            xb = p7_flogsum(
-                xb,
-                gx.mmx(i + 1, k) + gm.tsc(k - 1, P7P_BM) + gm.msc(k, xi1),
-            );
-        }
-        gx.set_xmx(i, P7G_B, xb);
-
-        // J state
+        let xb = backward_begin(next, transitions, emissions);
         let xj = p7_flogsum(
-            gx.xmx(i + 1, P7G_J) + gm.xsc[P7P_J][P7P_LOOP],
-            gx.xmx(i, P7G_B) + gm.xsc[P7P_J][P7P_MOVE],
+            next_j + gm.xsc[P7P_J][P7P_LOOP],
+            xb + gm.xsc[P7P_J][P7P_MOVE],
         );
-        gx.set_xmx(i, P7G_J, xj);
-
-        // C state
-        gx.set_xmx(i, P7G_C, gx.xmx(i + 1, P7G_C) + gm.xsc[P7P_C][P7P_LOOP]);
-
-        // E state
-        let xe = p7_flogsum(
-            gx.xmx(i, P7G_J) + gm.xsc[P7P_E][P7P_LOOP],
-            gx.xmx(i, P7G_C) + gm.xsc[P7P_E][P7P_MOVE],
-        );
-        gx.set_xmx(i, P7G_E, xe);
-
-        // N state
+        let xc = next_c + gm.xsc[P7P_C][P7P_LOOP];
+        let xe = p7_flogsum(xj + gm.xsc[P7P_E][P7P_LOOP], xc + gm.xsc[P7P_E][P7P_MOVE]);
         let xn = p7_flogsum(
-            gx.xmx(i + 1, P7G_N) + gm.xsc[P7P_N][P7P_LOOP],
-            gx.xmx(i, P7G_B) + gm.xsc[P7P_N][P7P_MOVE],
+            next_n + gm.xsc[P7P_N][P7P_LOOP],
+            xb + gm.xsc[P7P_N][P7P_MOVE],
         );
-        gx.set_xmx(i, P7G_N, xn);
 
-        gx.set_mmx(i, m, gx.xmx(i, P7G_E));
-        gx.set_dmx(i, m, gx.xmx(i, P7G_E));
-        gx.set_imx(i, m, f32::NEG_INFINITY);
-
+        row[m] = [xe, f32::NEG_INFINITY, xe];
+        let exit = xe + esc;
+        let mut next_delete = xe;
         for k in (1..m).rev() {
-            // M state
+            let from_here = transitions[k];
+            let after_match = next[k + 1][P7G_M];
+            let after_insert = next[k][P7G_I];
+            let match_emission = emissions[k + 1][P7P_MSC];
+            let insert_emission = emissions[k][P7P_ISC];
+
             let mm = p7_flogsum(
                 p7_flogsum(
-                    gx.mmx(i + 1, k + 1) + gm.tsc(k, P7P_MM) + gm.msc(k + 1, xi1),
-                    gx.imx(i + 1, k) + gm.tsc(k, P7P_MI) + gm.isc(k, xi1),
+                    after_match + from_here[P7P_MM] + match_emission,
+                    after_insert + from_here[P7P_MI] + insert_emission,
                 ),
-                p7_flogsum(gx.xmx(i, P7G_E) + esc, gx.dmx(i, k + 1) + gm.tsc(k, P7P_MD)),
+                p7_flogsum(exit, next_delete + from_here[P7P_MD]),
             );
-            gx.set_mmx(i, k, mm);
-
-            // I state
             let im = p7_flogsum(
-                gx.mmx(i + 1, k + 1) + gm.tsc(k, P7P_IM) + gm.msc(k + 1, xi1),
-                gx.imx(i + 1, k) + gm.tsc(k, P7P_II) + gm.isc(k, xi1),
+                after_match + from_here[P7P_IM] + match_emission,
+                after_insert + from_here[P7P_II] + insert_emission,
             );
-            gx.set_imx(i, k, im);
-
-            // D state
             let dm = p7_flogsum(
-                gx.mmx(i + 1, k + 1) + gm.tsc(k, P7P_DM) + gm.msc(k + 1, xi1),
-                p7_flogsum(gx.dmx(i, k + 1) + gm.tsc(k, P7P_DD), gx.xmx(i, P7G_E) + esc),
+                after_match + from_here[P7P_DM] + match_emission,
+                p7_flogsum(next_delete + from_here[P7P_DD], exit),
             );
-            gx.set_dmx(i, k, dm);
+            row[k] = [mm, im, dm];
+            next_delete = dm;
         }
+
+        gx.set_xmx(i, P7G_B, xb);
+        gx.set_xmx(i, P7G_J, xj);
+        gx.set_xmx(i, P7G_C, xc);
+        gx.set_xmx(i, P7G_E, xe);
+        gx.set_xmx(i, P7G_N, xn);
     }
 
-    // At i=0, only N,B states are reachable
-    let xi1 = dsq[1] as usize;
-    let mut xb = gx.mmx(1, 1) + gm.tsc(0, P7P_BM) + gm.msc(1, xi1);
-    for k in 2..=m {
-        xb = p7_flogsum(xb, gx.mmx(1, k) + gm.tsc(k - 1, P7P_BM) + gm.msc(k, xi1));
-    }
+    // At i=0, only N and B are reachable.
+    let emissions = gm.rsc[dsq[1] as usize].as_chunks::<P7P_NR>().0;
+    let (first, row_zero) = gx.core_rows_for_update(1, 0, m);
+    let xb = backward_begin(first, transitions, emissions);
+    row_zero[1..].fill([f32::NEG_INFINITY; P7G_NSCELLS]);
+    let xn = p7_flogsum(
+        gx.xmx(1, P7G_N) + gm.xsc[P7P_N][P7P_LOOP],
+        xb + gm.xsc[P7P_N][P7P_MOVE],
+    );
+    gx.set_xmx(0, P7G_N, xn);
     gx.set_xmx(0, P7G_B, xb);
     gx.set_xmx(0, P7G_J, f32::NEG_INFINITY);
     gx.set_xmx(0, P7G_C, f32::NEG_INFINITY);
     gx.set_xmx(0, P7G_E, f32::NEG_INFINITY);
-    let xn = p7_flogsum(
-        gx.xmx(1, P7G_N) + gm.xsc[P7P_N][P7P_LOOP],
-        gx.xmx(0, P7G_B) + gm.xsc[P7P_N][P7P_MOVE],
-    );
-    gx.set_xmx(0, P7G_N, xn);
-    for k in (1..=m).rev() {
-        gx.set_mmx(0, k, f32::NEG_INFINITY);
-        gx.set_imx(0, k, f32::NEG_INFINITY);
-        gx.set_dmx(0, k, f32::NEG_INFINITY);
-    }
 
     gx.m = m;
     gx.l = l;
     gx.xmx(0, P7G_N)
+}
+
+// B can transition to any match state. Sum in increasing node order as in C.
+fn backward_begin(
+    next: &[[f32; P7G_NSCELLS]],
+    transitions: &[[f32; P7P_NTRANS]],
+    emissions: &[[f32; P7P_NR]],
+) -> f32 {
+    let mut begin = next[1][P7G_M] + transitions[0][P7P_BM] + emissions[1][P7P_MSC];
+    for k in 2..next.len() {
+        begin = p7_flogsum(
+            begin,
+            next[k][P7G_M] + transitions[k - 1][P7P_BM] + emissions[k][P7P_MSC],
+        );
+    }
+    begin
 }
 
 #[cfg(test)]
@@ -171,6 +176,30 @@ mod tests {
     use crate::bg::Bg;
     use crate::dp::generic_fwdback::g_forward_unchecked;
     use std::path::Path;
+
+    #[test]
+    fn empty_sequence_is_unalignable() {
+        let hmm = crate::hmmfile::read_first_hmm_file_auto(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/hmmer/testsuite/20aa.hmm"
+        )))
+        .unwrap();
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
+        let bg = Bg::new(&abc);
+        let mut gm = Profile::new(hmm.m, &abc);
+        crate::profile::profile_config(&hmm, &bg, &mut gm, 1, P7_LOCAL).unwrap();
+        let mut gx = Gmx::new(hmm.m + 3, 0);
+        gx.dp_mem.fill(1.0);
+        gx.xmx.fill(1.0);
+        let empty = [crate::alphabet::DSQ_SENTINEL];
+        assert_eq!(
+            g_backward(&empty, 0, &gm, &mut gx).unwrap(),
+            f32::NEG_INFINITY
+        );
+        assert_eq!((gx.m, gx.l), (hmm.m, 0));
+        assert_eq!(gx.special(0, P7G_N), Some(f32::NEG_INFINITY));
+        assert_eq!(gx.cell(0, hmm.m, P7G_M), Some(f32::NEG_INFINITY));
+    }
 
     #[test]
     fn test_backward_basic() {

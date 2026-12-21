@@ -112,8 +112,8 @@ hmmer pgmd --master --hmmdb database.hmm --cport 51371 --wport 51372
 hmmer pgmd --worker 127.0.0.1 --wport 51372
 ```
 
-`hmmer convert` reads HMMER3 ASCII/binary profiles and writes them, or HMMER2
-ASCII with `-2`.
+`hmmer convert` reads HMMER3 ASCII/binary and HMMER2 ASCII profiles. Use
+`-2` to write HMMER2 ASCII.
 
 ### hmmsearch flags
 
@@ -352,14 +352,8 @@ Current real-data coverage includes:
 Deviations from upstream that are kept on purpose are listed in `BUGS.md`;
 open work is in `TODO.md` and `REFACTOR_PLAN.md`.
 
-- `hmmconvert` cannot read HMMER2 model files, which C reads.
-- Not every C command-line option is ported yet, and an option given twice is
-  rejected where C takes the last value. Usage and help texts are clap's, not
-  C's, on purpose.
-- Gzipped alignment files are not decompressed, and the `BLASTDB` environment
-  path for sequence databases is not used.
-- Models built from an alignment are identical to C's except for rare
-  last-digit differences in `COMPO` (for example `testsuite/Caudal_act.sto`).
+- Some C command-line options are still unported. Usage and help use clap's
+  formatting.
 - Rust-only additions: an `hmmpgmd` master with no workers searches by
   itself, and it answers a bare sequence line with a plain-text hit list.
 

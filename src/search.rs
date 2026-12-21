@@ -6,19 +6,21 @@
 //! `threads == 1`); [`SearchResults`] holds the final, thresholded hits and
 //! can write every report `hmmsearch` writes (text report, `--tblout`,
 //! `--domtblout`, `--pfamtblout`, `-A`). Defaults equal the `hmmsearch`
-//! command's, so the same inputs give the same hits, scores and E-values.
+//! command's. The library falls back to average match composition when a
+//! model omits the optional COMPO annotation.
 //!
 //! This API performs ordinary sequence searches. For strand-aware DNA
 //! searches of long targets use [`crate::NucleotideSearcher`].
 
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
 use crate::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
-use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
+use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7H_COMPO, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
 use crate::msa::Msa;
 use crate::pipeline::{Pipeline, PipelineOptions, ZSetBy};
 use crate::profile::{hmm_average_match_composition, Profile, SearchMode};
@@ -28,6 +30,11 @@ use crate::sequence_query::SequenceModelBuilder;
 use crate::simd::oprofile::OProfile;
 use crate::tophits::{Domain, Hit, TopHits, P7_IS_INCLUDED, P7_IS_REPORTED};
 use crate::util::cmath::c_exp_f64;
+
+const DEFAULT_BATCH_SIZE: usize = 4096;
+// Shard targets are borrowed, so a larger batch can amortize pool work
+// while still keeping the temporary reference buffer bounded.
+const SHARD_BATCH_SIZE: usize = 64 * 1024;
 
 /// Settings for [`Searcher`]; `Default` equals the `hmmsearch` command's
 /// defaults.
@@ -53,7 +60,7 @@ impl Default for SearchOptions {
         Self {
             pipeline: PipelineOptions::hmmsearch(),
             threads: 0,
-            batch_size: 4096,
+            batch_size: DEFAULT_BATCH_SIZE,
         }
     }
 }
@@ -73,7 +80,15 @@ impl SearchOptions {
     ///
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> HmmerResult<()> {
-        self.pipeline.validate()?;
+        self.validate_for(false)
+    }
+
+    pub(crate) fn validate_for(&self, cli: bool) -> HmmerResult<()> {
+        if cli {
+            self.pipeline.validate_for_cli()?;
+        } else {
+            self.pipeline.validate()?;
+        }
         if self.batch_size == 0 {
             return Err(HmmerError::InvalidArg("batch_size must be positive".into()));
         }
@@ -153,6 +168,51 @@ pub struct Searcher {
     pipeline: Pipeline,
     options: SearchOptions,
     pool: Option<rayon::ThreadPool>,
+    workers: Vec<SearchWorker>,
+}
+
+struct SearchWorker {
+    background: Bg,
+    profile: Profile,
+    optimized: OProfile,
+    pipeline: Pipeline,
+}
+
+impl SearchWorker {
+    fn score(
+        &mut self,
+        hmm: &Hmm,
+        batch: &[(u64, &Sequence)],
+    ) -> HmmerResult<(Vec<Hit>, [u64; 4])> {
+        crate::util::simd_env::init();
+        self.pipeline.reset_counts();
+        let mut hits = TopHits::new();
+        for &(index, target) in batch {
+            self.pipeline.n_targets = index - 1;
+            self.background.set_length(target.n);
+            let before = hits.hits.len();
+            self.pipeline.run_prechecked(
+                &mut self.profile,
+                &mut self.optimized,
+                &self.background,
+                hmm,
+                target,
+                &mut hits,
+            )?;
+            for hit in &mut hits.hits[before..] {
+                hit.seqidx = index as i64;
+            }
+        }
+        Ok((
+            hits.hits,
+            [
+                self.pipeline.n_past_msv,
+                self.pipeline.n_past_bias,
+                self.pipeline.n_past_vit,
+                self.pipeline.n_past_fwd,
+            ],
+        ))
+    }
 }
 
 impl Searcher {
@@ -176,14 +236,28 @@ impl Searcher {
     /// [`HmmerError::InvalidArg`], and a model with an unknown alphabet
     /// [`HmmerError::Alphabet`].
     pub fn with_options(hmm: &Hmm, options: SearchOptions) -> HmmerResult<Self> {
-        Self::prepare(hmm.clone(), QueryInfo::from_hmm(hmm), options, true)
+        Self::prepare(
+            hmm.clone(),
+            QueryInfo::from_hmm(hmm),
+            options,
+            true,
+            None,
+            false,
+        )
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn for_cli(hmm: Hmm, options: SearchOptions) -> HmmerResult<Self> {
+        let query = QueryInfo::from_hmm(&hmm);
+        Self::prepare(hmm, query, options, true, None, true)
     }
 
     /// C: none (Rust-only)
     ///
     /// Prepare a search with a protein sequence as the query, as `phmmer`
     /// does: `models` builds and calibrates a model from `query`, which is
-    /// then searched like any other. Reports name the query sequence.
+    /// then searched using the same background as its calibration.
+    /// Reports name the query sequence.
     /// Start from [`SearchOptions::phmmer`].
     ///
     /// As in `phmmer`, [`PipelineOptions::model_cutoff`] has nothing to load
@@ -194,9 +268,27 @@ impl Searcher {
         models: &SequenceModelBuilder,
         options: SearchOptions,
     ) -> HmmerResult<Self> {
-        options.validate()?;
+        Self::build_sequence(query, models, options, false)
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn for_sequence_cli(
+        query: &Sequence,
+        models: &SequenceModelBuilder,
+        options: SearchOptions,
+    ) -> HmmerResult<Self> {
+        Self::build_sequence(query, models, options, true)
+    }
+
+    fn build_sequence(
+        query: &Sequence,
+        models: &SequenceModelBuilder,
+        options: SearchOptions,
+        cli: bool,
+    ) -> HmmerResult<Self> {
+        options.validate_for(cli)?;
         let hmm = models.build(query)?;
-        Self::for_sequence_model(hmm, query, options)
+        Self::for_sequence_model(hmm, query, options, models.background(), cli)
     }
 
     /// A search with `hmm` as the model of query sequence `query` (phmmer;
@@ -206,6 +298,8 @@ impl Searcher {
         hmm: Hmm,
         query: &Sequence,
         options: SearchOptions,
+        background: &Bg,
+        cli: bool,
     ) -> HmmerResult<Self> {
         let mut info = QueryInfo::from_hmm(&hmm);
         info.sequence = Some(SequenceQueryInfo {
@@ -215,7 +309,7 @@ impl Searcher {
             len: query.n,
         });
         // C phmmer.c ignores p7_pli_NewModelThresholds' failure.
-        Self::prepare(hmm, info, options, false)
+        Self::prepare(hmm, info, options, false, Some(background), cli)
     }
 
     fn prepare(
@@ -223,16 +317,21 @@ impl Searcher {
         query: QueryInfo,
         options: SearchOptions,
         load_cutoffs: bool,
+        background: Option<&Bg>,
+        cli: bool,
     ) -> HmmerResult<Self> {
-        options.validate()?;
-        if hmm
+        options.validate_for(cli)?;
+        let invalid_stats = hmm
             .evparam
             .iter()
             .any(|v| v.is_nan() || *v == f32::INFINITY || *v == EVPARAM_UNSET)
             || [P7_MLAMBDA, P7_VLAMBDA, P7_FLAMBDA]
                 .iter()
-                .any(|&i| !(hmm.evparam[i].is_finite() && hmm.evparam[i] > 0.0))
-        {
+                .any(|&i| !(hmm.evparam[i].is_finite() && hmm.evparam[i] > 0.0));
+        // The CLI follows C for HMM files that omit the optional STATS
+        // annotation. Public Searcher constructors require calibration.
+        let absent_cli_stats = cli && hmm.evparam.iter().all(|&value| value == EVPARAM_UNSET);
+        if invalid_stats && !absent_cli_stats {
             return Err(HmmerError::NotCalibrated(
                 "search requires a calibrated HMM; calibrate the model before constructing a Searcher".into(),
             ));
@@ -241,24 +340,37 @@ impl Searcher {
             return Err(HmmerError::Alphabet("model alphabet is unknown".into()));
         }
         let alphabet = Alphabet::new(hmm.abc_type)?;
-        let mut background = Bg::new(&alphabet);
+        let mut background = background.cloned().unwrap_or_else(|| Bg::new(&alphabet));
         let profile = Profile::from_hmm(&hmm, &background, 0, SearchMode::LocalMultihit)?;
-        let composition = if hmm.compo[..alphabet.k].iter().all(|v| *v == COMPO_UNSET) {
-            hmm_average_match_composition(&hmm)
-        } else {
-            hmm.compo[..alphabet.k].to_vec()
-        };
-        let sum: f64 = composition.iter().map(|&p| p as f64).sum();
-        if composition
-            .iter()
-            .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
-            || (sum - 1.0).abs() > 0.001
+        let composition = &hmm.compo[..alphabet.k];
+        let absent_composition = composition.iter().all(|&v| v == COMPO_UNSET);
+        if cli
+            && (absent_composition
+                || (hmm.flags & P7H_COMPO == 0 && composition.iter().all(|&v| v == 0.0)))
         {
-            return Err(HmmerError::InvalidArg(
-                "model composition must be normalized probabilities".into(),
-            ));
+            // C leaves the bias-model emissions at zero when COMPO is absent.
+            // HMMER2 conversion already represents this with zeroes.
+            background.set_filter(hmm.m, &[0.0; crate::hmm::MAXABET]);
+        } else {
+            let average;
+            let composition = if absent_composition {
+                average = hmm_average_match_composition(&hmm);
+                &average
+            } else {
+                composition
+            };
+            let sum: f64 = composition.iter().map(|&p| p as f64).sum();
+            if composition
+                .iter()
+                .any(|p| !p.is_finite() || !(0.0..=1.0).contains(p))
+                || (sum - 1.0).abs() > 0.001
+            {
+                return Err(HmmerError::InvalidArg(
+                    "model composition must be normalized probabilities".into(),
+                ));
+            }
+            background.set_filter(hmm.m, composition);
         }
-        background.set_filter(hmm.m, &composition);
         crate::util::simd_env::init();
         let optimized = OProfile::convert(&profile)?;
         let mut pipeline = Pipeline::from_options(&options.pipeline, false);
@@ -287,6 +399,7 @@ impl Searcher {
             pipeline,
             options,
             pool,
+            workers: Vec::new(),
         })
     }
 
@@ -306,6 +419,10 @@ impl Searcher {
     /// The query model (for a sequence query, the model built from it).
     pub fn hmm(&self) -> &Hmm {
         &self.hmm
+    }
+
+    pub(crate) fn into_hmm(self) -> Hmm {
+        self.hmm
     }
 
     /// C: none (Rust-only)
@@ -340,6 +457,7 @@ impl Searcher {
             pipeline,
             hits: TopHits::new(),
             batch: Vec::new(),
+            recycled: None,
             targets: 0,
             residues: 0,
         }
@@ -358,88 +476,92 @@ impl Searcher {
         &mut self,
         targets: impl IntoIterator<Item = (u64, &'t Sequence)>,
     ) -> HmmerResult<ShardHits<SearchStats>> {
-        let mut batch: Vec<(u64, &Sequence)> = Vec::new();
-        let mut residues = 0u64;
-        for (index, target) in targets {
-            validate_target(target, &self.alphabet)?;
-            if index == 0 || index > i64::MAX as u64 {
-                return Err(HmmerError::Range(
-                    "target positions are 1-based and must fit i64".into(),
-                ));
-            }
-            residues = residues.checked_add(target.n as u64).ok_or_else(|| {
-                HmmerError::Range("total target residue count overflows u64".into())
-            })?;
-            batch.push((index, target));
-        }
-        let template = self.pipeline.worker();
-        let scored = self.score_batch(&template, &batch)?;
+        let mut targets = targets.into_iter().fuse().peekable();
+        let mut batch = Vec::new();
         let mut hits = TopHits::new();
-        let mut past = [0u64; 4];
-        for (h, counts) in scored {
-            for (total, n) in past.iter_mut().zip(counts) {
-                *total += n;
+        let mut stats = SearchStats::default();
+        while targets.peek().is_some() {
+            for (index, target) in targets.by_ref().take(SHARD_BATCH_SIZE) {
+                validate_target(target, &self.alphabet)?;
+                if index == 0 || index > i64::MAX as u64 {
+                    return Err(HmmerError::Range(
+                        "target positions are 1-based and must fit i64".into(),
+                    ));
+                }
+                stats.residues = stats.residues.checked_add(target.n as u64).ok_or_else(|| {
+                    HmmerError::Range("total target residue count overflows u64".into())
+                })?;
+                stats.targets += 1;
+                if target.n != 0 {
+                    batch.push((index, target));
+                }
             }
-            hits.hits.extend(h);
+            for (h, [msv, bias, vit, fwd]) in self.score_batch(&batch)? {
+                stats.past_msv += msv;
+                stats.past_bias += bias;
+                stats.past_viterbi += vit;
+                stats.past_forward += fwd;
+                hits.hits.extend(h);
+            }
+            batch.clear();
         }
-        Ok(ShardHits {
-            hits,
-            stats: SearchStats {
-                targets: batch.len() as u64,
-                residues,
-                past_msv: past[0],
-                past_bias: past[1],
-                past_viterbi: past[2],
-                past_forward: past[3],
-            },
-        })
+        Ok(ShardHits { hits, stats })
     }
 
-    /// Score `batch` (1-based database position, target) in parallel with
-    /// copies of the profiles and of `template`; results in input order.
-    ///
-    /// C: part of the worker loop in hmmsearch.c (`pipeline_thread`); each
-    /// worker owns copies of the profiles and a pipeline, as there.
+    /// Score a batch with retained worker state and collect in target order.
     fn score_batch(
-        &self,
-        template: &Pipeline,
+        &mut self,
         batch: &[(u64, &Sequence)],
     ) -> HmmerResult<Vec<(Vec<Hit>, [u64; 4])>> {
-        let init = || {
-            crate::util::simd_env::init();
-            (
-                self.background.clone(),
-                self.profile.clone(),
-                self.optimized.clone(),
-                template.worker(),
-            )
-        };
-        let run = |(bg, gm, om, pli): &mut (Bg, Profile, OProfile, Pipeline),
-                   &(index, sq): &(u64, &Sequence)| {
-            pli.n_targets = index - 1;
-            pli.reset_counts();
-            bg.set_length(sq.n);
-            let mut th = TopHits::new();
-            pli.run_prechecked(gm, om, bg, &self.hmm, sq, &mut th)?;
-            for hit in &mut th.hits {
-                hit.seqidx = index as i64;
-            }
-            Ok((
-                th.hits,
-                [
-                    pli.n_past_msv,
-                    pli.n_past_bias,
-                    pli.n_past_vit,
-                    pli.n_past_fwd,
-                ],
-            ))
-        };
-        if self.options.threads == 1 {
-            let mut state = init();
-            return batch.iter().map(|item| run(&mut state, item)).collect();
+        if batch.is_empty() {
+            return Ok(Vec::new());
         }
-        let score = || -> HmmerResult<Vec<(Vec<Hit>, [u64; 4])>> {
-            batch.par_iter().map_init(init, run).collect()
+        let threads = if self.options.threads == 1 {
+            1
+        } else {
+            self.pool
+                .as_ref()
+                .map_or_else(rayon::current_num_threads, |pool| {
+                    pool.current_num_threads()
+                })
+        };
+        let workers_needed = batch.len().div_ceil(batch.len().div_ceil(threads));
+        self.workers
+            .resize_with(self.workers.len().max(workers_needed), || SearchWorker {
+                background: self.background.clone(),
+                profile: self.profile.clone(),
+                optimized: self.optimized.clone(),
+                pipeline: self.pipeline.worker(),
+            });
+        if workers_needed == 1 {
+            return self.workers[0]
+                .score(&self.hmm, batch)
+                .map(|result| vec![result]);
+        }
+        let workers = &mut self.workers[..workers_needed];
+        let model = &self.hmm;
+        // Even a small cluster of hits can cost more to score than the rest
+        // of a batch. Let each worker take more chunks as it becomes free.
+        let chunk_size = batch
+            .len()
+            .div_ceil(workers_needed.saturating_mul(8))
+            .min(64);
+        let chunks = batch.chunks(chunk_size);
+        let next = AtomicUsize::new(0);
+        let mut score = || {
+            let mut scored: Vec<_> = workers
+                .par_iter_mut()
+                .flat_map_iter(|worker| {
+                    let (next, chunks) = (&next, &chunks);
+                    std::iter::from_fn(move || {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let chunk = chunks.clone().nth(index)?;
+                        Some((index, worker.score(model, chunk)))
+                    })
+                })
+                .collect();
+            scored.sort_unstable_by_key(|(index, _)| *index);
+            scored.into_iter().map(|(_, result)| result).collect()
         };
         match &self.pool {
             Some(pool) => pool.install(score),
@@ -499,6 +621,8 @@ pub struct SearchSession<'s> {
     hits: TopHits,
     /// Buffered `(1-based target index, target)` pairs awaiting a parallel batch.
     batch: Vec<(u64, Sequence)>,
+    /// Buffers returned to the CLI's sequence reader after a parallel batch.
+    recycled: Option<Vec<Sequence>>,
     targets: u64,
     residues: u64,
 }
@@ -521,18 +645,7 @@ impl SearchSession<'_> {
     /// [`Sequence::from_text`]. `l` must equal `n`. Lengths must fit `i32`.
     /// Empty targets count toward the database size but produce no hits.
     pub fn add(&mut self, target: &Sequence) -> HmmerResult<()> {
-        validate_target(target, self.alphabet())?;
-        let residues = self
-            .residues
-            .checked_add(target.n as u64)
-            .ok_or_else(|| HmmerError::Range("total target residue count overflows u64".into()))?;
-        let index = self
-            .targets
-            .checked_add(1)
-            .filter(|&n| n <= i64::MAX as u64)
-            .ok_or_else(|| HmmerError::Range("target count exceeds i64::MAX".into()))?;
-        self.targets = index;
-        self.residues = residues;
+        let index = self.record_target(target)?;
         if self.searcher.options.threads == 1 {
             let s = &mut *self.searcher;
             crate::util::simd_env::init();
@@ -554,10 +667,47 @@ impl SearchSession<'_> {
                 hit.seqidx = index as i64;
             }
         } else {
-            self.batch.push((index, target.clone()));
-            if self.batch.len() >= self.searcher.options.batch_size {
-                self.flush()?;
-            }
+            self.enqueue(index, target.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Take a CLI reader's record and give it a buffer for the next read.
+    #[cfg(feature = "cli")]
+    pub(crate) fn add_reusing(&mut self, target: &mut Sequence) -> HmmerResult<()> {
+        validate_cli_comparison_length(target)?;
+        if self.searcher.options.threads == 1 {
+            return self.add(target);
+        }
+        let index = self.record_target(target)?;
+        let next = self
+            .recycled
+            .get_or_insert_with(Vec::new)
+            .pop()
+            .unwrap_or_default();
+        self.enqueue(index, std::mem::replace(target, next))
+    }
+
+    fn record_target(&mut self, target: &Sequence) -> HmmerResult<u64> {
+        validate_target(target, self.alphabet())?;
+        let residues = self
+            .residues
+            .checked_add(target.n as u64)
+            .ok_or_else(|| HmmerError::Range("total target residue count overflows u64".into()))?;
+        let index = self
+            .targets
+            .checked_add(1)
+            .filter(|&n| n <= i64::MAX as u64)
+            .ok_or_else(|| HmmerError::Range("target count exceeds i64::MAX".into()))?;
+        self.targets = index;
+        self.residues = residues;
+        Ok(index)
+    }
+
+    fn enqueue(&mut self, index: u64, target: Sequence) -> HmmerResult<()> {
+        self.batch.push((index, target));
+        if self.batch.len() >= self.searcher.options.batch_size {
+            self.flush()?;
         }
         Ok(())
     }
@@ -568,7 +718,7 @@ impl SearchSession<'_> {
             return Ok(());
         }
         let batch: Vec<(u64, &Sequence)> = self.batch.iter().map(|(i, sq)| (*i, sq)).collect();
-        let results = self.searcher.score_batch(&self.pipeline, &batch)?;
+        let results = self.searcher.score_batch(&batch)?;
         for (hits, [msv, bias, vit, fwd]) in results {
             self.pipeline.n_past_msv += msv;
             self.pipeline.n_past_bias += bias;
@@ -576,7 +726,19 @@ impl SearchSession<'_> {
             self.pipeline.n_past_fwd += fwd;
             self.hits.hits.extend(hits);
         }
-        self.batch.clear();
+        if let Some(recycled) = &mut self.recycled {
+            // Return ordinary record buffers without keeping large outliers
+            // resident for the remainder of the search.
+            recycled.extend(self.batch.drain(..).filter_map(|(_, target)| {
+                let bytes = target.dsq.capacity()
+                    + target.name.capacity()
+                    + target.acc.capacity()
+                    + target.desc.capacity();
+                (bytes <= 64 * 1024).then_some(target)
+            }));
+        } else {
+            self.batch.clear();
+        }
         Ok(())
     }
 
@@ -623,6 +785,19 @@ impl SearchSession<'_> {
             hit_status: false,
         })
     }
+}
+
+/// C: the length limit at the entry to p7_Pipeline().
+#[cfg(feature = "cli")]
+pub(crate) fn validate_cli_comparison_length(sequence: &Sequence) -> HmmerResult<()> {
+    if sequence.n > 100_000 {
+        return Err(HmmerError::Range(
+            "Target sequence length > 100K, over comparison pipeline limit.\n\
+             (Did you mean to use nhmmer/nhmmscan?)"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// C: none (Rust-only). Reject targets the pipeline cannot score.

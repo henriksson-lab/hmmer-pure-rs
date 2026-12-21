@@ -258,6 +258,35 @@ impl Gmx {
         self.xmx[i * P7G_NXCELLS + s] = val;
     }
 
+    /// Borrow the active core cells of two distinct rows for a DP update.
+    pub(crate) fn core_rows_for_update(
+        &mut self,
+        previous: usize,
+        current: usize,
+        m: usize,
+    ) -> (&[[f32; P7G_NSCELLS]], &mut [[f32; P7G_NSCELLS]]) {
+        let previous_start = self.row_offsets[previous];
+        let current_start = self.row_offsets[current];
+        let cells = (m + 1) * P7G_NSCELLS;
+        let (previous_cells, current_cells) = if previous < current {
+            let (before, after) = self.dp_mem.split_at_mut(current_start);
+            (
+                &before[previous_start..previous_start + cells],
+                &mut after[..cells],
+            )
+        } else {
+            let (before, after) = self.dp_mem.split_at_mut(previous_start);
+            (
+                &after[..cells],
+                &mut before[current_start..current_start + cells],
+            )
+        };
+        (
+            previous_cells.as_chunks().0,
+            current_cells.as_chunks_mut().0,
+        )
+    }
+
     /// Reset bookkeeping so the matrix can be reused for a new calculation
     /// (allocation is preserved). Counterpart of `p7_gmx_Reuse`.
     ///

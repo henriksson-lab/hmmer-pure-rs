@@ -12,9 +12,11 @@
     allow(dead_code, unused_variables)
 )]
 
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use crate::fm_search::NhmmerFmSeedConfig;
 use clap::Parser;
 
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
@@ -29,9 +31,8 @@ use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::{
-    BuildOptions, FmDatabase, FmSeedOptions, ModelBuilder, NucleotideSearchOptions,
-    NucleotideSearcher, ScoreMatrixSource, SequenceModelBuilder, SequenceScoring, Strands,
-    WindowLayout,
+    BuildOptions, FmDatabase, ModelBuilder, NucleotideSearchOptions, NucleotideSearcher,
+    ScoreMatrixSource, SequenceModelBuilder, SequenceScoring, Strands, WindowLayout,
 };
 
 use crate::subcmd::{GivenOptions, HEADER_RULE};
@@ -68,7 +69,7 @@ struct Args {
     #[arg(long = "aliscoresout")]
     aliscoresout: Option<PathBuf>,
 
-    /// Write query HMMs to file
+    /// Write models built from query sequences or alignments
     #[arg(long = "hmmout")]
     hmmout: Option<PathBuf>,
 
@@ -204,35 +205,8 @@ struct Args {
     #[arg(short = 'Z', value_parser = parse_positive_f64)]
     z_value: Option<f64>,
 
-    /// Retained for C command-line compatibility; not used by nhmmer output
-    #[arg(long = "domZ", value_parser = parse_positive_f64, hide = true)]
-    domz_value: Option<f64>,
-
-    /// Retained for C command-line compatibility; not used by nhmmer output
-    #[arg(long = "domE", default_value = "10.0", value_parser = parse_positive_f64, conflicts_with = "dom_t", hide = true)]
-    dom_e: f64,
-
-    /// Retained for C command-line compatibility; not used by nhmmer output
-    #[arg(
-        long = "domT",
-        conflicts_with = "dom_e",
-        hide = true,
-        allow_hyphen_values = true
-    )]
-    dom_t: Option<f64>,
-
-    /// Retained for C command-line compatibility; not used by nhmmer output
-    #[arg(long = "incdomE", default_value = "0.01", value_parser = parse_positive_f64, conflicts_with = "inc_dom_t", hide = true)]
-    inc_dome: f64,
-
-    /// Retained for C command-line compatibility; not used by nhmmer output
-    #[arg(
-        long = "incdomT",
-        conflicts_with = "inc_dome",
-        hide = true,
-        allow_hyphen_values = true
-    )]
-    inc_dom_t: Option<f64>,
+    #[command(flatten)]
+    _domain_options: IgnoredDomainOptions,
 
     /// Set RNG seed (0: one-time arbitrary seed)
     #[arg(long = "seed", default_value = "42")]
@@ -291,35 +265,63 @@ struct Args {
     seed_max_depth: usize,
 
     /// Required FM seed score in bits
-    #[arg(long = "seed_sc_thresh", default_value = "14")]
-    seed_sc_thresh: f32,
+    #[arg(
+        long = "seed_sc_thresh",
+        default_value = "14",
+        allow_hyphen_values = true
+    )]
+    seed_sc_thresh: f64,
 
     /// Required FM seed score density in bits per position
-    #[arg(long = "seed_sc_density", default_value = "0.75")]
-    seed_sc_density: f32,
+    #[arg(
+        long = "seed_sc_density",
+        default_value = "0.75",
+        allow_hyphen_values = true
+    )]
+    seed_sc_density: f64,
 
     /// Maximum run length with score under max minus drop limit
-    #[arg(long = "seed_drop_max_len", default_value = "4")]
-    seed_drop_max_len: usize,
+    #[arg(
+        long = "seed_drop_max_len",
+        default_value = "4",
+        allow_negative_numbers = true
+    )]
+    seed_drop_max_len: i32,
 
     /// Maximum drop in a low-growth FM seed run
-    #[arg(long = "seed_drop_lim", default_value = "0.3")]
-    seed_drop_lim: f32,
+    #[arg(
+        long = "seed_drop_lim",
+        default_value = "0.3",
+        allow_hyphen_values = true
+    )]
+    seed_drop_lim: f64,
 
     /// Minimum consecutive positive scores in FM seed
-    #[arg(long = "seed_req_pos", default_value = "5")]
-    seed_req_pos: usize,
+    #[arg(
+        long = "seed_req_pos",
+        default_value = "5",
+        allow_negative_numbers = true
+    )]
+    seed_req_pos: i32,
 
     /// Consecutive consensus matches that override FM score threshold
-    #[arg(long = "seed_consens_match", default_value = "11")]
-    seed_consens_match: usize,
+    #[arg(
+        long = "seed_consens_match",
+        default_value = "11",
+        allow_negative_numbers = true
+    )]
+    seed_consens_match: i32,
 
     /// Window length around FM seed for full SSV diagonal
-    #[arg(long = "seed_ssv_length", default_value = "100")]
-    seed_ssv_length: usize,
+    #[arg(
+        long = "seed_ssv_length",
+        default_value = "100",
+        allow_negative_numbers = true
+    )]
+    seed_ssv_length: i32,
 
     /// Number of CPU threads
-    #[arg(long = "cpu", default_value = "2")]
+    #[arg(long = "cpu", value_parser = crate::subcmd::parse_cpu, allow_negative_numbers = true, default_value = "2")]
     cpu: usize,
 
     /// Start restricted target search at this sequence key
@@ -327,23 +329,54 @@ struct Args {
     restrictdb_stkey: Option<String>,
 
     /// Search only this many target sequences from the restricted start
-    #[arg(long = "restrictdb_n", value_parser = parse_positive_usize, hide = true)]
-    restrictdb_n: Option<usize>,
+    #[arg(long = "restrictdb_n", value_parser = crate::subcmd::hmmsearch::parse_restricted_count, allow_negative_numbers = true, hide = true)]
+    restrictdb_n: Option<i32>,
 
     /// SSI index file for C-compatible restricted database options
     #[arg(long = "ssifile", hide = true)]
     ssifile: Option<PathBuf>,
 }
 
-fn fm_seed_options(args: &Args) -> FmSeedOptions {
-    FmSeedOptions {
+/// Easel accepts these protein-pipeline controls on both nucleotide CLIs
+/// for compatibility. Their thresholds are independent of nucleotide output.
+#[derive(clap::Args)]
+pub(crate) struct IgnoredDomainOptions {
+    #[arg(long = "domZ", value_parser = parse_positive_f64, hide = true)]
+    domz_value: Option<f64>,
+
+    #[arg(long = "domE", default_value = "10.0", value_parser = parse_positive_f64, conflicts_with_all = ["dom_t", "cut_ga", "cut_nc", "cut_tc"], hide = true)]
+    dom_e: f64,
+
+    #[arg(
+        long = "domT",
+        conflicts_with_all = ["dom_e", "cut_ga", "cut_nc", "cut_tc"],
+        hide = true,
+        allow_hyphen_values = true
+    )]
+    dom_t: Option<f64>,
+
+    #[arg(long = "incdomE", default_value = "0.01", value_parser = parse_positive_f64, conflicts_with_all = ["inc_dom_t", "cut_ga", "cut_nc", "cut_tc"], hide = true)]
+    inc_dome: f64,
+
+    #[arg(
+        long = "incdomT",
+        conflicts_with_all = ["inc_dome", "cut_ga", "cut_nc", "cut_tc"],
+        hide = true,
+        allow_hyphen_values = true
+    )]
+    inc_dom_t: Option<f64>,
+}
+
+fn fm_seed_config(args: &Args) -> NhmmerFmSeedConfig {
+    NhmmerFmSeedConfig {
         max_depth: args.seed_max_depth,
-        score_threshold: args.seed_sc_thresh,
-        score_density: args.seed_sc_density,
-        drop_max_len: args.seed_drop_max_len,
-        drop_limit: args.seed_drop_lim,
-        required_positive: args.seed_req_pos,
-        consensus_match: args.seed_consens_match,
+        score_threshold_bits: args.seed_sc_thresh,
+        score_density_bits: args.seed_sc_density,
+        // A nonpositive run limit disables the corresponding C check.
+        drop_max_len: args.seed_drop_max_len.max(0) as usize,
+        drop_lim_bits: args.seed_drop_lim,
+        consec_pos_req: args.seed_req_pos.max(0) as usize,
+        consensus_match_req: args.seed_consens_match.max(0) as usize,
         ssv_length: args.seed_ssv_length,
     }
 }
@@ -364,17 +397,6 @@ fn parse_positive_f64(s: &str) -> Result<f64, String> {
         .parse::<f64>()
         .map_err(|e| format!("invalid positive number: {e}"))?;
     if value > 0.0 {
-        Ok(value)
-    } else {
-        Err("value must be > 0".to_string())
-    }
-}
-
-fn parse_positive_usize(s: &str) -> Result<usize, String> {
-    let value = s
-        .parse::<usize>()
-        .map_err(|e| format!("invalid positive integer: {e}"))?;
-    if value > 0 {
         Ok(value)
     } else {
         Err("value must be > 0".to_string())
@@ -456,13 +478,22 @@ fn parse_gap_extend(s: &str) -> Result<f64, String> {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
     let table_cmdline = normalize_nhmmer_table_cmdline(&cmdline);
-    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let raw_args = crate::subcmd::expand_long_option_abbrevs(
-        &<Args as clap::CommandFactory>::command(),
-        raw_args,
-    );
+    let raw_args =
+        crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
+    let workers = crate::subcmd::cap_worker_threads(args.cpu);
+
+    // Both restriction switches default to an active sentinel in Easel, so
+    // either may be specified on its own with an explicit SSI file.
+    if args.ssifile.is_none() {
+        if args.restrictdb_stkey.is_some() {
+            crate::subcmd::p7_fail("--restrictdb_stkey requires --ssifile");
+        }
+        if args.restrictdb_n.is_some() {
+            crate::subcmd::p7_fail("--restrictdb_n requires --ssifile");
+        }
+    }
 
     // nhmmer.c:408-418: decode --qformat; target-only formats are refused.
     let qformat = args.qformat.as_deref().map(|f| {
@@ -490,14 +521,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
 
     logsum::p7_flogsuminit();
-
-    if args.cpu > 0 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(args.cpu)
-            .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
-            .build_global()
-            .ok();
-    }
 
     if args.hmmfile.as_path() == Path::new("-") && args.seqdb.as_path() == Path::new("-") {
         eprintln!("Error: Either <query file> or <seqdb> may be '-' but not both");
@@ -553,12 +576,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             std::process::exit(1);
         })
     });
-    let mut hmmout_file = args.hmmout.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
-            eprintln!("Error creating hmm output file: {}", e);
-            std::process::exit(1);
-        })
-    });
+    let mut hmmout_file = args
+        .hmmout
+        .as_ref()
+        .filter(|_| !matches!(queries.input, QueryInput::Hmms(_)))
+        .map(|p| {
+            std::fs::File::create(p).unwrap_or_else(|e| {
+                eprintln!("Error creating hmm output file: {}", e);
+                std::process::exit(1);
+            })
+        });
 
     let background = args.bgfile.as_ref().map(|path| {
         let mut bg = Bg::new(&abc);
@@ -588,7 +615,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    write_option_header(&mut out, &args, &given, args.cpu)
+    write_option_header(&mut out, &args, &given, workers)
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     // Alignment display line width. Mirrors C nhmmer.c:571-572:
@@ -604,6 +631,21 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     // nhmmer.c:874-895: the builders for alignment and sequence queries.
     let builders = queries.builders(&args, &abc, &mut out);
 
+    // Keep the worker pool local to this invocation and reuse it across
+    // models. A zero worker count keeps both FM preparation and scoring serial.
+    let pool = (workers > 0).then(|| {
+        Arc::new(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
+                .build()
+                .unwrap_or_else(|error| {
+                    crate::subcmd::exit_on_error(HmmerError::Internal(format!(
+                        "thread pool: {error}"
+                    )))
+                }),
+        )
+    });
     let mut query_idx = 0usize;
     let mut item = queries.first.take();
     while let Some(query) = item {
@@ -614,9 +656,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                 crate::subcmd::p7_fail(e)
             });
-        let searcher = NucleotideSearcher::with_options(
+        let searcher = NucleotideSearcher::with_cli_options(
             &hmm,
-            search_options(&args, &cmdline, background.clone()),
+            search_options(&args, given.is_used("--F1", None), background.clone()),
+            pool.clone(),
         )
         .unwrap_or_else(|e| {
             match e {
@@ -666,38 +709,49 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                     eprintln!("Error: no sequences found in {}", args.seqdb.display());
                     std::process::exit(1);
                 }
-                searcher.search_fm(db)
+                searcher.search_fm_with_seeds(db, fm_seed_config(&args))
             }
             TargetDatabase::Sequences { first, limit, .. } => {
                 let mut file = match first.take() {
                     Some(f) => f,
                     None => reopen_target(&args, &abc),
                 };
-                let mut session = searcher.begin_search();
-                let mut sq = Sequence::new();
-                let mut read = 0usize;
-                let mut status = Ok(());
-                loop {
-                    if limit.is_some_and(|n| read >= n) {
-                        break;
-                    }
-                    match file.read(&mut sq) {
-                        Ok(true) => {}
-                        Ok(false) => break,
-                        Err(e) => {
-                            // nhmmer.c:1085-1095: esl_fatal("Parse failed ...").
+                if file.format().is_some_and(|format| !format.is_alignment()) {
+                    match searcher.search_sequence_file(&mut file, *limit) {
+                        Err(e @ HmmerError::SeqFile(_)) => {
                             out.flush()
                                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
                             crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, false)
                         }
+                        result => result,
                     }
-                    if let Err(e) = session.add(&sq) {
-                        status = Err(e);
-                        break;
+                } else {
+                    let mut session = searcher.begin_search();
+                    let mut sq = Sequence::new();
+                    let mut read = 0usize;
+                    let mut status = Ok(());
+                    loop {
+                        if limit.is_some_and(|n| read >= n) {
+                            break;
+                        }
+                        match file.read(&mut sq) {
+                            Ok(true) => {}
+                            Ok(false) => break,
+                            Err(e) => {
+                                // nhmmer.c:1085-1095: esl_fatal("Parse failed ...").
+                                out.flush()
+                                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                                crate::subcmd::exit_seqfile_read_error(e, &seqdb_name, false)
+                            }
+                        }
+                        if let Err(e) = session.add(&sq) {
+                            status = Err(e);
+                            break;
+                        }
+                        read += 1;
                     }
-                    read += 1;
+                    status.and_then(|()| session.finish())
                 }
-                status.and_then(|()| session.finish())
             }
         }
         .unwrap_or_else(|e| {
@@ -726,6 +780,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 .write_aliscoresout(f)
                 .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
+        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         if let (Some(f), Some(path)) = (ali_file.as_mut(), args.ali_outfile.as_ref()) {
             // nhmmer.c:1181-1182: Stockholm (200-column blocks) when textw > 0,
             // Pfam (one unwrapped block) under --notextw.
@@ -746,7 +801,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             };
             writeln!(out, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         }
-        writeln!(out, "//").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         query_idx += 1;
 
         // nhmmer.c:1205-1214: read the next query.
@@ -1118,19 +1172,6 @@ fn write_option_header(
     writeln!(out)
 }
 
-fn command_line_has_option(cmdline: &str, option: &str) -> bool {
-    let compact_short = option
-        .strip_prefix('-')
-        .filter(|rest| !rest.starts_with('-') && rest.chars().count() == 1)
-        .map(|_| option);
-    cmdline.split_whitespace().any(|token| {
-        token == option
-            || token.starts_with(&format!("{option}="))
-            || compact_short
-                .is_some_and(|short| token.starts_with(short) && token.len() > short.len())
-    })
-}
-
 fn normalize_nhmmer_table_cmdline(cmdline: &str) -> String {
     let mut tokens = cmdline.split_whitespace();
     match (tokens.next(), tokens.next()) {
@@ -1146,14 +1187,11 @@ fn normalize_nhmmer_table_cmdline(cmdline: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn read_hmms(
     path: &std::path::Path,
 ) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        hmmfile::read_hmms_auto(BufReader::new(std::io::stdin().lock()))
-    } else {
-        hmmfile::read_hmm_file_auto(path)
-    }
+    crate::subcmd::open_hmm_models(path)?.collect()
 }
 
 /// C: none (Rust-only).
@@ -1181,7 +1219,7 @@ struct QuerySource {
 
 /// C: none (Rust-only).
 enum QueryInput {
-    Hmms(std::vec::IntoIter<Hmm>),
+    Hmms(hmmfile::HmmReader<'static>),
     Msa(Box<msa::MsaFile>),
     Seqs(Box<sequence::SeqFile<Box<dyn Read>>>),
 }
@@ -1281,7 +1319,10 @@ impl QuerySource {
     /// next query, `None` at the end. An error is Easel's status.
     fn read_next(&mut self) -> Result<Option<QueryItem>, i32> {
         match &mut self.input {
-            QueryInput::Hmms(it) => Ok(it.next().map(QueryItem::Hmm)),
+            QueryInput::Hmms(reader) => reader
+                .read()
+                .map(|model| model.map(QueryItem::Hmm))
+                .map_err(hmm_read_status),
             QueryInput::Msa(afp) => match afp.read() {
                 Ok(m) => Ok(m.map(QueryItem::Msa)),
                 Err(HmmerError::MsaFile(e)) => Err(e.exit_status()),
@@ -1314,57 +1355,72 @@ fn file_tail_nosuffix(path: &str) -> String {
 ///
 /// Read the query as an HMM file. `Err` (the file is not an HMM file) lets
 /// the caller try other formats; a missing file or a bad HMM is fatal.
-fn open_hmm_query(args: &Args, abc: &mut Option<Alphabet>) -> Result<Vec<Hmm>, ()> {
+fn open_hmm_query(
+    args: &Args,
+    abc: &mut Option<Alphabet>,
+) -> Result<(hmmfile::HmmReader<'static>, Hmm), ()> {
     let name = args.hmmfile.display().to_string();
-    let hmms = if args.hmmfile == Path::new("-") {
-        let mut bytes = Vec::new();
-        std::io::stdin()
-            .lock()
-            .read_to_end(&mut bytes)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_error(HmmerError::Io(e)));
-        if !bytes.starts_with(b"HMMER") {
-            return Err(());
-        }
-        hmmfile::read_hmms_auto(BufReader::new(&bytes[..]))
+    let raw: Box<dyn Read> = if args.hmmfile == Path::new("-") {
+        Box::new(std::io::stdin().lock())
     } else {
-        let mut magic = [0u8; 5];
-        let mut file = std::fs::File::open(&args.hmmfile).unwrap_or_else(|_| {
+        let model_path = crate::subcmd::resolve_hmm_cli_path(&args.hmmfile).unwrap_or_else(|e| {
+            crate::subcmd::p7_fail(format!(
+                "File existence/permissions problem in trying to open query file {name}.\n{e}\n"
+            ))
+        });
+        Box::new(std::fs::File::open(model_path).unwrap_or_else(|_| {
             crate::subcmd::p7_fail(format!(
                 "File existence/permissions problem in trying to open query file {name}.\nHMM file {name} not found (nor an .h3m binary of it)\n"
             ))
-        });
-        let _ = file.read(&mut magic);
-        let binary = hmmer_pure_rs::hmmfile_binary::looks_like_binary_hmm_file(&args.hmmfile)
-            .unwrap_or(false);
-        if !(magic.starts_with(b"HMMER") || binary) {
+        }))
+    };
+
+    let decoded = recognize_hmm_query(raw)?;
+
+    let fail = |status| -> ! {
+        crate::subcmd::p7_fail(format!("Error reading hmm from file {name} ({status})\n"))
+    };
+    let mut models = hmmfile::HmmReader::new(decoded)
+        .unwrap_or_else(|e| fail(hmm_read_status(e)))
+        .require_uniform_binary_format();
+    let first = models
+        .read()
+        .unwrap_or_else(|e| fail(hmm_read_status(e)))
+        .unwrap_or_else(|| fail(3));
+    if abc.as_ref().is_some_and(|a| a.abc_type != first.abc_type) {
+        fail(10);
+    }
+    *abc = Some(Alphabet::new(first.abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e)));
+    Ok((models, first))
+}
+
+fn recognize_hmm_query(raw: Box<dyn Read>) -> Result<Box<dyn Read>, ()> {
+    let (source, binary_magic) = hmmfile::sniff_hmm_stream(raw).map_err(|_| ())?;
+    if binary_magic.is_some() {
+        return Ok(source);
+    }
+    let mut source = BufReader::new(source);
+    loop {
+        let line = hmmfile::read_capped_text_line(&mut source, hmmfile::MAX_ASCII_HMM_LINE_LEN)
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let significant = line.trim();
+        if significant.is_empty() || significant.starts_with('#') {
+            continue;
+        }
+        if !significant.starts_with("HMMER") {
             return Err(());
         }
-        read_hmms(&args.hmmfile)
-    };
-    let hmms = match hmms {
-        Ok(h) if !h.is_empty() => h,
-        Ok(_) => crate::subcmd::p7_fail(format!("Error reading hmm from file {name} (3)\n")),
-        Err(e) => {
-            let status = if matches!(e, HmmerError::Alphabet(_)) {
-                10
-            } else {
-                7
-            };
-            crate::subcmd::p7_fail(format!("Error reading hmm from file {name} ({status})\n"))
-        }
-    };
-    // p7_hmmfile_Read with an asserted alphabet: eslEINCOMPAT.
-    let first_type = hmms
-        .first()
-        .map(|h| h.abc_type)
-        .unwrap_or(AlphabetType::Dna);
-    if let Some(a) = abc.as_ref() {
-        if a.abc_type != first_type {
-            crate::subcmd::p7_fail(format!("Error reading hmm from file {name} (10)\n"));
-        }
+        return Ok(Box::new(Cursor::new(line.into_bytes()).chain(source)));
     }
-    *abc = Some(Alphabet::new(first_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e)));
-    Ok(hmms)
+}
+
+fn hmm_read_status(error: HmmerError) -> i32 {
+    if matches!(error, HmmerError::Alphabet(_)) {
+        10
+    } else {
+        7
+    }
 }
 
 /// C: nhmmer_open_msa_file (nhmmer.c:452-460)
@@ -1543,17 +1599,15 @@ fn open_query(args: &Args, qformat: Option<SequenceFormat>) -> (QuerySource, Alp
     }
 
     // (2) Guess: an HMM file first.
-    if let Ok(hmms) = open_hmm_query(args, &mut abc) {
+    if let Ok((models, first)) = open_hmm_query(args, &mut abc) {
         if args.qsingle_seqs {
             crate::subcmd::p7_fail(
                 "--qsingle_seqs flag is incompatible with an hmm-formatted query file\n",
             );
         }
-        let mut it = hmms.into_iter();
-        let first = it.next().map(QueryItem::Hmm);
         let src = QuerySource {
-            input: QueryInput::Hmms(it),
-            first,
+            input: QueryInput::Hmms(models),
+            first: Some(QueryItem::Hmm(first)),
             msas_named: 0,
             nquery: 0,
         };
@@ -1624,19 +1678,26 @@ fn open_target(args: &Args, abc: &Alphabet) -> TargetDatabase {
     let path = &args.seqdb;
     let name = path.display().to_string();
     let tformat = target_format(args);
-    let restricted = args.restrictdb_stkey.is_some() || args.restrictdb_n.is_some();
+    let restricted = args
+        .restrictdb_stkey
+        .as_deref()
+        .is_some_and(|key| key != "0")
+        || args.restrictdb_n.is_some_and(|limit| limit >= 1);
 
     // The crate's own HMMERDB container (makehmmerdb --container).
+    // Stream targets must be opened only once, by SeqFile.
     let mut magic = [0u8; 8];
     let is_container = tformat.is_none()
         && path != Path::new("-")
+        && path.is_file()
         && std::fs::File::open(path)
             .and_then(|mut f| f.read_exact(&mut magic))
             .is_ok()
         && magic == *b"HMMERDB\0";
 
     if tformat != Some(SequenceFormat::FmIndex) && !is_container {
-        match sequence::SeqFile::open(path, tformat) {
+        let sequence_path = crate::subcmd::resolve_sequence_database_path(path);
+        match sequence::SeqFile::open(&sequence_path, tformat) {
             Ok(mut sqf) => {
                 let q_type = if args.dna {
                     AlphabetType::Dna
@@ -1659,8 +1720,12 @@ fn open_target(args: &Args, abc: &Alphabet) -> TargetDatabase {
                         "--restrictdb_stkey and --restrictdb_n flags only allowed for fasta formatted files\n",
                     );
                 }
-                let rewindable = sqf.is_rewindable();
-                let first = if args.restrictdb_stkey.is_some() {
+                let rewindable = sqf.is_rewindable() && sequence_path.is_file();
+                let first = if args
+                    .restrictdb_stkey
+                    .as_deref()
+                    .is_some_and(|key| key != "0")
+                {
                     None
                 } else {
                     sqf.set_alphabet_text_validated(abc)
@@ -1670,7 +1735,7 @@ fn open_target(args: &Args, abc: &Alphabet) -> TargetDatabase {
                 return TargetDatabase::Sequences {
                     first,
                     rewindable,
-                    limit: args.restrictdb_n,
+                    limit: args.restrictdb_n.and_then(|n| usize::try_from(n).ok()),
                 };
             }
             Err(HmmerError::SeqFile(e)) => match e.kind {
@@ -1705,7 +1770,7 @@ fn open_target(args: &Args, abc: &Alphabet) -> TargetDatabase {
             "Failed to autodetect target sequence format; --max flag is compatible only with sequence formats\n",
         );
     }
-    if restricted || args.ssifile.is_some() {
+    if restricted {
         eprintln!("Error: restricted database options require FASTA targets");
         std::process::exit(1);
     }
@@ -1729,11 +1794,12 @@ fn open_target(args: &Args, abc: &Alphabet) -> TargetDatabase {
 /// esl_sqfile_Position(dbfp, 0)), or positioned by --restrictdb_stkey.
 fn reopen_target(args: &Args, abc: &Alphabet) -> sequence::SeqFile<Box<dyn Read>> {
     let name = args.seqdb.display().to_string();
-    if let Some(stkey) = args.restrictdb_stkey.as_deref() {
+    let path = crate::subcmd::resolve_sequence_database_path(&args.seqdb);
+    if let Some(stkey) = args.restrictdb_stkey.as_deref().filter(|&key| key != "0") {
         return crate::subcmd::hmmsearch::open_restricted_target_seq_file(
-            &args.seqdb,
+            &path,
             abc,
-            args.tformat.as_deref(),
+            Some("fasta"),
             stkey,
             args.ssifile.as_deref(),
         )
@@ -1743,7 +1809,7 @@ fn reopen_target(args: &Args, abc: &Alphabet) -> sequence::SeqFile<Box<dyn Read>
         })
         .with_window_reads();
     }
-    let mut sqf = sequence::SeqFile::open(&args.seqdb, target_format(args)).unwrap_or_else(|_| {
+    let mut sqf = sequence::SeqFile::open(&path, target_format(args)).unwrap_or_else(|_| {
         crate::subcmd::p7_fail(format!(
             "Failed to open target sequence database {name} for reading\n"
         ))
@@ -1854,10 +1920,14 @@ fn nhmmer_query_bg(args: &Args, abc: &Alphabet) -> Result<Bg, String> {
 /// Search options from the nhmmer command line. As nhmmer.c:1020-1029, F1
 /// is the method default (0.02 for sequence targets, 0.03 for FM-index
 /// targets) unless `--F1` is given, and `--max` does not raise it.
-fn search_options(args: &Args, cmdline: &str, background: Option<Bg>) -> NucleotideSearchOptions {
+fn search_options(
+    args: &Args,
+    explicit_f1: bool,
+    background: Option<Bg>,
+) -> NucleotideSearchOptions {
     let mut opts = NucleotideSearchOptions::default();
     opts.pipeline = pipeline_options(args);
-    if command_line_has_option(cmdline, "--F1") {
+    if explicit_f1 {
         opts.fm_f1 = args.f1;
     } else {
         opts.pipeline.f1 = PipelineOptions::nhmmer().f1;
@@ -1877,7 +1947,6 @@ fn search_options(args: &Args, cmdline: &str, background: Option<Bg>) -> Nucleot
         WindowLayout::Blocked
     };
     opts.background = background;
-    opts.fm_seeds = fm_seed_options(args);
     opts
 }
 
@@ -2175,6 +2244,30 @@ mod tests {
         assert_eq!(hmms.len(), 1);
         assert_eq!(hmms[0].name, "dna_query");
         assert_eq!(hmms[0].abc_type, hmmer_pure_rs::alphabet::AlphabetType::Dna);
+    }
+
+    #[test]
+    fn nhmmer_detects_binary_queries_across_short_reads() {
+        struct ShortReads<R>(R);
+        impl<R: Read> Read for ShortReads<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(1);
+                self.0.read(&mut buf[..n])
+            }
+        }
+
+        let mut hmm = Hmm::new(4, AlphabetType::Dna, 4);
+        hmm.name = "dna_query".to_string();
+        let mut binary = Vec::new();
+        hmmer_pure_rs::hmmfile_binary::write_binary_hmm(&mut binary, &hmm).unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&binary).unwrap();
+        for bytes in [binary, gz.finish().unwrap()] {
+            let input = recognize_hmm_query(Box::new(ShortReads(Cursor::new(bytes)))).unwrap();
+            let mut reader = hmmfile::HmmReader::new(input).unwrap();
+            assert_eq!(reader.read().unwrap().unwrap().name, "dna_query");
+            assert!(reader.read().unwrap().is_none());
+        }
     }
 
     #[test]
@@ -2669,7 +2762,7 @@ mod tests {
             0.02,
             false,
             NhmmerFmSeedConfig {
-                ssv_length: text.len(),
+                ssv_length: text.len() as i32,
                 ..base_config
             },
         )
@@ -4471,7 +4564,7 @@ mod tests {
     }
 
     #[test]
-    fn nhmmer_longtarget_split_uses_per_domain_bit_cutoff_flags() {
+    fn nhmmer_longtarget_split_keeps_hit_and_domain_cutoff_flags_independent() {
         use hmmer_pure_rs::tophits::{Hit, P7_IS_DROPPED, P7_IS_INCLUDED, P7_IS_REPORTED};
 
         let mut sq = Sequence::new();
@@ -4517,9 +4610,9 @@ mod tests {
             cutoff_config,
         );
 
-        assert_eq!(failed_domain_hit.flags & P7_IS_REPORTED, 0);
-        assert_eq!(failed_domain_hit.flags & P7_IS_INCLUDED, 0);
-        assert!(failed_domain_hit.flags & P7_IS_DROPPED != 0);
+        assert!(failed_domain_hit.flags & P7_IS_REPORTED != 0);
+        assert!(failed_domain_hit.flags & P7_IS_INCLUDED != 0);
+        assert_eq!(failed_domain_hit.flags & P7_IS_DROPPED, 0);
         assert_eq!(failed_domain_hit.nreported, 0);
         assert_eq!(failed_domain_hit.nincluded, 0);
 
@@ -4547,8 +4640,8 @@ mod tests {
         assert_eq!(target_cutoff_failed_hit.flags & P7_IS_REPORTED, 0);
         assert_eq!(target_cutoff_failed_hit.flags & P7_IS_INCLUDED, 0);
         assert!(target_cutoff_failed_hit.flags & P7_IS_DROPPED != 0);
-        assert_eq!(target_cutoff_failed_hit.nreported, 0);
-        assert_eq!(target_cutoff_failed_hit.nincluded, 0);
+        assert_eq!(target_cutoff_failed_hit.nreported, 1);
+        assert_eq!(target_cutoff_failed_hit.nincluded, 1);
     }
 
     #[test]
@@ -4585,6 +4678,7 @@ mod tests {
             do_max: false,
             nobias: false,
             nonull2: false,
+            check_candidate_cutoff: false,
             seed: 42,
             bias_windows: NhmmerBiasWindowLengths::default(),
             thresholds: NhmmerThresholdConfig::from_pipeline(&Pipeline::new()),
@@ -4594,11 +4688,13 @@ mod tests {
             gm: &gm,
             om: &om,
             bg: &bg,
+            score_data: None,
         };
         let counters = LongTargetCounters::default();
 
         let hits =
-            p7_pipeline_longtarget(&seq, &model, &cfg, false, &counters, Some(&[]), None).unwrap();
+            p7_pipeline_longtarget(&seq, &model, &cfg, false, &counters, Some(&[]), None, None)
+                .unwrap();
 
         assert!(
             hits.is_empty(),

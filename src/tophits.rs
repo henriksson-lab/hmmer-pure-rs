@@ -507,12 +507,30 @@ impl TopHits {
     /// place. Model-specific cutoff mode preserves flags assigned by the
     /// pipeline and recounts them.
     pub fn threshold(&mut self, pli: &super::pipeline::Pipeline, z: f64, domz: f64) {
+        self.apply_thresholds(pli, z, domz, false);
+    }
+
+    /// Nucleotide tools apply cutoffs after ranking by their scaled E-values.
+    pub(crate) fn threshold_ranked_by_evalue(&mut self, pli: &super::pipeline::Pipeline) {
+        self.apply_thresholds(pli, 1.0, 1.0, true);
+    }
+
+    fn apply_thresholds(
+        &mut self,
+        pli: &super::pipeline::Pipeline,
+        z: f64,
+        domz: f64,
+        preserve_rank: bool,
+    ) {
         self.nreported = 0;
         self.nincluded = 0;
+        let score_sort = !preserve_rank && pli.score_sort_active();
 
         if pli.use_bit_cutoffs != super::pipeline::BitCutoff::None {
             for hit in &mut self.hits {
-                hit.sortkey = pli.hit_sortkey(hit.score, hit.lnp);
+                if !preserve_rank {
+                    hit.sortkey = pli.hit_sortkey(hit.score, hit.lnp);
+                }
                 hit.nreported = hit.dcl.iter().filter(|dom| dom.is_reported).count();
                 hit.nincluded = hit.dcl.iter().filter(|dom| dom.is_included).count();
                 if hit.flags & P7_IS_REPORTED != 0 {
@@ -523,7 +541,7 @@ impl TopHits {
                 }
             }
             self.workaround_bug_h74();
-            if pli.score_sort_active() {
+            if score_sort {
                 self.sort_by_sortkey();
             }
             return;
@@ -533,7 +551,9 @@ impl TopHits {
             hit.flags &= !(P7_IS_REPORTED | P7_IS_INCLUDED | P7_IS_DROPPED);
             hit.nreported = 0;
             hit.nincluded = 0;
-            hit.sortkey = pli.hit_sortkey(hit.score, hit.lnp);
+            if !preserve_rank {
+                hit.sortkey = pli.hit_sortkey(hit.score, hit.lnp);
+            }
             for dom in &mut hit.dcl {
                 dom.is_reported = false;
                 dom.is_included = false;
@@ -625,7 +645,7 @@ impl TopHits {
 
         self.workaround_bug_h74();
 
-        if pli.score_sort_active() {
+        if score_sort {
             self.sort_by_sortkey();
         }
     }

@@ -405,6 +405,42 @@ fn hmmalign_stockholm_matches_bundled_c_on_20aa_fixture() {
 }
 
 #[test]
+fn hmmalign_decoding_overflow_falls_back_to_log_space() {
+    let temp = tempfile::tempdir().unwrap();
+    let stockholm = temp.path().join("seed.sto");
+    let hmm = temp.path().join("seed.hmm");
+    let fasta = temp.path().join("targets.fa");
+    let motif = "MKSCRFPARTCMKQHAEIAAALWFPEGTWGMGIQTIKVVMYQNCGHGRYRPPNHIHMLIQFLVRSPDYGMDEFATWLADM";
+    std::fs::write(
+        &stockholm,
+        format!("# STOCKHOLM 1.0\n#=GF ID q80\ns1 {motif}\ns2 {motif}\n//\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &fasta,
+        format!(">repeats_2\n{motif}AAAAAAAAAAAAAA{motif}\n>repeats_1\n{motif}\n"),
+    )
+    .unwrap();
+    let build = Command::new(test_path("hmmer/src/hmmbuild"))
+        .args(["--amino", "--cpu", "0"])
+        .arg(&hmm)
+        .arg(&stockholm)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Two strong regions overflow C's probability-space unilocal decoding.
+    // The following one-region sequence still uses the optimized matrices.
+    let expected = run_c_hmmalign_command(hmm.to_str().unwrap(), fasta.to_str().unwrap(), &[]);
+    let actual = run_hmmalign_command(hmm.to_str().unwrap(), fasta.to_str().unwrap(), &[]);
+    assert_eq!(actual.stdout, expected.stdout);
+}
+
+#[test]
 fn hmmalign_a2m_matches_bundled_c_on_20aa_fixture() {
     let rust = run_hmmalign_command(
         &test_path("hmmer/testsuite/20aa.hmm"),
@@ -870,6 +906,12 @@ fn hmmalign_mapali_rebuilt_caudal_act_accepts_seed_sequences() {
         seqfile.to_str().unwrap(),
         &["--mapali", &test_path("hmmer/testsuite/Caudal_act.sto")],
     );
+    let c = run_c_hmmalign_command(
+        &test_path("test_data/mapali/Caudal_act-rebuilt.hmm"),
+        seqfile.to_str().unwrap(),
+        &["--mapali", &test_path("hmmer/testsuite/Caudal_act.sto")],
+    );
+    assert_eq!(output.stdout, c.stdout);
     let stdout = String::from_utf8(output.stdout).unwrap();
     let mut observed = HashMap::new();
     for line in stdout.lines() {
@@ -880,8 +922,10 @@ fn hmmalign_mapali_rebuilt_caudal_act_accepts_seed_sequences() {
         observed.insert(name.to_string(), seq.trim().to_string());
     }
 
-    assert!(stdout.starts_with("# STOCKHOLM 1.0\n\n"));
-    for (name, aseq) in expected_rows {
+    assert!(stdout.starts_with("# STOCKHOLM 1.0\n# WARNING: seq names have been made unique"));
+    let width = (2 * expected_rows.len()).ilog10() as usize + 1;
+    for (index, (name, aseq)) in expected_rows.into_iter().enumerate() {
+        let name = format!("{index:0width$}|{name}");
         assert!(
             observed.contains_key(&name),
             "missing mapped row name {name}"

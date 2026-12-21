@@ -1,16 +1,19 @@
-//! HMM file I/O: reading and writing HMMER3 format HMM files.
+//! HMM file I/O for HMMER3 and HMMER2 model files.
 //! Direct port of p7_hmmfile.c.
 #![allow(clippy::large_enum_variant, clippy::while_let_loop)]
 
-use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::alphabet::{Alphabet, AlphabetType};
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::*;
-use crate::output::{fmt_fixed1, fmt_fixed2, fmt_fixed4, fmt_fixed5, fmt_fixed6, fmt_hmm_prob};
+use crate::output::{fmt_fixed1, fmt_fixed2, fmt_fixed4, fmt_fixed5, fmt_fixed6};
 use crate::util::cmath::{c_expf_to_f32, c_log_f64, c_logf_to_f32};
 
+mod hmmer2;
+
+pub(crate) const HMMER2_ASCII_MAGIC: &str = "HMMER2.0";
 const MAX_HMM_MODEL_LENGTH: usize = 1_000_000;
 /// Node rows reserved up front while reading a record; the tables grow past
 /// this only as node data actually arrives.
@@ -63,8 +66,28 @@ impl<B: BufRead> CappedLineReader<B> {
     }
 
     fn next_line(&mut self) -> HmmerResult<Option<String>> {
-        read_capped_text_line(&mut self.reader, MAX_ASCII_HMM_LINE_LEN)
+        // esl_fileparser_NextLine skips blank and comment-only lines.
+        while let Some(line) = read_capped_text_line(&mut self.reader, MAX_ASCII_HMM_LINE_LEN)? {
+            let trimmed = line.trim_start();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                return Ok(Some(line));
+            }
+        }
+        Ok(None)
     }
+}
+
+// Easel treats a token beginning with '#' as a comment. A '#' inside a
+// token is ordinary text, as is '#' in a free-text header such as DESC.
+fn hmm_token_fields(line: &str) -> &str {
+    let comment = line
+        .match_indices('#')
+        .find(|(i, _)| *i == 0 || matches!(line.as_bytes()[i - 1], b' ' | b'\t' | b'\r' | b'\n'));
+    comment.map_or(line, |(i, _)| &line[..i]).trim()
+}
+
+pub(crate) fn is_ascii_record_end(line: &str) -> bool {
+    line.split_ascii_whitespace().next() == Some("//")
 }
 
 /// Open an HMM save file and read every HMM contained in it.
@@ -72,7 +95,7 @@ impl<B: BufRead> CappedLineReader<B> {
 /// Wrapper over [`read_hmms`] that opens `path` first. Returns all HMMs
 /// in the file as a `Vec`; errors propagate I/O and format failures.
 ///
-/// Reads HMMER3 ASCII input; use [`read_hmm_file_auto`] for binary detection.
+/// Reads HMMER2 and HMMER3 ASCII input; use [`read_hmm_file_auto`] for binary detection.
 /// Paths ending in `.gz` are decompressed. Returns an empty vector for empty
 /// input. Records must share an alphabet and ASCII format version.
 pub fn read_hmm_file(path: &Path) -> HmmerResult<Vec<Hmm>> {
@@ -83,105 +106,72 @@ pub fn read_hmm_file(path: &Path) -> HmmerResult<Vec<Hmm>> {
 /// Open an HMM save file and read every HMM, auto-dispatching ASCII vs binary
 /// from the leading magic bytes instead of relying on the filename.
 ///
-/// Accepts HMMER3 ASCII and native-endian binary formats 3/a through 3/f.
-/// A `.gz` suffix selects compressed ASCII input. Returns all records in
+/// Accepts HMMER2 and HMMER3 ASCII and native-endian binary formats 3/a through 3/f.
+/// Accepts gzip-compressed input. Returns all records in
 /// file order and propagates I/O, malformed-record, and alphabet-mismatch
 /// errors; ASCII records must also share a format version.
 pub fn read_hmm_file_auto(path: &Path) -> HmmerResult<Vec<Hmm>> {
-    if path.extension().is_some_and(|ext| ext == "gz") {
-        return read_hmm_file(path);
-    }
-    if crate::hmmfile_binary::looks_like_binary_hmm_file(path)? {
-        crate::hmmfile_binary::read_binary_hmm_file(path)
-    } else {
-        read_hmm_file(path)
-    }
+    HmmReader::new(open_hmm_reader(path)?)?.collect()
 }
 
 /// Open an HMM save file and read records without enforcing a single ASCII
-/// HMMER3 format tag across the whole file. This is only for legacy utility
+/// format tag across the whole file. This is only for legacy utility
 /// paths that operate record-by-record rather than validating a database.
 ///
-/// Allows different ASCII versions 3/a through 3/f in one file, but still
-/// rejects mixed alphabets. Detects uncompressed binary input and supports
-/// `.gz` ASCII input. Returns records in order; I/O and parse errors propagate.
+/// Allows HMMER2 and different HMMER3 ASCII versions in one file, but still
+/// rejects mixed alphabets. Detects binary input and gzip compression.
+/// Returns records in order; I/O and parse errors propagate.
 pub fn read_hmm_file_auto_allow_mixed_formats(path: &Path) -> HmmerResult<Vec<Hmm>> {
-    if path.extension().is_some_and(|ext| ext == "gz") {
-        return read_hmms_allow_mixed_formats(BufReader::new(open_hmm_reader(path)?));
-    }
-    if crate::hmmfile_binary::looks_like_binary_hmm_file(path)? {
-        crate::hmmfile_binary::read_binary_hmm_file(path)
-    } else {
-        read_hmms_allow_mixed_formats(BufReader::new(open_hmm_reader(path)?))
-    }
+    HmmReader::new(open_hmm_reader(path)?)?
+        .allow_mixed_formats(true)
+        .collect()
 }
 
 /// Open an HMM save file and read only the first HMM record.
 ///
-/// Accepts uncompressed ASCII/binary files and `.gz` ASCII input. Empty
-/// input returns a format error. ASCII parsing stops after the first record;
-/// the binary path currently reads and validates the whole database before
-/// returning its first record, so later binary-record errors also propagate.
+/// Accepts ASCII and binary files, including gzip-compressed input. Empty
+/// input returns a format error. ASCII parsing stops after the first record.
+/// Binary parsing validates subsequent records without retaining them.
 pub fn read_first_hmm_file_auto(path: &Path) -> HmmerResult<Hmm> {
-    if path.extension().is_some_and(|ext| ext == "gz") {
-        return read_first_hmm(BufReader::new(open_hmm_reader(path)?));
+    let mut reader = HmmReader::new(open_hmm_reader(path)?)?;
+    let first = reader
+        .read()?
+        .ok_or_else(|| HmmerError::Format("No HMM records found".to_string()))?;
+    if matches!(reader.source, HmmSource::Binary { .. }) {
+        while reader.read()?.is_some() {}
     }
-    if crate::hmmfile_binary::looks_like_binary_hmm_file(path)? {
-        return crate::hmmfile_binary::read_binary_hmm_file(path)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| HmmerError::Format("No HMM records found".to_string()));
-    }
-    read_first_hmm(BufReader::new(open_hmm_reader(path)?))
+    Ok(first)
 }
 
 /// Seek to a record offset from an SSI index and read exactly one HMM record.
 ///
-/// `offset` is a zero-based byte offset to the record's header/magic in an
-/// uncompressed ASCII or native-endian binary file. It is not a record
-/// number. Invalid offsets, incomplete records, and read/seek failures
+/// `offset` is a zero-based byte position in an uncompressed ASCII or
+/// native-endian binary file. ASCII offsets can include leading blank or
+/// comment lines. Invalid offsets, incomplete records, and read/seek failures
 /// return errors; gzip input is not supported by this seeking operation.
 pub fn read_hmm_file_record_at(path: &Path, offset: u64) -> HmmerResult<Hmm> {
-    let mut file = std::fs::File::open(path).map_err(HmmerError::Io)?;
+    let mut file = BufReader::new(std::fs::File::open(path)?);
+    read_hmm_record_at(&mut file, offset)
+}
+
+pub(crate) fn read_hmm_record_at(
+    file: &mut BufReader<std::fs::File>,
+    offset: u64,
+) -> HmmerResult<Hmm> {
     file.seek(SeekFrom::Start(offset)).map_err(HmmerError::Io)?;
 
     let mut magic = [0u8; 4];
     file.read_exact(&mut magic).map_err(HmmerError::Io)?;
-    file.seek(SeekFrom::Start(offset)).map_err(HmmerError::Io)?;
+    file.seek_relative(-(magic.len() as i64))?;
     if crate::hmmfile_binary::is_binary_hmm_magic(u32::from_ne_bytes(magic)) {
-        return crate::hmmfile_binary::read_binary_hmm(&mut BufReader::new(file))?
+        return crate::hmmfile_binary::read_binary_hmm(file)?
             .ok_or_else(|| HmmerError::Format(format!("No binary HMM record at offset {offset}")));
     }
 
-    let mut reader = BufReader::new(file);
-    let mut record = String::new();
-    loop {
-        let Some(line) = read_capped_text_line(&mut reader, MAX_ASCII_HMM_LINE_LEN)? else {
-            break;
-        };
-        record.push_str(&line);
-        if line.trim() == "//" {
-            break;
-        }
-    }
-    if record.is_empty() {
-        return Err(HmmerError::Format(format!(
-            "No ASCII HMM record at offset {offset}"
-        )));
-    }
-    if !record.trim_end().ends_with("//") {
-        return Err(HmmerError::Format(format!(
-            "Unterminated ASCII HMM record at offset {offset}"
-        )));
-    }
-    let mut hmms = read_hmms(BufReader::new(Cursor::new(record.into_bytes())))?;
-    if hmms.len() != 1 {
-        return Err(HmmerError::Format(format!(
-            "Expected one HMM record at offset {offset}, found {}",
-            hmms.len()
-        )));
-    }
-    Ok(hmms.remove(0))
+    let mut lines = CappedLineReader::new(file);
+    read_one_hmm_with_format(&mut lines)?
+        .map(|(hmm, _)| hmm)
+        .ok_or_else(|| HmmerError::Format(format!("No ASCII HMM record at offset {offset}")))
 }
 
 /// Read all HMMs from an open HMM save file stream (Rust port of `p7_hmmfile_Read`).
@@ -191,7 +181,7 @@ pub fn read_hmm_file_record_at(path: &Path, offset: u64) -> HmmerResult<Hmm> {
 /// a parser dispatch (`read_asc30hmm` / `read_bin30hmm`); here we expose the
 /// "read everything" idiom and a single ASCII parser.
 ///
-/// Accepts ASCII HMMER3 formats 3/a through 3/f. All records must use the
+/// Accepts ASCII HMMER2 and HMMER3 formats 3/a through 3/f. All records must use the
 /// same alphabet and format version. Returns records in order, or an empty
 /// vector at clean EOF; malformed/truncated records and I/O errors fail the
 /// whole read. Use [`read_hmms_auto`] for binary input.
@@ -241,7 +231,7 @@ pub fn read_hmms<R: Read>(reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
 /// Detects gzip compression and the ASCII or binary save format from the
 /// leading bytes, then yields one HMM at a time, so a large database (Pfam)
 /// never has to be held in memory as a whole. As with the file readers, all
-/// records must share an alphabet, and ASCII records must share a HMMER3
+/// records must share an alphabet, and ASCII records must share a
 /// format version unless [`Self::allow_mixed_formats`] is set.
 ///
 /// ```no_run
@@ -257,13 +247,17 @@ pub struct HmmReader<'a> {
     expected_abc: Option<AlphabetType>,
     expected_format: Option<String>,
     allow_mixed_formats: bool,
+    require_uniform_binary_format: bool,
     nread: usize,
     failed: bool,
 }
 
 enum HmmSource<'a> {
     Ascii(CappedLineReader<BufReader<Box<dyn Read + 'a>>>),
-    Binary(BufReader<Box<dyn Read + 'a>>),
+    Binary {
+        reader: BufReader<Box<dyn Read + 'a>>,
+        magic: u32,
+    },
 }
 
 /// Read up to `n` bytes (fewer only at end of input).
@@ -280,25 +274,33 @@ fn read_prefix(reader: &mut dyn Read, n: usize) -> HmmerResult<Vec<u8>> {
     Ok(prefix)
 }
 
+/// Decode optional gzip, detect the binary format, and replay the bytes read.
+pub(crate) fn sniff_hmm_stream<'a>(
+    mut reader: Box<dyn Read + 'a>,
+) -> HmmerResult<(Box<dyn Read + 'a>, Option<u32>)> {
+    let mut prefix = read_prefix(&mut reader, 4)?;
+    let mut reader: Box<dyn Read + 'a> = Box::new(Cursor::new(prefix.clone()).chain(reader));
+    if prefix.starts_with(&[0x1f, 0x8b]) {
+        let mut gz: Box<dyn Read + 'a> = Box::new(flate2::read::MultiGzDecoder::new(reader));
+        prefix = read_prefix(&mut gz, 4)?;
+        reader = Box::new(Cursor::new(prefix.clone()).chain(gz));
+    }
+    let binary_magic = prefix
+        .as_slice()
+        .try_into()
+        .ok()
+        .map(u32::from_ne_bytes)
+        .filter(|&magic| crate::hmmfile_binary::is_binary_hmm_magic(magic));
+    Ok((reader, binary_magic))
+}
+
 impl<'a> HmmReader<'a> {
     /// Read HMMs from `reader`, which may be gzip-compressed.
     pub fn new<R: Read + 'a>(reader: R) -> HmmerResult<Self> {
-        let mut reader: Box<dyn Read + 'a> = Box::new(reader);
-        let prefix = read_prefix(&mut reader, 4)?;
-        let mut reader: Box<dyn Read + 'a> = Box::new(Cursor::new(prefix.clone()).chain(reader));
-        let mut prefix = prefix;
-        if prefix.starts_with(&[0x1f, 0x8b]) {
-            let mut gz: Box<dyn Read + 'a> = Box::new(flate2::read::MultiGzDecoder::new(reader));
-            prefix = read_prefix(&mut gz, 4)?;
-            reader = Box::new(Cursor::new(prefix.clone()).chain(gz));
-        }
-        let is_binary = prefix.len() == 4
-            && crate::hmmfile_binary::is_binary_hmm_magic(u32::from_ne_bytes([
-                prefix[0], prefix[1], prefix[2], prefix[3],
-            ]));
+        let (reader, binary_magic) = sniff_hmm_stream(Box::new(reader))?;
         let reader = BufReader::new(reader);
-        let source = if is_binary {
-            HmmSource::Binary(reader)
+        let source = if let Some(magic) = binary_magic {
+            HmmSource::Binary { reader, magic }
         } else {
             HmmSource::Ascii(CappedLineReader::new(reader))
         };
@@ -307,6 +309,7 @@ impl<'a> HmmReader<'a> {
             expected_abc: None,
             expected_format: None,
             allow_mixed_formats: false,
+            require_uniform_binary_format: false,
             nread: 0,
             failed: false,
         })
@@ -317,10 +320,16 @@ impl<'a> HmmReader<'a> {
         Self::new(bytes)
     }
 
-    /// Accept ASCII records of different HMMER3 format versions (3/a-3/f) in
+    /// Accept HMMER2 and HMMER3 ASCII records of different format versions in
     /// one stream. Alphabets must still match.
     pub fn allow_mixed_formats(mut self, allow: bool) -> Self {
         self.allow_mixed_formats = allow;
+        self
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn require_uniform_binary_format(mut self) -> Self {
+        self.require_uniform_binary_format = true;
         self
     }
 
@@ -331,10 +340,19 @@ impl<'a> HmmReader<'a> {
                 Some((hmm, format)) => (hmm, Some(format)),
                 None => return Ok(None),
             },
-            HmmSource::Binary(reader) => match crate::hmmfile_binary::read_binary_hmm(reader)? {
-                Some(hmm) => (hmm, None),
-                None => return Ok(None),
-            },
+            HmmSource::Binary { reader, magic } => {
+                let Some((hmm, record_magic)) =
+                    crate::hmmfile_binary::read_binary_hmm_with_magic(reader)?
+                else {
+                    return Ok(None);
+                };
+                if self.require_uniform_binary_format && record_magic != *magic {
+                    return Err(HmmerError::Format(
+                        "Binary HMM file contains mixed format versions".into(),
+                    ));
+                }
+                (hmm, None)
+            }
         };
         let kind = if format.is_some() { "ASCII" } else { "Binary" };
         if let Some(format) = format {
@@ -463,7 +481,7 @@ pub fn fetch_one_sequential(path: &Path, key: &str) -> HmmerResult<FetchOutcome>
 fn open_hmm_reader(path: &Path) -> HmmerResult<Box<dyn Read>> {
     let file = std::fs::File::open(path).map_err(HmmerError::Io)?;
     if path.extension().is_some_and(|ext| ext == "gz") {
-        Ok(Box::new(flate2::read::GzDecoder::new(file)))
+        Ok(Box::new(flate2::read::MultiGzDecoder::new(file)))
     } else {
         Ok(Box::new(file))
     }
@@ -488,7 +506,38 @@ fn check_shared_alphabet(
     }
 }
 
-/// Read every ASCII HMMER3 record, allowing different 3/a–3/f versions.
+/// Read each ASCII record at its SSI offset. Easel records the position
+/// before skipping blank and comment lines at the start of a record.
+pub(crate) fn scan_ascii_hmm_offsets(
+    path: &Path,
+    mut add: impl FnMut(Hmm, u64) -> HmmerResult<()>,
+) -> HmmerResult<()> {
+    let mut lines = CappedLineReader::new(BufReader::new(std::fs::File::open(path)?));
+    if lines.reader.fill_buf()?.starts_with(&[0x1f, 0x8b]) {
+        return Err(HmmerError::Format(
+            "Cannot build a random-access SSI index for a gzip-compressed HMM file".into(),
+        ));
+    }
+    let mut expected = None;
+    loop {
+        let offset = lines.reader.stream_position()?;
+        let Some((hmm, format)) = read_one_hmm_with_format(&mut lines)? else {
+            return Ok(());
+        };
+        if let Some(expected) = &expected {
+            if expected != &format {
+                return Err(HmmerError::Format(format!(
+                    "ASCII HMM file contains mixed format versions {expected} and {format}"
+                )));
+            }
+        } else {
+            expected = Some(format);
+        }
+        add(hmm, offset)?;
+    }
+}
+
+/// Read every ASCII HMMER2 or HMMER3 record, allowing different format versions.
 ///
 /// All records must still use the same alphabet. Returns records in input
 /// order, including an empty vector at clean EOF. I/O, malformed-record,
@@ -522,7 +571,7 @@ pub fn read_hmms_allow_mixed_formats<R: Read>(reader: BufReader<R>) -> HmmerResu
     Ok(hmms)
 }
 
-/// Read only the first ASCII HMMER3 record from a buffered stream.
+/// Read only the first ASCII HMMER2 or HMMER3 record from a buffered stream.
 ///
 /// Returns a format error if no record is present, and propagates I/O and
 /// parse errors. Later records are not validated. The reader is consumed;
@@ -543,7 +592,8 @@ pub fn read_hmms_auto<R: Read>(reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
     read_hmms_from_reader(reader)
 }
 
-/// Parse one HMMER3 ASCII HMM record from a line iterator (port of `read_asc30hmm`).
+/// Read a legacy HMMER2 record or parse one HMMER3 ASCII HMM record from a line
+/// iterator (port of `read_asc30hmm`).
 ///
 /// Handles every header key/value pair (NAME, LENG, ALPH, RF, MM, CONS, CS, MAP,
 /// DATE, COM, NSEQ, EFFN, CKSUM, STATS, GA, TC, NC), then reads the alphabet
@@ -554,32 +604,19 @@ pub fn read_hmms_auto<R: Read>(reader: BufReader<R>) -> HmmerResult<Vec<Hmm>> {
 fn read_one_hmm_with_format<B: BufRead>(
     lines: &mut CappedLineReader<B>,
 ) -> HmmerResult<Option<(Hmm, String)>> {
-    // Find the format header line
-    let header = loop {
-        match lines.next_line()? {
-            None => return Ok(None),
-            Some(line) => {
-                let trimmed = line.trim();
-                if trimmed.starts_with("HMMER3/") {
-                    break trimmed.to_string();
-                }
-                if trimmed.starts_with("HMMER2.") || trimmed.starts_with("HMMER2/") {
-                    return Err(HmmerError::Format(
-                        "HMMER2 ASCII input is intentionally unsupported".to_string(),
-                    ));
-                }
-                // Skip blank lines between HMMs
-                if !trimmed.is_empty() && !trimmed.starts_with('#') {
-                    return Err(HmmerError::Format(format!(
-                        "Expected HMMER3/ header, got: {}",
-                        trimmed
-                    )));
-                }
-            }
-        }
+    let Some(header) = lines.next_line()? else {
+        return Ok(None);
     };
-
-    let format_version = parse_hmmer3_ascii_magic(&header)?;
+    let header = header.trim();
+    if header.split_ascii_whitespace().next() == Some(HMMER2_ASCII_MAGIC) {
+        return hmmer2::read_record(lines).map(|hmm| Some((hmm, "2.0".to_string())));
+    }
+    if !header.starts_with("HMMER3/") {
+        return Err(HmmerError::Format(format!(
+            "Expected HMMER3/ header, got: {header}"
+        )));
+    }
+    let format_version = parse_hmmer3_ascii_magic(header)?;
     // Parse header key-value pairs
     let mut name: Option<String> = None;
     let mut acc: Option<String> = None;
@@ -612,8 +649,8 @@ fn read_one_hmm_with_format<B: BufRead>(
             .ok_or_else(|| HmmerError::Format("Unexpected EOF in HMM header".to_string()))?;
         let trimmed = line.trim();
 
-        if trimmed.starts_with("HMM ") || trimmed == "HMM" {
-            validate_alphabet_header(trimmed, abc_type)?;
+        if trimmed.split_ascii_whitespace().next() == Some("HMM") {
+            validate_alphabet_header(hmm_token_fields(trimmed), abc_type)?;
             break;
         }
 
@@ -621,11 +658,29 @@ fn read_one_hmm_with_format<B: BufRead>(
             Some((k, v)) => (k, v.trim()),
             None => continue,
         };
+        let value = match key {
+            "DESC" | "DATE" | "COM" => value,
+            _ => hmm_token_fields(value),
+        };
 
         match key {
-            "NAME" => name = Some(value.to_string()),
+            "NAME" => {
+                name = Some(
+                    value
+                        .split_ascii_whitespace()
+                        .next()
+                        .ok_or_else(|| HmmerError::Format("No name found on NAME line".into()))?
+                        .to_string(),
+                );
+            }
             "ACC" => {
-                acc = Some(value.to_string());
+                acc = Some(
+                    value
+                        .split_ascii_whitespace()
+                        .next()
+                        .ok_or_else(|| HmmerError::Format("No accession found on ACC line".into()))?
+                        .to_string(),
+                );
                 flags |= P7H_ACC;
             }
             "DESC" => {
@@ -790,45 +845,15 @@ fn read_one_hmm_with_format<B: BufRead>(
                 }
             }
             "GA" => {
-                let parts: Vec<&str> = value.split_whitespace().collect();
-                if let Some(v) = parts.first() {
-                    cutoff[P7_GA1] = parse_cutoff_value("GA", v)?;
-                } else {
-                    return Err(HmmerError::Format("Missing GA cutoff value".to_string()));
-                }
-                if let Some(v) = parts.get(1) {
-                    cutoff[P7_GA2] = parse_cutoff_value("GA", v)?;
-                } else {
-                    cutoff[P7_GA2] = cutoff[P7_GA1];
-                }
+                (cutoff[P7_GA1], cutoff[P7_GA2]) = parse_hmmer3_cutoffs(key, value, abc_type)?;
                 flags |= P7H_GA;
             }
             "TC" => {
-                let parts: Vec<&str> = value.split_whitespace().collect();
-                if let Some(v) = parts.first() {
-                    cutoff[P7_TC1] = parse_cutoff_value("TC", v)?;
-                } else {
-                    return Err(HmmerError::Format("Missing TC cutoff value".to_string()));
-                }
-                if let Some(v) = parts.get(1) {
-                    cutoff[P7_TC2] = parse_cutoff_value("TC", v)?;
-                } else {
-                    cutoff[P7_TC2] = cutoff[P7_TC1];
-                }
+                (cutoff[P7_TC1], cutoff[P7_TC2]) = parse_hmmer3_cutoffs(key, value, abc_type)?;
                 flags |= P7H_TC;
             }
             "NC" => {
-                let parts: Vec<&str> = value.split_whitespace().collect();
-                if let Some(v) = parts.first() {
-                    cutoff[P7_NC1] = parse_cutoff_value("NC", v)?;
-                } else {
-                    return Err(HmmerError::Format("Missing NC cutoff value".to_string()));
-                }
-                if let Some(v) = parts.get(1) {
-                    cutoff[P7_NC2] = parse_cutoff_value("NC", v)?;
-                } else {
-                    cutoff[P7_NC2] = cutoff[P7_NC1];
-                }
+                (cutoff[P7_NC1], cutoff[P7_NC2]) = parse_hmmer3_cutoffs(key, value, abc_type)?;
                 flags |= P7H_NC;
             }
             _ => {} // Ignore unknown header fields
@@ -842,6 +867,13 @@ fn read_one_hmm_with_format<B: BufRead>(
     if abc_type == AlphabetType::Unknown {
         return Err(HmmerError::Format("Missing ALPH in HMM".to_string()));
     }
+    // Rust also accepts numeric cutoffs before ALPH. Apply the nucleotide
+    // rule once the alphabet is known regardless of header order.
+    if matches!(abc_type, AlphabetType::Dna | AlphabetType::Rna) {
+        cutoff[P7_GA2] = cutoff[P7_GA1];
+        cutoff[P7_TC2] = cutoff[P7_TC1];
+        cutoff[P7_NC2] = cutoff[P7_NC1];
+    }
     if stat_msv || stat_viterbi || stat_forward {
         if !(stat_msv && stat_viterbi && stat_forward) {
             return Err(HmmerError::Format(
@@ -854,7 +886,6 @@ fn read_one_hmm_with_format<B: BufRead>(
     let abc = crate::alphabet::Alphabet::new(abc_type)?;
     let k = abc.k;
 
-    // Skip the transition label line ("m->m m->i ...")
     // Skip the transition label line ("m->m m->i ...")
     lines
         .next_line()?
@@ -1057,27 +1088,14 @@ fn read_one_hmm_with_format<B: BufRead>(
     }
 
     // Read end-of-record marker "//"
-    let mut saw_terminator = false;
-    loop {
-        match lines.next_line()? {
-            None => break,
-            Some(line) => {
-                let trimmed = line.trim();
-                if trimmed == "//" {
-                    saw_terminator = true;
-                    break;
-                } else if !trimmed.is_empty() {
-                    return Err(HmmerError::Format(format!(
-                        "Expected end-of-record marker //, got: {trimmed}"
-                    )));
-                }
-            }
-        }
-    }
-    if !saw_terminator {
-        return Err(HmmerError::Format(
-            "Unexpected EOF before HMM end-of-record marker //".to_string(),
-        ));
+    let line = lines.next_line()?.ok_or_else(|| {
+        HmmerError::Format("Unexpected EOF before HMM end-of-record marker //".to_string())
+    })?;
+    if !is_ascii_record_end(&line) {
+        return Err(HmmerError::Format(format!(
+            "Expected end-of-record marker //, got: {}",
+            line.trim()
+        )));
     }
 
     // Convert from -ln(prob) to probability
@@ -1101,6 +1119,11 @@ fn read_one_hmm_with_format<B: BufRead>(
         if hmm.compo[i] != COMPO_UNSET {
             hmm.compo[i] = c_expf_to_f32(-hmm.compo[i]);
         }
+    }
+
+    // HMMER3/a through 3/d predate the consensus column.
+    if matches!(format_version.as_str(), "3a" | "3b" | "3c" | "3d") {
+        set_consensus(&mut hmm, &abc, None);
     }
 
     Ok(Some((hmm, format_version)))
@@ -1204,6 +1227,26 @@ fn parse_cutoff_value(key: &str, s: &str) -> HmmerResult<f32> {
     s.trim_end_matches(';')
         .parse()
         .map_err(|_| HmmerError::Format(format!("Bad {key} cutoff value: {s}")))
+}
+
+fn parse_hmmer3_cutoffs(key: &str, value: &str, alphabet: AlphabetType) -> HmmerResult<(f32, f32)> {
+    let mut fields = value.split_whitespace();
+    let sequence = fields
+        .next()
+        .ok_or_else(|| HmmerError::Format(format!("Missing {key} cutoff value")))?;
+    let sequence = parse_cutoff_value(key, sequence)?;
+    // C p7_hmmfile.c uses the sequence cutoff for both nucleotide values,
+    // even if the line has more tokens.
+    let domain = if matches!(alphabet, AlphabetType::Dna | AlphabetType::Rna) {
+        sequence
+    } else {
+        fields
+            .next()
+            .map(|value| parse_cutoff_value(key, value))
+            .transpose()?
+            .unwrap_or(sequence)
+    };
+    Ok((sequence, domain))
 }
 
 fn validate_alphabet_header(line: &str, abc_type: AlphabetType) -> HmmerResult<()> {
@@ -1591,7 +1634,7 @@ pub fn write_hmm_with_format<W: std::io::Write>(
     if hmm.flags & P7H_COMPO != 0 {
         write!(w, "  COMPO ").map_err(HmmerError::Io)?;
         for i in 0..k {
-            write!(w, " {}", fmt_prob(hmm.compo[i])).map_err(HmmerError::Io)?;
+            write_prob(w, hmm.compo[i])?;
         }
         writeln!(w).map_err(HmmerError::Io)?;
     }
@@ -1599,38 +1642,44 @@ pub fn write_hmm_with_format<W: std::io::Write>(
     // Node 0 insert emissions
     write!(w, "        ").map_err(HmmerError::Io)?;
     for i in 0..k {
-        write!(w, " {}", fmt_prob(hmm.ins[0][i])).map_err(HmmerError::Io)?;
+        write_prob(w, hmm.ins[0][i])?;
     }
     writeln!(w).map_err(HmmerError::Io)?;
 
     // Node 0 transitions
     write!(w, "        ").map_err(HmmerError::Io)?;
     for i in 0..NTRANSITIONS {
-        write!(w, " {}", fmt_prob(hmm.t[0][i])).map_err(HmmerError::Io)?;
+        write_prob(w, hmm.t[0][i])?;
     }
     writeln!(w).map_err(HmmerError::Io)?;
 
     // Nodes 1..M
+    let mask_consensus = match hmm.abc_type {
+        AlphabetType::Dna | AlphabetType::Rna => 'n',
+        _ => 'x',
+    };
     for node in 1..=hmm.m {
         // Match emission line: C writes " %6d " (leading + trailing space).
         write!(w, " {:>6} ", node).map_err(HmmerError::Io)?;
         for i in 0..k {
-            write!(w, " {}", fmt_prob(hmm.mat[node][i])).map_err(HmmerError::Io)?;
+            write_prob(w, hmm.mat[node][i])?;
         }
         if let Some(ref map) = hmm.map {
             write!(w, " {:>6}", map[node]).map_err(HmmerError::Io)?;
         } else {
             write!(w, " {:>6}", "-").map_err(HmmerError::Io)?;
         }
-        let cons_ch = hmm
-            .consensus
-            .as_ref()
-            .map(|cons| cons[node] as char)
-            .unwrap_or('-');
         let rf_ch = hmm.rf.as_ref().map(|rf| rf[node] as char).unwrap_or('-');
         let mm_ch = hmm.mm.as_ref().map(|mm| mm[node] as char).unwrap_or('-');
         let cs_ch = hmm.cs.as_ref().map(|cs| cs[node] as char).unwrap_or('-');
         if format.is_at_least(HmmAsciiFormat::Hmmer3e) {
+            let cons_ch = if format.is_at_least(HmmAsciiFormat::Hmmer3f) && mm_ch == 'm' {
+                mask_consensus
+            } else {
+                hmm.consensus
+                    .as_ref()
+                    .map_or('-', |cons| cons[node] as char)
+            };
             write!(w, " {}", cons_ch).map_err(HmmerError::Io)?;
         }
         write!(w, " {}", rf_ch).map_err(HmmerError::Io)?;
@@ -1643,14 +1692,14 @@ pub fn write_hmm_with_format<W: std::io::Write>(
         // Insert emission line
         write!(w, "        ").map_err(HmmerError::Io)?;
         for i in 0..k {
-            write!(w, " {}", fmt_prob(hmm.ins[node][i])).map_err(HmmerError::Io)?;
+            write_prob(w, hmm.ins[node][i])?;
         }
         writeln!(w).map_err(HmmerError::Io)?;
 
         // Transition line
         write!(w, "        ").map_err(HmmerError::Io)?;
         for i in 0..NTRANSITIONS {
-            write!(w, " {}", fmt_prob(hmm.t[node][i])).map_err(HmmerError::Io)?;
+            write_prob(w, hmm.t[node][i])?;
         }
         writeln!(w).map_err(HmmerError::Io)?;
     }
@@ -1918,29 +1967,19 @@ fn h2_multiline<W: std::io::Write>(w: &mut W, pfx: &str, s: &str) -> HmmerResult
     Ok(())
 }
 
-/// Format a probability `p` as `-ln(p)` (or `*` if zero) using single-precision
-/// `logf`, matching the C HMMER ASCII writer's field width and digits.
-///
-/// Mirrors `printprob(fp, 8, p)` from `hmmer/src/p7_hmmfile.c:2091`:
-///   - `p == 0.0` → `" %*s"` with `fieldwidth=8` and `"*"` → `"       *"` (7 spaces + `*`)
-///   - `p == 1.0` → `" %*.5f"` with `fieldwidth=8` and `0.0` → `" 0.00000"` (8 chars)
-///   - else       → `" %*.5f"` with `fieldwidth=8` and `-logf(p)` → 8-char float string
-///
-/// Returns an 8-wide string; the caller prepends one space via `" {}"` to
-/// reproduce C's `fprintf(fp, " %*.5f", 8, ...)` = 9 bytes per probability value.
-fn fmt_prob(p: f32) -> String {
-    // C's `printprob` uses `%8s` / `%8.5f` (8-wide field).
-    if p <= 0.0 {
-        // C: fprintf(fp, " %*s", 8, "*") -> "       *" (7 spaces + '*', 8 chars)
-        "       *".to_string()
+/// Write C HMMER's leading space and width-8 ASCII probability field.
+fn write_prob<W: Write>(w: &mut W, p: f32) -> HmmerResult<()> {
+    let result = if p <= 0.0 {
+        w.write_all(b"        *")
     } else if p == 1.0 {
-        // C: fprintf(fp, " %*.5f", 8, 0.0) -> " 0.00000" (8 chars)
-        fmt_hmm_prob(0.0)
+        w.write_all(b"  0.00000")
+    } else if p.is_nan() {
+        w.write_all(b"      nan")
     } else {
-        // HMMER's C writer uses logf(), not double-precision log().
-        // fmt_hmm_prob is now %8.5f, directly matching C's fieldwidth=8.
-        fmt_hmm_prob(-c_logf_to_f32(p) as f64)
-    }
+        // C uses logf, then promotes its result to double for printf.
+        write!(w, " {:8.5}", -c_logf_to_f32(p) as f64)
+    };
+    result.map_err(HmmerError::Io)
 }
 
 #[cfg(test)]
@@ -1971,12 +2010,35 @@ mod tests {
         gz.write_all(&ascii).unwrap();
         let gz = gz.finish().unwrap();
         assert_eq!(serialize(&read_hmms_from_bytes(&gz).unwrap()), expected);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two-members.hmm.gz");
+        std::fs::write(&path, [gz.as_slice(), &gz].concat()).unwrap();
+        assert_eq!(
+            serialize(&read_hmm_file_auto(&path).unwrap()),
+            [expected.as_slice(), &expected].concat()
+        );
 
         let mut binary = Vec::new();
         for hmm in &from_file {
             crate::hmmfile_binary::write_binary_hmm(&mut binary, hmm).unwrap();
         }
         assert_eq!(serialize(&read_hmms_from_bytes(&binary).unwrap()), expected);
+        let packed = dir.path().join("two-members.binary.gz");
+        let mut file = std::fs::File::create(&packed).unwrap();
+        for part in [&binary[..2], &binary[2..]] {
+            let mut member = flate2::write::GzEncoder::new(&mut file, flate2::Compression::fast());
+            member.write_all(part).unwrap();
+            member.finish().unwrap();
+        }
+        assert_eq!(serialize(&read_hmm_file_auto(&packed).unwrap()), expected);
+        assert_eq!(
+            serialize(&read_hmm_file_auto_allow_mixed_formats(&packed).unwrap()),
+            expected
+        );
+        assert_eq!(
+            serialize(&[read_first_hmm_file_auto(&packed).unwrap()]),
+            serialize(&from_file[..1])
+        );
 
         let streamed: Vec<Hmm> = HmmReader::from_bytes(&ascii)
             .unwrap()
@@ -2016,6 +2078,30 @@ mod tests {
 
     fn read_hmms_from_str(s: &str) -> HmmerResult<Vec<Hmm>> {
         read_hmms(BufReader::new(Cursor::new(s.as_bytes())))
+    }
+
+    #[test]
+    fn ascii_hmm_comments_follow_token_and_free_text_rules() {
+        let abc = Alphabet::dna();
+        let mut hmm = Hmm::new(1, AlphabetType::Dna, abc.k);
+        hmm.name = "example".into();
+        hmm.desc = Some("description # part of the text".into());
+        hmm.flags |= P7H_DESC;
+        let mut output = Vec::new();
+        write_hmm(&mut output, &hmm).unwrap();
+        let original = String::from_utf8(output).unwrap();
+        let annotated = original
+            .replace("NAME  example\n", "NAME  example # identifier\n")
+            .replace("LENG  1\n", "LENG  1 # number of nodes\n")
+            .replace(
+                "            m->m",
+                "# transition columns\n\n            m->m",
+            )
+            .replace("//\n", "// # end of record\n");
+        let parsed = read_hmms_from_str(&annotated).unwrap();
+        let mut round_trip = Vec::new();
+        write_hmm(&mut round_trip, &parsed[0]).unwrap();
+        assert_eq!(round_trip, original.as_bytes());
     }
 
     fn minimal_hmm(name: &str, abc_type: AlphabetType) -> Hmm {
@@ -2295,6 +2381,29 @@ mod tests {
         assert!(text.contains("GA    25.00 24.50\n"), "{text}");
         assert!(text.contains("TC    30.00 29.50\n"), "{text}");
         assert!(text.contains("NC    -1.00 -2.00\n"), "{text}");
+        assert_eq!(read_hmms_from_str(&text).unwrap()[0].cutoff, hmm.cutoff);
+    }
+
+    #[test]
+    fn normalizes_nucleotide_cutoffs_with_early_header_tags() {
+        let hmm = minimal_hmm("nucleotide_cutoffs", AlphabetType::Dna);
+        let mut buf = Vec::new();
+        write_hmm(&mut buf, &hmm).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let early = text.replacen(
+            "\nALPH  DNA",
+            "\nGA    25.0 200.0\nTC    30.0 200.0\nNC    10.0 200.0\nALPH  DNA",
+            1,
+        );
+        let standard = text.replacen(
+            "\nALPH  DNA",
+            "\nALPH  DNA\nGA    25.0 ignored\nTC    30.0 ignored\nNC    10.0 ignored",
+            1,
+        );
+        for variant in [early, standard] {
+            let parsed = read_hmms_from_str(&variant).unwrap();
+            assert_eq!(parsed[0].cutoff, [25., 25., 30., 30., 10., 10.]);
+        }
     }
 
     #[test]

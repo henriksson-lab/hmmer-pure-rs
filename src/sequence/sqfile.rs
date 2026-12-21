@@ -14,7 +14,7 @@ use super::Sequence;
 use crate::alphabet::{Alphabet, AlphabetType, Dsq, DSQ_IGNORED, DSQ_ILLEGAL, DSQ_SENTINEL};
 use crate::errors::{HmmerError, HmmerResult};
 use crate::msa::{Msa, MsaFile, MsaFormat};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 /// C: eslDSQ_EOL, a newline in a format whose records track lines.
@@ -348,6 +348,7 @@ enum Parser {
 struct MsaSource {
     /// The file's text, until an alphabet is set and the [`MsaFile`] exists.
     text: Option<Vec<u8>>,
+    stockholm: Option<BufReader<std::fs::File>>,
     /// The format, when it was given rather than guessed.
     given: Option<MsaFormat>,
     format: MsaFormat,
@@ -492,7 +493,7 @@ impl SeqFile<Box<dyn Read>> {
         let named = path != Path::new("-");
         let mut sqf = SeqFile::with_source(src, None, name, named, stream);
         sqf.format = format;
-        sqf.do_open()?;
+        sqf.do_open((named && !stream).then_some(path))?;
         Ok(sqf)
     }
 
@@ -634,7 +635,7 @@ impl<R: Read> SeqFile<R> {
     /// C: esl_sqascii_Open (hmmer/easel/esl_sqio_ascii.c), after the file
     /// is open: guess the format, fall back to the alignment formats,
     /// configure the parser and preload the first buffer.
-    fn do_open(&mut self) -> HmmerResult<()> {
+    fn do_open(&mut self, regular_path: Option<&Path>) -> HmmerResult<()> {
         self.opened = true;
         let open_fail = |s: &Self, msg: &str| s.error(SeqFileErrorKind::BadFormat, msg.into());
         let mut format = self.format;
@@ -658,19 +659,36 @@ impl<R: Read> SeqFile<R> {
             None | Some(SequenceFormat::Alignment(_)) => {
                 // C: esl_msafile_Open on the file; failing to open it as an
                 // alignment is failing to recognize the format.
-                let mut text = std::mem::take(&mut self.mem);
-                self.src.read_to_end(&mut text).map_err(Self::io_error)?;
                 let given = format.and_then(SequenceFormat::msa_format);
                 let file = self.named.then_some(self.filename.as_str());
-                let (fmt, namewidth) = match given {
-                    Some(f) => (f, 0),
-                    None => crate::msa::msafile::guess_file_format(file, &text)
-                        .map_err(|m| open_fail(self, &m))?,
+                let mut text = std::mem::take(&mut self.mem);
+                let stockholm = regular_path.filter(|path| path.is_file()).and_then(|path| {
+                    given
+                        .or_else(|| {
+                            crate::msa::msafile::guess_file_format(file, &text)
+                                .ok()
+                                .map(|(format, _)| format)
+                        })
+                        .filter(|f| matches!(f, MsaFormat::Stockholm | MsaFormat::Pfam))
+                        .map(|fmt| (path, fmt))
+                });
+                let (fmt, namewidth, text, stockholm) = if let Some((path, fmt)) = stockholm {
+                    let reader = BufReader::new(std::fs::File::open(path).map_err(Self::io_error)?);
+                    (fmt, 0, None, Some(reader))
+                } else {
+                    self.src.read_to_end(&mut text).map_err(Self::io_error)?;
+                    let (fmt, namewidth) = match given {
+                        Some(f) => (f, 0),
+                        None => crate::msa::msafile::guess_file_format(file, &text)
+                            .map_err(|m| open_fail(self, &m))?,
+                    };
+                    (fmt, namewidth, Some(text), None)
                 };
                 self.format = Some(SequenceFormat::Alignment(fmt));
                 self.linebased = true;
                 self.msa = Some(MsaSource {
-                    text: Some(text),
+                    text,
+                    stockholm,
                     given,
                     format: fmt,
                     namewidth,
@@ -711,7 +729,7 @@ impl<R: Read> SeqFile<R> {
     /// Open a file made with [`SeqFile::new`] on first use.
     fn ensure_open(&mut self) -> HmmerResult<()> {
         if !self.opened {
-            self.do_open()?;
+            self.do_open(None)?;
         }
         Ok(())
     }
@@ -832,12 +850,16 @@ impl<R: Read> SeqFile<R> {
             if src.afp.is_none() {
                 let text = src.text.take().unwrap_or_default();
                 let file = self.named.then_some(self.filename.as_str());
-                src.afp = Some(MsaFile::from_bytes(
-                    text,
-                    file,
-                    src.given,
-                    Some(abc.abc_type),
-                )?);
+                src.afp = Some(if let Some(reader) = src.stockholm.take() {
+                    MsaFile::from_stockholm_reader(
+                        reader,
+                        &self.filename,
+                        src.format,
+                        Some(abc.abc_type),
+                    )?
+                } else {
+                    MsaFile::from_bytes(text, file, src.given, Some(abc.abc_type))?
+                });
             }
             return Ok(());
         }
@@ -1298,9 +1320,11 @@ impl<R: Read> SeqFile<R> {
     ///
     /// Fill `sq`'s name, accession and description from the header.
     fn store_header(&self, sq: &mut Sequence) {
-        sq.name = lossy(&self.name);
-        sq.acc = lossy(&self.acc);
-        sq.desc = lossy(&self.desc);
+        // Both readers clear these fields in Sequence::reuse before parsing
+        // a header. Keep the existing capacity when writing the new values.
+        sq.name.push_str(&String::from_utf8_lossy(&self.name));
+        sq.acc.push_str(&String::from_utf8_lossy(&self.acc));
+        sq.desc.push_str(&String::from_utf8_lossy(&self.desc));
     }
 
     // -----------------------------------------------------------------
@@ -1354,6 +1378,101 @@ impl<R: Read> SeqFile<R> {
         Ok(true)
     }
 
+    /// Read up to `requested` new residues from an unaligned sequence file.
+    /// A continuation retains up to `context` residues from the previous window.
+    /// The result is (new residues, record complete), or None at input EOF.
+    #[cfg(feature = "cli")]
+    pub(crate) fn read_search_window(
+        &mut self,
+        sq: &mut Sequence,
+        continuation: bool,
+        context: usize,
+        requested: usize,
+    ) -> HmmerResult<Option<(usize, bool)>> {
+        self.ensure_open()?;
+        debug_assert!(self.format().is_some_and(|format| !format.is_alignment()));
+        debug_assert!(self.abc.is_some());
+        debug_assert!(requested > 0);
+        self.reading_started = true;
+        let kept = if continuation {
+            let kept = context.min(sq.n);
+            sq.dsq.copy_within(sq.n + 1 - kept..sq.n + 1, 1);
+            sq.dsq.truncate(kept + 1);
+            kept
+        } else {
+            if self.nc == 0 {
+                return Ok(None);
+            }
+            sq.reuse();
+            match self.parse_header()? {
+                Ok(St::Eof) => return Ok(None),
+                Ok(_) => self.store_header(sq),
+                Err(f) => return Err(self.error(f.kind, f.msg)),
+            }
+            0
+        };
+
+        let mut new_residues = 0;
+        let mut complete = false;
+        let mut at_eof = false;
+        while new_residues < requested {
+            let (state, count, end) = self
+                .seebuf(Some(requested - new_residues))
+                .map_err(|f| self.error(f.kind, f.msg))?;
+            self.addbuf(&mut sq.dsq, count);
+            self.bpos = end;
+            new_residues += count;
+            if state == St::Eod {
+                complete = true;
+                break;
+            }
+            if self.bpos == self.nc && self.loadbuf()? == St::Eof {
+                complete = true;
+                at_eof = true;
+                break;
+            }
+        }
+        // Peek across whitespace so a record of exactly one full window
+        // does not generate an empty continuation in the next block.
+        if !complete {
+            loop {
+                if self.bpos == self.nc && self.loadbuf()? == St::Eof {
+                    complete = true;
+                    at_eof = true;
+                    break;
+                }
+                let sym = self.cur();
+                match self.inmap.get(sym as usize).copied() {
+                    Some(DSQ_EOD) => {
+                        complete = true;
+                        break;
+                    }
+                    Some(DSQ_IGNORED) => self.bpos += 1,
+                    Some(DSQ_EOL) => {
+                        if self.linenumber != -1 {
+                            self.linenumber += 1;
+                        }
+                        self.bpos += 1;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        if complete {
+            if at_eof && !self.eof_is_ok {
+                return Err(self.error(
+                    SeqFileErrorKind::Parse,
+                    b"Premature EOF before end of seq record".to_vec(),
+                ));
+            }
+            self.parse_end()?.map_err(|f| self.error(f.kind, f.msg))?;
+        }
+        sq.n = kept + new_residues;
+        sq.l = sq.n;
+        sq.dsq.push(DSQ_SENTINEL);
+        Ok(Some((new_residues, complete)))
+    }
+
     /// C: sqascii_Read (hmmer/easel/esl_sqio_ascii.c), after the header
     ///
     /// The residue loop and record end of sqascii_Read.
@@ -1401,7 +1520,7 @@ impl<R: Read> SeqFile<R> {
     /// reading the next alignment when this one is used up (C:
     /// esl_sq_FetchFromMSA, dealigned).
     fn read_msa_seq(&mut self, sq: &mut Sequence) -> HmmerResult<bool> {
-        let Some(abc) = self.abc.clone() else {
+        let Some(abc) = self.abc.as_ref() else {
             return Ok(false);
         };
         loop {
@@ -1475,9 +1594,10 @@ impl<R: Read> SeqFile<R> {
                 b"couldn't guess alphabet".to_vec(),
             )
         };
-        if let Some(src) = self.msa.as_ref() {
-            let guess = match (&src.text, &src.afp) {
-                (Some(text), _) => {
+        if let Some(src) = self.msa.as_mut() {
+            let guess = match (&mut src.stockholm, &src.text, &src.afp) {
+                (Some(reader), _, _) => crate::msa::msafile::guess_stockholm_alphabet(reader)?,
+                (None, Some(text), _) => {
                     let nw = if src.namewidth == 0 {
                         10
                     } else {
@@ -1485,8 +1605,8 @@ impl<R: Read> SeqFile<R> {
                     };
                     crate::msa::guess_alignment_file_alphabet_namewidth(text, src.format, nw)
                 }
-                (None, Some(afp)) => Some(afp.alphabet().abc_type),
-                (None, None) => None,
+                (None, None, Some(afp)) => Some(afp.alphabet().abc_type),
+                (None, None, None) => None,
             };
             return guess.ok_or_else(|| no_alphabet(self));
         }
@@ -1566,5 +1686,38 @@ impl<R: Read> SeqFile<R> {
         let n = n.min(nres);
         self.addbuf(&mut out, n);
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stockholm_sequence_reader_streams_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sequences.pfam");
+        std::fs::write(
+            &path,
+            b"\n# STOCKHOLM 1.0\nfirst ACDEFGHIKLMNPQRSTVWY\nsecond ACDEFGHIKLM-PQRSTVWY\n//\n\n# STOCKHOLM 1.0\nthird ACDEFGHIKLMNPQRSTVWY\n//\n",
+        )
+        .unwrap();
+        for format in [None, Some(SequenceFormat::Alignment(MsaFormat::Pfam))] {
+            let mut reader = SeqFile::open(&path, format).unwrap();
+            let source = reader.msa.as_ref().unwrap();
+            assert!(source.text.is_none());
+            assert!(source.stockholm.is_some());
+            assert_eq!(source.format, MsaFormat::Pfam);
+            assert_eq!(reader.guess_alphabet().unwrap(), AlphabetType::Amino);
+            reader.set_digital(&Alphabet::amino()).unwrap();
+
+            let mut seq = Sequence::new();
+            for (name, length) in [("first", 20), ("second", 19), ("third", 20)] {
+                assert!(reader.read(&mut seq).unwrap());
+                assert_eq!(seq.name, name);
+                assert_eq!(seq.n, length);
+            }
+            assert!(!reader.read(&mut seq).unwrap());
+        }
     }
 }

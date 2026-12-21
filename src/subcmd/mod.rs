@@ -37,6 +37,119 @@ pub mod nhmmer;
 pub mod nhmmscan;
 pub mod phmmer;
 
+/// HMMER prefers a pressed model file over its ASCII source, even when the
+/// source has been removed. Keep that CLI lookup separate from library
+/// readers that open the exact path given by their caller.
+pub(crate) fn resolve_hmm_cli_path(
+    path: &std::path::Path,
+) -> crate::errors::HmmerResult<std::borrow::Cow<'_, std::path::Path>> {
+    use std::borrow::Cow;
+    use std::fs::File;
+
+    if path == std::path::Path::new("-") || path.extension().is_some_and(|ext| ext == "gz") {
+        return Ok(Cow::Borrowed(path));
+    }
+
+    let [h3f, h3p, h3i, h3m] = crate::pressed::pressed_sidecar_paths(path);
+    if !h3m.try_exists()? {
+        return Ok(Cow::Borrowed(path));
+    }
+    for sidecar in [h3f, h3p] {
+        File::open(&sidecar).map_err(|error| {
+            crate::errors::HmmerError::Io(std::io::Error::new(
+                error.kind(),
+                format!(
+                    "Opened pressed HMM file {}, but could not read {}: {error}",
+                    h3m.display(),
+                    sidecar.display()
+                ),
+            ))
+        })?;
+    }
+    crate::ssi::check_ssi_header(&h3i)?;
+    Ok(Cow::Owned(h3m))
+}
+
+pub(crate) fn open_hmm_models(
+    path: &std::path::Path,
+) -> crate::errors::HmmerResult<crate::hmmfile::HmmReader<'static>> {
+    let reader = if path == std::path::Path::new("-") {
+        crate::hmmfile::HmmReader::new(std::io::stdin().lock())
+    } else {
+        crate::hmmfile::HmmReader::open(&resolve_hmm_cli_path(path)?)
+    }?;
+    Ok(reader.require_uniform_binary_format())
+}
+
+/// Locate the unsuffixed database used by C's scan commands. Search the
+/// source paths first and look for a pressed-only database if none opens.
+pub(crate) fn resolve_scan_database_path(
+    path: &std::path::Path,
+) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::borrow::Cow;
+
+    let Some(search) = std::env::var_os("PFAMDB") else {
+        return Cow::Borrowed(path);
+    };
+    if path == std::path::Path::new("-")
+        || path.extension().is_some_and(|ext| ext == "gz")
+        || can_open_database(path)
+    {
+        return Cow::Borrowed(path);
+    }
+
+    let candidates = || database_paths_from_env(path, &search);
+    if let Some(source) = candidates().find(|candidate| can_open_database(candidate)) {
+        return Cow::Owned(source);
+    }
+    let pressed = |candidate: &std::path::Path| {
+        can_open_database(&crate::pressed::pressed_h3m_path(candidate))
+    };
+    if pressed(path) {
+        return Cow::Borrowed(path);
+    }
+    let candidate = candidates().find(|candidate| pressed(candidate));
+    candidate.map_or(Cow::Borrowed(path), Cow::Owned)
+}
+
+/// Sequence database lookup used by the search CLIs. An openable local file
+/// takes precedence even if parsing later rejects its contents.
+pub(crate) fn resolve_sequence_database_path(
+    path: &std::path::Path,
+) -> std::borrow::Cow<'_, std::path::Path> {
+    use std::{borrow::Cow, path::Path};
+
+    let Some(search) = std::env::var_os("BLASTDB") else {
+        return Cow::Borrowed(path);
+    };
+    if path == Path::new("-") || can_open_database(path) {
+        return Cow::Borrowed(path);
+    }
+    let candidate =
+        database_paths_from_env(path, &search).find(|candidate| can_open_database(candidate));
+    candidate.map_or(Cow::Borrowed(path), Cow::Owned)
+}
+
+fn database_paths_from_env<'a>(
+    path: &'a std::path::Path,
+    search: &'a std::ffi::OsStr,
+) -> impl Iterator<Item = std::path::PathBuf> + 'a {
+    std::env::split_paths(search).map(move |dir| {
+        // Easel concatenates the parts with a separator even for an empty
+        // directory or an absolute filename.
+        let mut candidate = dir.into_os_string();
+        candidate.push(std::path::MAIN_SEPARATOR_STR);
+        candidate.push(path);
+        std::path::PathBuf::from(candidate)
+    })
+}
+
+fn can_open_database(path: &std::path::Path) -> bool {
+    // Let the real reader open special files. Probing a pipe would consume
+    // its first writer connection.
+    std::fs::metadata(path).is_ok_and(|info| !info.is_file() || std::fs::File::open(path).is_ok())
+}
+
 /// `println!` that reports a failed write to stdout (a full disk, a closed
 /// pipe) with [`exit_on_write_error`] instead of panicking.
 macro_rules! outln {
@@ -506,6 +619,125 @@ impl<'a> GivenOptions<'a> {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum CpuArgError {
+    NotInteger,
+    OutOfRange,
+}
+
+fn cpu_count(input: &str) -> Result<usize, CpuArgError> {
+    use std::num::IntErrorKind;
+    let value = input.trim_matches(|c: char| c.is_ascii_whitespace());
+    let count = value.parse::<i32>().map_err(|error| match error.kind() {
+        IntErrorKind::PosOverflow | IntErrorKind::NegOverflow => CpuArgError::OutOfRange,
+        _ => CpuArgError::NotInteger,
+    })?;
+    usize::try_from(count).map_err(|_| CpuArgError::OutOfRange)
+}
+
+pub(crate) fn parse_cpu(input: &str) -> Result<usize, String> {
+    cpu_count(input).map_err(|error| match error {
+        CpuArgError::NotInteger => "expected an integer CPU count".into(),
+        CpuArgError::OutOfRange => "CPU count must be between 0 and 2147483647".into(),
+    })
+}
+
+/// Cap a CLI request like Easel's esl_threads_GetCPUCount. On Unix this is
+/// the system's online logical CPU count, independent of process affinity.
+pub(crate) fn cap_worker_threads(requested: usize) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+    // sysconf queries the configured CPU count and borrows no memory.
+    #[cfg(unix)]
+    let online = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
+    #[cfg(not(unix))]
+    let online = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    requested.min(online)
+}
+
+/// Easel validates environment options first, then lets an explicit option
+/// override them. Resolve command-line abbreviations before looking for a
+/// CPU override so a single `--cp` behaves the same as `--cpu`.
+pub(crate) fn prepare_cpu_args(cmd: &clap::Command, raw: Vec<String>) -> Vec<String> {
+    let env = std::env::var_os("HMMER_NCPU");
+    if let Some(value) = &env {
+        if let Err(error) = cpu_count(&value.to_string_lossy()) {
+            cpu_environment_error(
+                cmd,
+                raw.first().map_or(cmd.get_name(), String::as_str),
+                value,
+                error,
+            );
+        }
+    }
+    let mut args = expand_long_option_abbrevs(cmd, raw);
+    if let Some(value) = env {
+        if GivenOptions::new(cmd, &args).get("--cpu").is_none() {
+            args.insert(
+                usize::from(!args.is_empty()),
+                format!("--cpu={}", value.to_string_lossy()),
+            );
+        }
+    }
+    args
+}
+
+fn cpu_environment_error(
+    cmd: &clap::Command,
+    invocation: &str,
+    value: &std::ffi::OsStr,
+    error: CpuArgError,
+) -> ! {
+    let name = cmd.get_name();
+    let value = value.as_encoded_bytes();
+    let value = String::from_utf8_lossy(&value[..value.len().min(24)]);
+    let message = match error {
+        CpuArgError::NotInteger => format!("Option --cpu takes integer arg; got {value} in env"),
+        CpuArgError::OutOfRange => {
+            format!("option --cpu takes integer arg in range n>=0; got {value} in env")
+        }
+    };
+    let message = if name == "hmmbuild" {
+        format!("Failed to process environment:\n{message}")
+    } else {
+        format!("Failed to process environment: {message}")
+    };
+    exit_with_cli_usage(name, invocation, &message)
+}
+
+pub(crate) fn exit_with_cli_usage(name: &str, invocation: &str, message: &str) -> ! {
+    let usage = match name {
+        "hmmbuild" => "[-options] <hmmfile_out> <msafile>",
+        "hmmsearch" => "[options] <hmmfile> <seqdb>",
+        "hmmscan" | "nhmmscan" => "[-options] <hmmdb> <seqfile>",
+        "nhmmer" => "[options] <query hmmfile|alignfile|seqfile> <target seqfile>",
+        _ => "[-options] <seqfile> <seqdb>",
+    };
+    outln!("{message}");
+    outln!("Usage: {name} {usage}\n");
+    match name {
+        "hmmbuild" => {
+            outln!("where basic options are:\n  -h     : show brief help on version and usage\n  -n <s> : name the HMM <s>\n  -o <f> : direct summary output to file <f>, not stdout\n  -O <f> : resave annotated, possibly modified MSA to file <f>\n");
+            outln!("To see more help on other available options, do:\n  {invocation} -h\n");
+        }
+        "jackhmmer" => {
+            outln!("where basic options are:\n  -h     : show brief help on version and usage\n  -N <n> : set maximum number of iterations to <n>  [5]  (n>0)\n");
+            outln!("To see more help on available options, do {invocation} -h\n");
+        }
+        _ => {
+            let category = if matches!(name, "hmmsearch" | "hmmscan" | "nhmmscan") {
+                "most common"
+            } else {
+                "basic"
+            };
+            outln!("where {category} options are:\n  -h : show brief help on version and usage\n");
+            outln!("To see more help on available options, do {invocation} -h\n");
+        }
+    }
+    std::process::exit(1)
 }
 
 /// The rule that closes the banner and the option header of every search

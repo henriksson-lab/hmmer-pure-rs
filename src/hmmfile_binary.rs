@@ -72,24 +72,32 @@ fn read_f32<R: Read>(r: &mut R) -> HmmerResult<f32> {
     Ok(f32::from_ne_bytes(buf))
 }
 
-/// Read `n` native-endian `f32`s, growing the buffer only as data arrives.
-fn read_f32_block<R: Read>(r: &mut R, n: usize) -> HmmerResult<Vec<f32>> {
-    const CHUNK: usize = 1 << 14;
-    let mut out = Vec::with_capacity(n.min(CHUNK));
-    let mut buf = vec![0u8; 4 * n.min(CHUNK)];
-    while out.len() < n {
-        let take = (n - out.len()).min(CHUNK);
-        let bytes = &mut buf[..4 * take];
+/// Read directly into the model rows, allocating their storage as data arrives.
+fn read_f32_rows<R: Read, T>(
+    r: &mut R,
+    mut rows: usize,
+    width: usize,
+    dest: &mut Vec<T>,
+    mut convert: impl FnMut(&[f32]) -> T,
+) -> HmmerResult<()> {
+    let mut buf = [0u8; 16 * 1024];
+    let mut values = [0.0f32; MAXABET];
+    let values = &mut values[..width];
+    let row_bytes = 4 * width;
+    while rows != 0 {
+        let take = rows.min(buf.len() / row_bytes);
+        let bytes = &mut buf[..row_bytes * take];
         r.read_exact(bytes).map_err(HmmerError::Io)?;
-        out.extend(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|b| f32::from_ne_bytes(*b)),
-        );
+        dest.reserve(take);
+        for row in bytes.chunks_exact(row_bytes) {
+            for (value, word) in values.iter_mut().zip(row.as_chunks::<4>().0) {
+                *value = f32::from_ne_bytes(*word);
+            }
+            dest.push(convert(values));
+        }
+        rows -= take;
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Read a length-prefixed C-string: `i32` length including trailing NUL, then bytes.
@@ -146,6 +154,10 @@ fn read_string_optional<R: Read>(r: &mut R) -> HmmerResult<Option<String>> {
 /// records, and I/O failures return errors. This reads core HMM records,
 /// not the `.h3f` or `.h3p` optimized-profile companion formats.
 pub fn read_binary_hmm<R: Read>(r: &mut R) -> HmmerResult<Option<Hmm>> {
+    Ok(read_binary_hmm_with_magic(r)?.map(|(hmm, _)| hmm))
+}
+
+pub(crate) fn read_binary_hmm_with_magic<R: Read>(r: &mut R) -> HmmerResult<Option<(Hmm, u32)>> {
     // Read magic number
     let mut magic_buf = [0u8; 4];
     match r.read(&mut magic_buf[..1]) {
@@ -198,19 +210,17 @@ pub fn read_binary_hmm<R: Read>(r: &mut R) -> HmmerResult<Option<Hmm>> {
     };
 
     // Read match emissions mat[1..M][0..K-1], insert emissions
-    // ins[0..M][0..K-1] and transitions t[0..M][0..6]. The blocks are read
-    // before the model is allocated, so a truncated record with a huge M
-    // fails at EOF instead of allocating the whole model first.
-    let mat = read_f32_block(r, m * k)?;
-    let ins = read_f32_block(r, (m + 1) * k)?;
-    let trans = read_f32_block(r, (m + 1) * NTRANSITIONS)?;
-
+    // ins[0..M][0..K-1] and transitions t[0..M][0..6].
     let mut hmm = Hmm::new(0, abc_type, k);
     hmm.m = m;
     hmm.flags = flags;
-    hmm.mat.extend(mat.chunks_exact(k).map(<[f32]>::to_vec));
-    hmm.ins = ins.chunks_exact(k).map(<[f32]>::to_vec).collect();
-    hmm.t = trans.as_chunks::<NTRANSITIONS>().0.to_vec();
+    read_f32_rows(r, m, k, &mut hmm.mat, <[f32]>::to_vec)?;
+    hmm.ins.clear();
+    read_f32_rows(r, m + 1, k, &mut hmm.ins, <[f32]>::to_vec)?;
+    hmm.t.clear();
+    read_f32_rows(r, m + 1, NTRANSITIONS, &mut hmm.t, |row| {
+        std::array::from_fn(|i| row[i])
+    })?;
 
     // Read name
     hmm.name = read_string(r)?;
@@ -302,7 +312,16 @@ pub fn read_binary_hmm<R: Read>(r: &mut R) -> HmmerResult<Option<Hmm>> {
         }
     }
 
-    Ok(Some(hmm))
+    // Older format versions reconstruct consensus from their match emissions.
+    if matches!(magic, MAGIC_3A | MAGIC_3B | MAGIC_3C | MAGIC_3D) {
+        let abc = crate::alphabet::Alphabet::new(abc_type)?;
+        set_consensus(&mut hmm, &abc, None);
+        if let Some(consensus) = &mut hmm.consensus {
+            consensus[m + 1] = 0;
+        }
+    }
+
+    Ok(Some((hmm, magic)))
 }
 
 /// Read an `m + 2` byte per-node annotation array (RF/MM/CONS/CS/CA) as raw bytes.
@@ -424,29 +443,10 @@ pub fn write_binary_hmm_with_format<W: std::io::Write>(
     w.write_all(&abc_int.to_ne_bytes())
         .map_err(HmmerError::Io)?;
 
-    // Match emissions
-    for node in 1..=hmm.m {
-        for x in 0..k {
-            w.write_all(&hmm.mat[node][x].to_ne_bytes())
-                .map_err(HmmerError::Io)?;
-        }
-    }
-
-    // Insert emissions
-    for node in 0..=hmm.m {
-        for x in 0..k {
-            w.write_all(&hmm.ins[node][x].to_ne_bytes())
-                .map_err(HmmerError::Io)?;
-        }
-    }
-
-    // Transitions
-    for node in 0..=hmm.m {
-        for t in 0..NTRANSITIONS {
-            w.write_all(&hmm.t[node][t].to_ne_bytes())
-                .map_err(HmmerError::Io)?;
-        }
-    }
+    let match_rows = hmm.mat[1..=hmm.m].iter().map(|row| &row[..k]);
+    let insert_rows = hmm.ins[..=hmm.m].iter().map(|row| &row[..k]);
+    let transitions = hmm.t[..=hmm.m].iter().map(|row| row.as_slice());
+    write_f32_rows(w, match_rows.chain(insert_rows).chain(transitions))?;
 
     // Name
     write_string(w, &hmm.name)?;
@@ -541,6 +541,26 @@ pub fn write_binary_hmm_with_format<W: std::io::Write>(
 
 /// Write an `m + 2` byte per-node annotation array, padding with spaces and a
 /// trailing NUL if `data` is `None` or shorter than the expected length.
+fn write_f32_rows<'a, W: std::io::Write>(
+    w: &mut W,
+    rows: impl Iterator<Item = &'a [f32]>,
+) -> HmmerResult<()> {
+    let mut words = [[0u8; 4]; 4096];
+    let mut used = 0;
+    for row in rows {
+        if used + row.len() > words.len() {
+            w.write_all(words[..used].as_flattened())?;
+            used = 0;
+        }
+        for (word, value) in words[used..used + row.len()].iter_mut().zip(row) {
+            *word = value.to_ne_bytes();
+        }
+        used += row.len();
+    }
+    w.write_all(words[..used].as_flattened())?;
+    Ok(())
+}
+
 fn write_annotation<W: std::io::Write>(
     w: &mut W,
     data: &Option<Vec<u8>>,

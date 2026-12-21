@@ -111,6 +111,73 @@ fn reverse_complement(seq: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+#[test]
+fn short_and_empty_streaming_targets_preserve_positions_across_batches() {
+    use hmmer_pure_rs::{seqmodel, Alphabet, Bg};
+
+    let abc = Alphabet::dna();
+    let motif = lcg_dna(80, 558);
+    let model = seqmodel::build_single_seq_hmm(
+        "query",
+        &abc.digitize(&motif),
+        motif.len(),
+        &abc,
+        &Bg::new(&abc),
+        0.03125,
+        0.75,
+    )
+    .unwrap();
+    let forward = Sequence::from_text("forward", &motif, &abc).unwrap();
+    let reverse = Sequence::from_text("reverse", &reverse_complement(&motif), &abc).unwrap();
+    let short = Sequence::from_text("short", b"A", &abc).unwrap();
+    let empty = Sequence::from_text("empty", b"", &abc).unwrap();
+    let incomplete = Sequence::new();
+    let run = |batch_residues| {
+        let mut options = NucleotideSearchOptions::default();
+        options.threads = 2;
+        options.batch_residues = batch_residues;
+        let searcher = NucleotideSearcher::with_options(&model, options).unwrap();
+        let mut session = searcher.begin_search();
+        let mut residues = 0u64;
+        for index in 0..5000 {
+            if index == 2499 {
+                assert!(matches!(
+                    session.add(&incomplete),
+                    Err(hmmer_pure_rs::errors::HmmerError::InvalidArg(_))
+                ));
+            }
+            let target = match index {
+                0 | 4999 => &forward,
+                2499 => &reverse,
+                _ if index % 2 == 0 => &empty,
+                _ => &short,
+            };
+            residues += target.n as u64;
+            session.add(target).unwrap();
+        }
+        let results = session.finish().unwrap();
+        assert_eq!(results.stats().targets, 5000);
+        assert_eq!(results.stats().residues, residues);
+        let mut positions = results
+            .reported_hits()
+            .map(|hit| (hit.raw().seqidx, hit.strand()))
+            .collect::<Vec<_>>();
+        positions.sort_by_key(|&(index, _)| index);
+        assert_eq!(
+            positions,
+            [
+                (1, Strand::Plus),
+                (2500, Strand::Minus),
+                (5000, Strand::Plus)
+            ]
+        );
+        let mut table = Vec::new();
+        results.write_tblout(&mut table, true).unwrap();
+        (results.stats(), table)
+    };
+    assert_eq!(run(4_000_000), run(128));
+}
+
 /// The 3000-residue target every test below draws from.
 fn junction_target() -> Vec<u8> {
     lcg_dna(3000, 42)
@@ -135,6 +202,57 @@ fn junction_query(options: NucleotideSearchOptions) -> NucleotideSearcher {
     )
     .unwrap();
     NucleotideSearcher::with_options(&hmm, options).unwrap()
+}
+
+#[test]
+fn longtarget_ssv_threshold_wrap_matches_c_filter_counts() {
+    let target = junction_target();
+    let reverse = reverse_complement(&target);
+    let mut options = NucleotideSearchOptions::default();
+    options.pipeline.f1 = 1e-10;
+    let searcher = junction_query(options);
+    let abc = searcher.alphabet();
+    let targets = [
+        Sequence::from_digital("fwd", abc.digitize(&target)).unwrap(),
+        Sequence::from_digital("rev", abc.digitize(&reverse)).unwrap(),
+    ];
+    let result = searcher.search(&targets).unwrap();
+    let stats = result.stats();
+
+    // C nhmmer --cpu 0 --noali --F1 1e-10 on the same sequences.
+    assert_eq!(stats.past_msv, 6000);
+    assert_eq!(stats.past_bias, 6000);
+    assert_eq!(stats.past_viterbi, 1038);
+    assert_eq!(stats.past_forward, 1038);
+    assert_eq!(result.reported_hits().count(), 4);
+}
+
+#[test]
+fn alignment_marks_positive_ambiguous_nucleotide_odds() {
+    let mut target = junction_target();
+    for pos in [2840, 2912, 2970] {
+        target[pos] = match target[pos] {
+            b'A' | b'G' => b'R',
+            _ => b'Y',
+        };
+    }
+    let mut options = NucleotideSearchOptions::default();
+    options.strands = hmmer_pure_rs::Strands::Forward;
+    let searcher = junction_query(options);
+    let sequence = Sequence::from_digital("ambig", searcher.alphabet().digitize(&target)).unwrap();
+    let results = searcher.search(&[sequence]).unwrap();
+    let mut report = Vec::new();
+    results
+        .write_report(
+            &mut report,
+            &hmmer_pure_rs::report::ReportOptions::default(),
+        )
+        .unwrap();
+    // These match-line fragments come from C nhmmer --watson on this target.
+    let report = String::from_utf8(report).unwrap();
+    for fragment in ["ggccagta+aatgt", "ctgtat+tatg", "atcttgaat+aaa"] {
+        assert!(report.contains(fragment), "missing match line: {fragment}");
+    }
 }
 
 fn search_fasta(options: NucleotideSearchOptions, targets: &[(&str, Vec<u8>)]) -> Vec<Row> {

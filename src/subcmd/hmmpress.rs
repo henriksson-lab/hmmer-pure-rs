@@ -1,15 +1,16 @@
 //! hmmpress - prepare an HMM database for hmmscan/nhmmscan.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{ArgAction, Parser};
 use hmmer_pure_rs::errors::{HmmerError, HmmerResult};
+use hmmer_pure_rs::hmmdb::write_pressed_stream;
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::ssi;
-use hmmer_pure_rs::HmmDatabase;
 
 #[derive(Parser)]
 #[command(
@@ -21,7 +22,7 @@ struct Args {
     #[arg(short = 'f', action = ArgAction::SetTrue)]
     force: bool,
 
-    /// HMM file to press
+    /// HMM file to press (optionally gzip-compressed)
     hmmfile: PathBuf,
 }
 
@@ -98,41 +99,176 @@ struct PressSummary {
     h3p: PathBuf,
 }
 
-fn create_sidecar(path: &PathBuf, force: bool) -> HmmerResult<BufWriter<File>> {
-    let mut opts = OpenOptions::new();
-    opts.write(true);
-    if force {
-        opts.create(true).truncate(true);
-    } else {
-        opts.create_new(true);
-    }
-    let file = opts.open(path).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::AlreadyExists {
-            HmmerError::Format(format!(
-                "{} already exists; delete old hmmpress sidecars or use -f",
-                path.display()
-            ))
-        } else {
-            HmmerError::Io(e)
-        }
-    })?;
-    Ok(BufWriter::new(file))
+const SIDECARS: [&str; 4] = ["h3m", "h3f", "h3p", "h3i"];
+
+/// Keep all output private until parsing, scoring profile conversion, and
+/// index validation have completed. The staging directory lives alongside
+/// the destinations so publication never has to copy across filesystems.
+struct StagedPress {
+    path: PathBuf,
+    keep_backups: bool,
 }
 
-fn ensure_sidecars_creatable(paths: [&PathBuf; 4], force: bool) -> HmmerResult<()> {
-    if force {
-        return Ok(());
+impl StagedPress {
+    fn new(parent: &Path) -> HmmerResult<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let number = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".hmmpress-{}-{number}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        keep_backups: false,
+                    })
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
-    for path in paths {
-        if path.exists() {
-            return Err(HmmerError::Format(format!(
-                "{} already exists; delete old hmmpress sidecars or use -f",
-                path.display()
-            )));
+    fn create(&self, name: &str) -> HmmerResult<BufWriter<File>> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path.join(name))?;
+        Ok(BufWriter::new(file))
+    }
+
+    fn backup(&self, name: &str) -> PathBuf {
+        self.path.join(format!("{name}.previous"))
+    }
+
+    fn publish(&mut self, destinations: [&Path; 4], force: bool) -> HmmerResult<()> {
+        if !force {
+            check_absent_sidecars(&destinations)?;
+        }
+        let mut backups = [false; 4];
+        let mut installed = 0;
+        let result = (|| -> HmmerResult<()> {
+            if force {
+                // Check all destinations before moving any existing files.
+                for (path, name) in destinations.into_iter().zip(SIDECARS) {
+                    if let Some(metadata) = sidecar_metadata(path)? {
+                        if !metadata.is_file() {
+                            return Err(HmmerError::InvalidArg(format!(
+                                "pressed destination {} is not a regular file",
+                                path.display()
+                            )));
+                        }
+                        fs::set_permissions(self.path.join(name), metadata.permissions())?;
+                    }
+                }
+                for (i, (path, name)) in destinations.into_iter().zip(SIDECARS).enumerate() {
+                    match fs::rename(path, self.backup(name)) {
+                        Ok(()) => backups[i] = true,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+
+            // Publish the index last. Without -f, never replace a destination
+            // that appeared while this process was building the database.
+            for (path, name) in destinations.into_iter().zip(SIDECARS) {
+                let staged = self.path.join(name);
+                if force {
+                    fs::rename(&staged, path)?;
+                } else {
+                    publish_new_sidecar(&staged, path)?;
+                }
+                installed += 1;
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            let mut rollback_error = None;
+            for (i, (path, name)) in destinations.into_iter().zip(SIDECARS).enumerate().rev() {
+                let restore = if backups[i] {
+                    fs::rename(self.backup(name), path)
+                } else if i < installed {
+                    fs::remove_file(path)
+                } else {
+                    continue;
+                };
+                if let Err(restore) = restore {
+                    rollback_error.get_or_insert(restore);
+                }
+            }
+            if let Some(restore) = rollback_error {
+                self.keep_backups = true;
+                return Err(HmmerError::Format(format!(
+                    "failed to publish pressed database: {error}; rollback failed: {restore}; staging files retained in {}",
+                    self.path.display()
+                )));
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedPress {
+    fn drop(&mut self) {
+        if !self.keep_backups {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn sidecar_metadata(path: &Path) -> HmmerResult<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn sidecar_exists(path: &Path) -> HmmerError {
+    HmmerError::Format(format!(
+        "{} already exists; delete old hmmpress sidecars or use -f",
+        path.display()
+    ))
+}
+
+fn check_absent_sidecars(destinations: &[&Path]) -> HmmerResult<()> {
+    for path in destinations {
+        if sidecar_metadata(path)?.is_some() {
+            return Err(sidecar_exists(path));
         }
     }
     Ok(())
+}
+
+fn publish_new_sidecar(staged: &Path, path: &Path) -> HmmerResult<()> {
+    match fs::hard_link(staged, path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(sidecar_exists(path)),
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+            // Some filesystems lack hard links. Reserve the destination
+            // without clobbering, then replace the reservation.
+            let reserved = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        sidecar_exists(path)
+                    } else {
+                        e.into()
+                    }
+                })?;
+            drop(reserved);
+            if let Err(e) = fs::rename(staged, path) {
+                let _ = fs::remove_file(path);
+                return Err(e.into());
+            }
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn press_database(args: &Args) -> HmmerResult<PressSummary> {
@@ -147,23 +283,41 @@ fn press_database(args: &Args) -> HmmerResult<PressSummary> {
     let h3p = ssi::path_with_appended_suffix(&args.hmmfile, ".h3p");
     let h3i = ssi::path_with_appended_suffix(&args.hmmfile, ".h3i");
 
-    let db = HmmDatabase::press(hmmfile::read_hmm_file_auto(&args.hmmfile)?)?;
-    ensure_sidecars_creatable([&h3m, &h3f, &h3p, &h3i], args.force)?;
-    let mut mfp = create_sidecar(&h3m, args.force)?;
-    let mut ffp = create_sidecar(&h3f, args.force)?;
-    let mut pfp = create_sidecar(&h3p, args.force)?;
-    let mut ifp = create_sidecar(&h3i, args.force)?;
-    let counts = db.write_pressed(&mut mfp, &mut ffp, &mut pfp, &mut ifp, &args.hmmfile)?;
-    for w in [&mut mfp, &mut ffp, &mut pfp, &mut ifp] {
-        w.flush().map_err(HmmerError::Io)?;
+    let destinations = [h3m.as_path(), h3f.as_path(), h3p.as_path(), h3i.as_path()];
+    // Lock the input handle used by the reader. Both forms of hmmpress
+    // use this same lock, and replacing sidecars leaves it in place.
+    let source = File::open(&args.hmmfile)?;
+    source.lock()?;
+    let models = hmmfile::HmmReader::new(&source)?.require_uniform_binary_format();
+    if !args.force {
+        check_absent_sidecars(&destinations)?;
     }
-    let (nprimary, nsecondary) = (counts.names, counts.accessions);
-    let hmms = db.hmms();
+    let directory = args.hmmfile.parent().unwrap_or_else(|| Path::new("."));
+    let mut staged = StagedPress::new(directory)?;
+    let counts = {
+        let mut mfp = staged.create("h3m")?;
+        let mut ffp = staged.create("h3f")?;
+        let mut pfp = staged.create("h3p")?;
+        let mut ifp = staged.create("h3i")?;
+        let counts = write_pressed_stream(
+            models,
+            &mut mfp,
+            &mut ffp,
+            &mut pfp,
+            &mut ifp,
+            &args.hmmfile,
+        )?;
+        for w in [&mut mfp, &mut ffp, &mut pfp, &mut ifp] {
+            w.flush()?;
+        }
+        counts
+    };
+    staged.publish(destinations, args.force)?;
 
     Ok(PressSummary {
-        nmodels: hmms.len(),
-        nprimary,
-        nsecondary,
+        nmodels: counts.names,
+        nprimary: counts.names,
+        nsecondary: counts.accessions,
         h3m,
         h3i,
         h3f,
@@ -190,7 +344,9 @@ mod tests {
             "/hmmer/tutorial/fn3.hmm"
         ));
         let hmm_path = dir.path().join("fn3.hmm");
-        std::fs::copy(src, &hmm_path).unwrap();
+        let mut contents = std::fs::read(src).unwrap();
+        contents.extend_from_slice(b"HMMER3/f\nNAME truncated\n");
+        std::fs::write(&hmm_path, contents).unwrap();
         std::fs::write(
             ssi::path_with_appended_suffix(&hmm_path, ".h3i"),
             b"old index",
@@ -206,6 +362,8 @@ mod tests {
             Err(err) => err,
         };
 
+        // The existing sidecar is reported before reading the rest of the
+        // database, so conversion never reaches the truncated second model.
         assert!(err.to_string().contains("already exists"));
         assert!(!ssi::path_with_appended_suffix(&hmm_path, ".h3m").exists());
         assert!(!ssi::path_with_appended_suffix(&hmm_path, ".h3f").exists());
@@ -239,6 +397,90 @@ mod tests {
         assert!(!ssi::path_with_appended_suffix(&hmm_path, ".h3f").exists());
         assert!(!ssi::path_with_appended_suffix(&hmm_path, ".h3p").exists());
         assert!(!ssi::path_with_appended_suffix(&hmm_path, ".h3i").exists());
+    }
+
+    #[test]
+    fn hmmpress_failed_forced_rebuild_preserves_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.hmm");
+        let text = include_str!("../../hmmer/tutorial/fn3.hmm");
+        fs::write(&model, text).unwrap();
+        let mut args = Args {
+            force: false,
+            hmmfile: model.clone(),
+        };
+        let summary = press_database(&args).unwrap();
+        let files = [summary.h3m, summary.h3f, summary.h3p, summary.h3i];
+        let before = files.each_ref().map(|file| fs::read(file).unwrap());
+        fs::write(&model, format!("{text}HMMER3/f\nLENG bad\n")).unwrap();
+        args.force = true;
+        assert!(press_database(&args).is_err());
+        assert_eq!(files.each_ref().map(|file| fs::read(file).unwrap()), before);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 5);
+    }
+
+    #[test]
+    fn rejected_publication_rolls_back_new_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SIDECARS.map(|name| dir.path().join(name));
+        let mut staged = StagedPress::new(dir.path()).unwrap();
+        for name in SIDECARS {
+            staged.create(name).unwrap().write_all(b"new").unwrap();
+        }
+        // A non-force publisher hits this existing index after linking the
+        // other three files. The links must be removed while it stays intact.
+        fs::write(&paths[3], b"existing").unwrap();
+        assert!(staged
+            .publish(paths.each_ref().map(PathBuf::as_path), false)
+            .is_err());
+        assert_eq!(fs::read(&paths[3]).unwrap(), b"existing");
+        assert!(paths[..3].iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn forced_publication_rolls_back_overwrites_on_late_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SIDECARS.map(|name| dir.path().join(name));
+        let mut staged = StagedPress::new(dir.path()).unwrap();
+        for i in [0, 1, 3] {
+            fs::write(&paths[i], SIDECARS[i].as_bytes()).unwrap();
+            staged
+                .create(SIDECARS[i])
+                .unwrap()
+                .write_all(b"new")
+                .unwrap();
+        }
+        // Missing staged h3p lets publication move the old files aside and
+        // install the first two replacements before failing.
+        assert!(staged
+            .publish(paths.each_ref().map(PathBuf::as_path), true)
+            .is_err());
+        for i in [0, 1, 3] {
+            assert_eq!(fs::read(&paths[i]).unwrap(), SIDECARS[i].as_bytes());
+        }
+        assert!(!paths[2].exists());
+    }
+
+    #[test]
+    fn hmmpress_supports_gzipped_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("model.hmm.gz");
+        let mut encoded = flate2::write::GzEncoder::new(
+            File::create(&model).unwrap(),
+            flate2::Compression::fast(),
+        );
+        encoded
+            .write_all(include_bytes!("../../hmmer/tutorial/fn3.hmm"))
+            .unwrap();
+        encoded.finish().unwrap();
+        let summary = press_database(&Args {
+            force: false,
+            hmmfile: model.clone(),
+        })
+        .unwrap();
+        let db = hmmer_pure_rs::HmmDatabase::read_pressed(&model).unwrap();
+        assert_eq!(db.len(), summary.nmodels);
+        assert_eq!(db.hmms().first().unwrap().name, "fn3");
     }
 
     #[cfg(unix)]

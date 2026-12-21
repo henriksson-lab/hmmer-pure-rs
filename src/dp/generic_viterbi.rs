@@ -39,6 +39,15 @@ pub fn g_viterbi(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> HmmerResu
 /// [`g_viterbi`] without its argument checks, for callers that have
 /// already validated them (or built them consistently).
 pub(crate) fn g_viterbi_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+    g_viterbi_impl::<false>(dsq, l, gm, gx)
+}
+
+/// Score without retaining traceback cells. The caller provides a two-row matrix.
+pub(crate) fn g_viterbi_score_only(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
+    g_viterbi_impl::<true>(dsq, l, gm, gx)
+}
+
+fn g_viterbi_impl<const ROLLING: bool>(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut Gmx) -> f32 {
     let m = gm.m;
     let esc: f32 = if gm.is_local() {
         0.0
@@ -58,68 +67,73 @@ pub(crate) fn g_viterbi_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut 
         gx.set_dmx(0, k, f32::NEG_INFINITY);
     }
 
+    let transitions = gm.tsc.as_chunks::<P7P_NTRANS>().0;
     // DP recursion
-    for (i, &xi) in dsq.iter().enumerate().take(l + 1).skip(1) {
-        let xi = xi as usize;
+    for (pos, &xi) in dsq.iter().enumerate().take(l + 1).skip(1) {
+        let (i, prev) = if ROLLING {
+            (pos & 1, (pos - 1) & 1)
+        } else {
+            (pos, pos - 1)
+        };
+        let prev_begin = gx.xmx(prev, P7G_B);
+        let emissions = gm.rsc[xi as usize].as_chunks::<P7P_NR>().0;
+        let (previous, row) = gx.core_rows_for_update(prev, i, m);
+        row[0] = [f32::NEG_INFINITY; P7G_NSCELLS];
 
-        gx.set_mmx(i, 0, f32::NEG_INFINITY);
-        gx.set_imx(i, 0, f32::NEG_INFINITY);
-        gx.set_dmx(i, 0, f32::NEG_INFINITY);
-        gx.set_xmx(i, P7G_E, f32::NEG_INFINITY);
-
+        let mut left_match = f32::NEG_INFINITY;
+        let mut left_delete = f32::NEG_INFINITY;
+        let mut end = f32::NEG_INFINITY;
         for k in 1..m {
-            // Match state
-            let mut sc = gx.mmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_MM);
-            sc = sc.max(gx.imx(i - 1, k - 1) + gm.tsc(k - 1, P7P_IM));
-            sc = sc.max(gx.dmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_DM));
-            sc = sc.max(gx.xmx(i - 1, P7G_B) + gm.tsc(k - 1, P7P_BM));
-            gx.set_mmx(i, k, sc + gm.msc(k, xi));
+            let from_left = transitions[k - 1];
+            let from_above = transitions[k];
+            let [diag_match, diag_insert, diag_delete] = previous[k - 1];
+            let [above_match, above_insert, _] = previous[k];
+            let [match_emission, insert_emission] = emissions[k];
 
-            // Insert state
-            sc = gx.mmx(i - 1, k) + gm.tsc(k, P7P_MI);
-            sc = sc.max(gx.imx(i - 1, k) + gm.tsc(k, P7P_II));
-            gx.set_imx(i, k, sc + gm.isc(k, xi));
+            let match_score = (diag_match + from_left[P7P_MM])
+                .max(diag_insert + from_left[P7P_IM])
+                .max(diag_delete + from_left[P7P_DM])
+                .max(prev_begin + from_left[P7P_BM])
+                + match_emission;
+            let insert_score = (above_match + from_above[P7P_MI])
+                .max(above_insert + from_above[P7P_II])
+                + insert_emission;
+            let delete_score =
+                (left_match + from_left[P7P_MD]).max(left_delete + from_left[P7P_DD]);
+            row[k] = [match_score, insert_score, delete_score];
 
-            // Delete state
-            let dsc = gx.mmx(i, k - 1) + gm.tsc(k - 1, P7P_MD);
-            let dsc = dsc.max(gx.dmx(i, k - 1) + gm.tsc(k - 1, P7P_DD));
-            gx.set_dmx(i, k, dsc);
-
-            // C p7_GViterbi local-mode recurrence: D_k -> E is not considered
-            // inside the main loop; only the final D_M state may exit below.
-            gx.set_xmx(i, P7G_E, gx.xmx(i, P7G_E).max(gx.mmx(i, k) + esc));
+            // Only the final D_M state can exit to E.
+            end = end.max(match_score + esc);
+            left_match = match_score;
+            left_delete = delete_score;
         }
 
-        // Unrolled match state M_M
-        let mut sc = gx.mmx(i - 1, m - 1) + gm.tsc(m - 1, P7P_MM);
-        sc = sc.max(gx.imx(i - 1, m - 1) + gm.tsc(m - 1, P7P_IM));
-        sc = sc.max(gx.dmx(i - 1, m - 1) + gm.tsc(m - 1, P7P_DM));
-        sc = sc.max(gx.xmx(i - 1, P7G_B) + gm.tsc(m - 1, P7P_BM));
-        gx.set_mmx(i, m, sc + gm.msc(m, xi));
-
-        // Unrolled delete state D_M
-        let dsc = gx.mmx(i, m - 1) + gm.tsc(m - 1, P7P_MD);
-        let dsc = dsc.max(gx.dmx(i, m - 1) + gm.tsc(m - 1, P7P_DD));
-        gx.set_dmx(i, m, dsc);
-
-        // E state update from M_M and D_M
-        let e = gx.xmx(i, P7G_E).max(gx.mmx(i, m));
-        let e = e.max(gx.dmx(i, m));
-        gx.set_xmx(i, P7G_E, e);
+        // The last node has no insert state and may exit into E in any mode.
+        let from_left = transitions[m - 1];
+        let [diag_match, diag_insert, diag_delete] = previous[m - 1];
+        let match_score = (diag_match + from_left[P7P_MM])
+            .max(diag_insert + from_left[P7P_IM])
+            .max(diag_delete + from_left[P7P_DM])
+            .max(prev_begin + from_left[P7P_BM])
+            + emissions[m][P7P_MSC];
+        let delete_score = (left_match + from_left[P7P_MD]).max(left_delete + from_left[P7P_DD]);
+        row[m] = [match_score, f32::NEG_INFINITY, delete_score];
+        let end = end.max(match_score).max(delete_score);
+        gx.set_xmx(i, P7G_E, end);
 
         // Special states
         // J state
-        let sc = gx.xmx(i - 1, P7G_J) + gm.xsc[P7P_J][P7P_LOOP];
-        let sc = sc.max(gx.xmx(i, P7G_E) + gm.xsc[P7P_E][P7P_LOOP]);
+        let sc = gx.xmx(prev, P7G_J) + gm.xsc[P7P_J][P7P_LOOP];
+        let sc = sc.max(end + gm.xsc[P7P_E][P7P_LOOP]);
         gx.set_xmx(i, P7G_J, sc);
 
         // C state
-        let sc = gx.xmx(i - 1, P7G_C) + gm.xsc[P7P_C][P7P_LOOP];
-        let sc = sc.max(gx.xmx(i, P7G_E) + gm.xsc[P7P_E][P7P_MOVE]);
+        let sc = gx.xmx(prev, P7G_C) + gm.xsc[P7P_C][P7P_LOOP];
+        let sc = sc.max(end + gm.xsc[P7P_E][P7P_MOVE]);
         gx.set_xmx(i, P7G_C, sc);
 
         // N state
-        gx.set_xmx(i, P7G_N, gx.xmx(i - 1, P7G_N) + gm.xsc[P7P_N][P7P_LOOP]);
+        gx.set_xmx(i, P7G_N, gx.xmx(prev, P7G_N) + gm.xsc[P7P_N][P7P_LOOP]);
 
         // B state
         let sc = gx.xmx(i, P7G_N) + gm.xsc[P7P_N][P7P_MOVE];
@@ -127,11 +141,14 @@ pub(crate) fn g_viterbi_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut 
         gx.set_xmx(i, P7G_B, sc);
     }
 
-    gx.m = m;
-    gx.l = l;
+    if !ROLLING {
+        gx.m = m;
+        gx.l = l;
+    }
 
     // T state (not stored): C->T transition
-    gx.xmx(l, P7G_C) + gm.xsc[P7P_C][P7P_MOVE]
+    let last = if ROLLING { l & 1 } else { l };
+    gx.xmx(last, P7G_C) + gm.xsc[P7P_C][P7P_MOVE]
 }
 
 #[cfg(test)]

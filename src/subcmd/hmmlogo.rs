@@ -3,13 +3,12 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::Parser;
 
 use hmmer_pure_rs::hmm_stats::{logo_data, LogoHeight};
-use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::output::{fmt_fixed2, fmt_width6_3};
 
 #[derive(Parser)]
@@ -72,19 +71,21 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         LogoHeight::RelentAll
     };
 
-    let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
-        eprintln!("Error: {}", e);
-        std::process::exit(1);
-    });
+    let hmm = crate::subcmd::open_hmm_models(&args.hmmfile)
+        .and_then(|mut models| {
+            models
+                .read()?
+                .ok_or_else(|| crate::errors::HmmerError::Format("No HMM records found".into()))
+        })
+        .unwrap_or_else(|e| {
+            eprintln!("Error: {}", e);
+            std::process::exit(1);
+        });
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
 
-    let Some(hmm) = hmms.first() else {
-        eprintln!("Error: no HMMs found in {}", args.hmmfile.display());
-        std::process::exit(1);
-    };
-    let logo = logo_data(hmm, mode).unwrap_or_else(|e| {
+    let logo = logo_data(&hmm, mode).unwrap_or_else(|e| {
         eprintln!("Error: {}", crate::subcmd::error_detail(&e));
         std::process::exit(1);
     });
@@ -124,17 +125,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     };
     write(&mut out).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
-}
-
-fn read_hmms_maybe_stdin(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
-        hmmfile::read_first_hmm(BufReader::new(stdin.lock())).map(|hmm| vec![hmm])
-    } else {
-        hmmfile::read_first_hmm_file_auto(path).map(|hmm| vec![hmm])
-    }
 }
 
 #[cfg(test)]

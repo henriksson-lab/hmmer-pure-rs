@@ -1,14 +1,13 @@
 //! hmmalign — align sequences to a profile HMM.
 
 use std::fs::File;
-use std::io::{BufReader, Write};
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
 
 use hmmer_pure_rs::align::{align_sequences, align_sequences_with_mapali, AlignOptions};
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
-use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::msa;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
@@ -97,23 +96,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     logsum::p7_flogsuminit();
 
-    let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
+    let read_error = |e: crate::errors::HmmerError| -> ! {
         eprintln!("Error reading HMM file: {}", e);
         std::process::exit(1);
-    });
-    if hmms.is_empty() {
+    };
+    let mut hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| read_error(e));
+    let Some(hmm) = hmms.read().unwrap_or_else(|e| read_error(e)) else {
         eprintln!("Error: no HMMs found in {}", args.hmmfile.display());
         std::process::exit(1);
-    }
-    if hmms.len() != 1 {
-        eprintln!(
-            "Error: HMM file {} does not contain just one HMM",
-            args.hmmfile.display()
-        );
-        std::process::exit(1);
-    }
-
-    let hmm = &hmms[0];
+    };
+    let hmm = &hmm;
     // hmmalign.c:138-153: an asserted alphabet must be the model's.
     let asserted = if args.amino {
         Some(AlphabetType::Amino)
@@ -136,6 +128,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     }
+    if !matches!(hmms.read(), Ok(None)) {
+        eprintln!(
+            "Error: HMM file {} does not contain just one HMM",
+            args.hmmfile.display()
+        );
+        std::process::exit(1);
+    }
+    drop(hmms);
     let abc = Alphabet::new(hmm.abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
 
     // C: map_alignment (hmmalign.c), before the sequence file is opened:
@@ -219,17 +219,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
-}
-
-fn read_hmms_maybe_stdin(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
-        hmmfile::read_hmms_auto(BufReader::new(stdin.lock()))
-    } else {
-        hmmfile::read_hmm_file_auto(path)
-    }
 }
 
 #[cfg(test)]

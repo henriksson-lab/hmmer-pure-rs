@@ -85,7 +85,7 @@ pub struct FmSsvConfig {
     /// `fm_cfg->score_density_req`: minimum bits/position.
     pub score_density_req: f32,
     /// `fm_cfg->ssv_length`: window length around a seed for `FM_mergeSeeds`/`FM_extendSeed`.
-    pub ssv_length: usize,
+    pub ssv_length: i32,
 }
 
 impl Default for FmSsvConfig {
@@ -195,7 +195,7 @@ impl SsvScores {
 /// likewise extending backward from `r`. Used by `FM_Recurse` to prune diagonals
 /// that cannot reach threshold even with a perfect extension near the depth limit.
 #[derive(Debug)]
-struct OptExt {
+pub(crate) struct OptExt {
     fwd: Vec<[f32; 10]>,
     rev: Vec<[f32; 10]>,
 }
@@ -203,7 +203,7 @@ struct OptExt {
 impl OptExt {
     /// Faithful port of `scoredata_GetSSVScoreArrays`'s opt_ext loop
     /// (`p7_scoredata.c`).
-    fn build(scores: &SsvScores) -> Self {
+    pub(crate) fn build(scores: &SsvScores) -> Self {
         let m = scores.m as usize;
         let mut max_scores = vec![0f32; m + 1];
         for k in 1..=m {
@@ -379,7 +379,12 @@ fn fm_recurse(
             let (next_score, cons_c) = match pair.complementarity {
                 Complementarity::Complement => {
                     let cc = alph.compl_alph[c];
-                    (scores.get(k, cc), alph.compl_alph[consensus[k as usize]])
+                    let cons_c = alph
+                        .compl_alph
+                        .get(consensus[k as usize])
+                        .copied()
+                        .unwrap_or(alph.alph_size);
+                    (scores.get(k, cc), cons_c)
                 }
                 Complementarity::NoComplement => (scores.get(k, c), consensus[k as usize]),
             };
@@ -546,10 +551,38 @@ pub fn fm_get_seeds(
     top_only: bool,
     bottom_only: bool,
 ) -> Vec<FmDiag> {
-    let m = scores.m;
-    let mut seeds: Vec<FmDiag> = Vec::new();
     let opt_ext = OptExt::build(scores);
+    fm_get_seeds_with_lookahead(
+        fmf,
+        fmb,
+        alph,
+        scores,
+        &opt_ext,
+        consensus,
+        sc_thresh_fm,
+        config,
+        top_only,
+        bottom_only,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fm_get_seeds_with_lookahead(
+    fmf: &FmIndex,
+    fmb: &FmIndex,
+    alph: &FmAlphabet,
+    scores: &SsvScores,
+    opt_ext: &OptExt,
+    consensus: &[usize],
+    sc_thresh_fm: f32,
+    config: &FmSsvConfig,
+    top_only: bool,
+    bottom_only: bool,
+) -> Vec<FmDiag> {
+    let m = scores.m;
+    let mut seeds = Vec::new();
+    let mut dp_fwd = Vec::new();
+    let mut dp_rev = Vec::new();
     for c in 0..alph.alph_size {
         let base = fm_code_to_base(c);
         // Single-character interval. C inits all three intervals (f1, f2, bk)
@@ -560,8 +593,8 @@ pub fn fm_get_seeds(
         };
 
         // C `dp_pairs_fwd` (forward sweep) and `dp_pairs_rev` (backward sweep).
-        let mut dp_fwd: Vec<FmDpPair> = Vec::new();
-        let mut dp_rev: Vec<FmDpPair> = Vec::new();
+        dp_fwd.clear();
+        dp_rev.clear();
 
         for k in 1..=m {
             if !bottom_only {
@@ -628,7 +661,7 @@ pub fn fm_get_seeds(
                 consensus,
                 sc_thresh_fm,
                 config,
-                &opt_ext,
+                opt_ext,
                 &mut dp_fwd,
                 0,
                 last,
@@ -648,7 +681,7 @@ pub fn fm_get_seeds(
                 consensus,
                 sc_thresh_fm,
                 config,
-                &opt_ext,
+                opt_ext,
                 &mut dp_rev,
                 0,
                 last,
@@ -660,12 +693,7 @@ pub fn fm_get_seeds(
 
     // C passes `fmf->N`, the BWT length including the terminal sentinel. Rust
     // `FmIndex::n` is the biological text length, so use `bwt_len()` here.
-    fm_merge_seeds(
-        &mut seeds,
-        fmf.bwt_len() as i64,
-        m,
-        config.ssv_length as i32,
-    );
+    fm_merge_seeds(&mut seeds, fmf.bwt_len() as i64, m, config.ssv_length);
     seeds
 }
 
@@ -778,7 +806,7 @@ pub fn fm_extend_seed_core(
 ) {
     let m = scores.m;
     let kp = scores.kp;
-    let extend = (config.ssv_length as i32 - diag.length).max(10);
+    let extend = config.ssv_length.saturating_sub(diag.length).max(10);
 
     // C: model_start = max(1, diag->k - extend + 1); the "+1" is load-bearing.
     let mut model_start = (diag.k - extend + 1).max(1);

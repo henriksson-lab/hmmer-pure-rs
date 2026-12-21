@@ -19,11 +19,14 @@ use crate::dp::gmx::*;
 use crate::errors::HmmerResult;
 use crate::hmm::Hmm;
 use crate::profile::*;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::simd::oprofile::{OProfile, P7O_NXSTATES, P7O_NXTRANS};
 use crate::spensemble::{self, ClusterParams, SegmentPair};
 use crate::tophits::{AliDisplay, Domain};
 use crate::trace::{State, Trace};
 use crate::util::cmath::{c_log_f64, c_logf_to_f32, ESL_CONST_LOG2, ESL_CONST_LOG2R};
 use crate::util::random::MersenneTwister;
+use std::cell::LazyCell;
 
 // Thresholds matching C's p7_domaindef defaults
 const RT1: f32 = 0.25; // mocc threshold to trigger a domain region
@@ -88,6 +91,103 @@ pub struct DomainDefinitionStats {
     pub nenvelopes: usize,
 }
 
+struct GenericEnvelopeProfile {
+    profile: Profile,
+    deltas: OptAccTDelta,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+struct UnihitEnvelopeProfile<'a> {
+    profile: &'a mut OProfile,
+    xf: [[f32; P7O_NXTRANS]; P7O_NXSTATES],
+    xw: [[i16; P7O_NXTRANS]; P7O_NXSTATES],
+    nj: f32,
+    l: i32,
+    tjb_b: u8,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl<'a> UnihitEnvelopeProfile<'a> {
+    fn new(profile: &'a mut OProfile, length: i32) -> Self {
+        let guard = Self {
+            xf: profile.xf,
+            xw: profile.xw,
+            nj: profile.nj,
+            l: profile.l,
+            tjb_b: profile.tjb_b,
+            profile,
+        };
+        guard.profile.reconfig_unihit(length);
+        guard
+    }
+
+    fn profile(&self) -> &OProfile {
+        self.profile
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl Drop for UnihitEnvelopeProfile<'_> {
+    fn drop(&mut self) {
+        self.profile.xf = self.xf;
+        self.profile.xw = self.xw;
+        self.profile.nj = self.nj;
+        self.profile.l = self.l;
+        self.profile.tjb_b = self.tjb_b;
+    }
+}
+
+// Scoped to one domain-definition call, with one original profile and background.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[derive(Default)]
+struct EnvelopeProfileScratch<'a> {
+    profile: Option<crate::simd::oprofile::OProfile>,
+    emissions: Option<Vec<f32>>,
+    mask: Option<&'a [u8]>,
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+impl EnvelopeProfileScratch<'_> {
+    fn reconfigure(
+        &mut self,
+        original: &crate::simd::oprofile::OProfile,
+        length: usize,
+        reparameterize: Option<(&Bg, &Bg, &Alphabet)>,
+    ) -> &mut crate::simd::oprofile::OProfile {
+        let profile = self.profile.get_or_insert_with(|| original.clone());
+        profile.reconfig_rest_length(length as i32);
+        if let Some((bg, local_bg, abc)) = reparameterize {
+            let emissions = self
+                .emissions
+                .get_or_insert_with(|| original.get_fwd_emissions(bg, abc));
+            profile.update_fwd_emission_scores(local_bg, emissions, abc, self.mask);
+        }
+        profile
+    }
+
+    fn restore(
+        &mut self,
+        original: &crate::simd::oprofile::OProfile,
+        length: usize,
+        bg: &Bg,
+        abc: &Alphabet,
+    ) -> &crate::simd::oprofile::OProfile {
+        if self.mask.is_some() {
+            // C reapplies the mask when restoring the original background.
+            return self.reconfigure(original, length, Some((bg, bg, abc)));
+        }
+        let profile = self.reconfigure(original, length, None);
+        // The default-model score uses the original odds bit for bit.
+        for (row, original_row) in profile.rfv.iter_mut().zip(&original.rfv) {
+            row.copy_from_slice(original_row);
+        }
+        for (row, original_row) in profile.rfv_a.iter_mut().zip(&original.rfv_a) {
+            row.copy_from_slice(original_row);
+        }
+        profile
+    }
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) struct DomainSimdScratch {
     fwd_dp: Vec<crate::simd::sse::__m128>,
@@ -95,15 +195,12 @@ pub(crate) struct DomainSimdScratch {
     bck_cur: Vec<crate::simd::sse::__m128>,
     fwd_pmx: crate::simd::probmx::ProbMx,
     bck_pmx: crate::simd::probmx::ProbMx,
-    pp_pmx: crate::simd::probmx::ProbMx,
-    oa_pmx: crate::simd::probmx::ProbMx,
+    oa_trace: Trace,
     null2: Vec<f32>,
     exp_m: Vec<f32>,
     exp_i: Vec<f32>,
     pp_gmx: Gmx,
     oa_gmx: Gmx,
-    trim_pp_gmx: Gmx,
-    trim_sub_dsq: Vec<Dsq>,
     btot: Vec<f32>,
     etot: Vec<f32>,
     mocc: Vec<f32>,
@@ -120,15 +217,12 @@ impl DomainSimdScratch {
             bck_cur: Vec::new(),
             fwd_pmx: crate::simd::probmx::ProbMx::empty_full(),
             bck_pmx: crate::simd::probmx::ProbMx::empty_full(),
-            pp_pmx: crate::simd::probmx::ProbMx::empty_full(),
-            oa_pmx: crate::simd::probmx::ProbMx::empty_full(),
+            oa_trace: Trace::new(),
             null2: Vec::new(),
             exp_m: Vec::new(),
             exp_i: Vec::new(),
             pp_gmx: Gmx::new(0, 0),
             oa_gmx: Gmx::new(0, 0),
-            trim_pp_gmx: Gmx::new(0, 0),
-            trim_sub_dsq: Vec::new(),
             btot: Vec::new(),
             etot: Vec::new(),
             mocc: Vec::new(),
@@ -280,30 +374,33 @@ fn trace_domain_envelope_candidate(
     th.finish();
 }
 
-/// SIMD-optimized null2 odds ratios for a trace segment. Port of C
-/// `p7_GNull2_ByTrace`, operating on a striped `OProfile` instead of a
-/// generic profile/Gmx.
+/// Striped null2 odds ratios for a trace segment, following C's
+/// `p7_Null2_ByTrace` with reusable count and output buffers.
 ///
 /// Counts state usages over `tr[zstart..=zend]` (residue-emitting positions
 /// only), normalizes to expected per-residue usage, and produces the
 /// length-`om.abc_k` odds vector f'(x)/f(x) used to bias-correct the domain
 /// envelope. The model configuration is irrelevant; only emission odds are
-/// used. Returns an all-ones vector if the segment emits no residues.
+/// used. Writes all ones if the segment emits no residues.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn null2_by_trace_optimized(
     om: &crate::simd::oprofile::OProfile,
     tr: &Trace,
     zstart: usize,
     zend: usize,
-) -> Vec<f32> {
+    exp_m: &mut Vec<f32>,
+    null2: &mut Vec<f32>,
+) {
     let q = crate::simd::oprofile::nqf(om.m);
-    let mut exp_m = vec![0.0_f32; q * 4];
+    exp_m.resize(q * 4, 0.0);
+    exp_m.fill(0.0);
+    null2.resize(om.abc_k, 1.0);
     let mut exp_n = 0.0_f32;
     let mut exp_c = 0.0_f32;
     let mut exp_j = 0.0_f32;
     let mut ld = 0usize;
 
-    for z in zstart..=zend.min(tr.n.saturating_sub(1)) {
+    for z in zstart..zend.saturating_add(1).min(tr.n) {
         if tr.i[z] == 0 {
             continue;
         }
@@ -324,11 +421,12 @@ fn null2_by_trace_optimized(
     }
 
     if ld == 0 {
-        return vec![1.0; om.abc_k];
+        null2.fill(1.0);
+        return;
     }
 
     let norm = 1.0 / ld as f32;
-    for val in &mut exp_m {
+    for val in exp_m.iter_mut() {
         *val *= norm;
     }
     exp_n *= norm;
@@ -336,21 +434,18 @@ fn null2_by_trace_optimized(
     exp_j *= norm;
     let xfactor = exp_n + exp_c + exp_j;
 
-    let mut null2 = vec![0.0_f32; om.abc_k];
-    for (x, null2_x) in null2.iter_mut().enumerate().take(om.abc_k) {
+    let counts = exp_m.as_chunks::<4>().0;
+    for (null2_x, odds_row) in null2.iter_mut().zip(&om.rfv) {
         let mut lanes = [0.0_f32; 4];
-        for qi in 0..q {
-            let odds = om.rfv[x][qi];
-            let base = qi * 4;
+        for (count, odds) in counts.iter().zip(odds_row) {
             for lane in 0..4 {
-                lanes[lane] += exp_m[base + lane] * odds[lane];
+                lanes[lane] += count[lane] * odds[lane];
             }
         }
         let h01 = lanes[0] + lanes[1];
         let h23 = lanes[2] + lanes[3];
         *null2_x = (h01 + h23) + xfactor;
     }
-    null2
 }
 
 /// tracehash: record one stochastic-trace null2 segment within a region.
@@ -1788,18 +1883,19 @@ fn score_domain_envelope(
     dsq: &[Dsq],
     seq_len: usize,
     gm: &Profile,
-    env_gm: &Profile,
+    env_generic: &LazyCell<GenericEnvelopeProfile, impl FnOnce() -> GenericEnvelopeProfile>,
     env_om: Option<&crate::simd::oprofile::OProfile>,
     hmm: &Hmm,
     ienv: usize,
     jenv: usize,
     null_sc: f32,
     bg: &Bg,
+    abc: &Alphabet,
     mut n2sc: Option<&mut [f32]>,
     null2_is_done: bool,
-    _match_odds: Option<&[f32]>,
-    optacc_deltas: &OptAccTDelta,
     simd_scratch: &mut DomainSimdScratch,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    envelope_profile: &mut EnvelopeProfileScratch<'_>,
     make_alignment: bool,
     make_alignment_display: bool,
     long_target: bool,
@@ -1818,44 +1914,34 @@ fn score_domain_envelope(
 
     // Forward score for the envelope.
     let env_fwd_sc;
-    let mut simd_null2_scratch: Option<&[f32]> = None;
-    let mut env_pp_storage: Option<Gmx> = None;
-    let mut env_pp_ptr: *mut Gmx = std::ptr::null_mut();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let mut has_simd_null2 = false;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let has_simd_null2 = false;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let mut simd_oa_coords: Option<(usize, usize, usize, usize)> = None;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let mut simd_oa_trace: Option<crate::trace::Trace> = None;
+    let mut has_simd_oa_trace = false;
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let mut simd_oasc: Option<f32> = None;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let mut pre_trim_local_bg_f: Option<Vec<f32>> = None;
-    if make_alignment {
-        simd_scratch.pp_gmx.grow_to_zeroed(gm.m, env_len);
-        env_pp_ptr = &mut simd_scratch.pp_gmx;
-    }
-
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let use_simd = crate::simd::sse::available();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let use_simd = false;
     let dsq_offset = ienv - 1;
-    let mut sub_dsq = Vec::new();
-    if !use_simd || make_alignment_display {
-        sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-        sub_dsq.extend_from_slice(&dsq[ienv..=jenv]);
-        sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-    }
+    // Keep 1-based residue coordinates and room for both boundary positions.
+    // The local DP and display only read residues at 1..=env_len.
+    let sub_dsq = &dsq[dsq_offset..=jenv + 1];
 
     if use_simd {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             use crate::simd::oprofile::OProfile;
             let env_om_storage;
-            let long_target_om_storage;
             let env_om = if let Some(om) = env_om {
                 om
             } else {
-                env_om_storage = OProfile::convert_unchecked(env_gm);
+                env_om_storage = OProfile::convert_unchecked(&env_generic.profile);
                 &env_om_storage
             };
             // nhmmer (long_target) path: rescore the envelope with the profile's
@@ -1863,29 +1949,20 @@ fn score_domain_envelope(
             // reparameterized against envelope-local residue frequency.
             // Matches C p7_domaindef.c:2108 `ReconfigRestLength(om, j-i+1)` and
             // p7_domaindef.c:2115 `reparameterize_model(bg, om, sq, i, j-i+1, ...)`.
-            let (env_om, pre_trim_local_bg_f_inner) = if do_longtarget_length {
-                let mut clone = env_om.clone();
-                clone.reconfig_rest_length(env_len as i32);
-                let local_bg_f = if do_longtarget_reparam {
-                    let abc_lt = crate::alphabet::Alphabet::new(hmm.abc_type)?;
-                    let local_bg = long_target_local_bg(dsq, ienv, jenv, bg, &abc_lt, seq_len);
-                    let fwd_emissions = env_om.get_fwd_emissions(bg, &abc_lt);
-                    clone.update_fwd_emission_scores(&local_bg, &fwd_emissions, &abc_lt);
-                    Some(local_bg.f.clone())
+            let env_om = if do_longtarget_length {
+                if do_longtarget_reparam {
+                    let local_bg = long_target_local_bg(dsq, ienv, jenv, bg, abc, seq_len);
+                    envelope_profile.reconfigure(env_om, env_len, Some((bg, &local_bg, abc)))
                 } else {
-                    None
-                };
-                long_target_om_storage = clone;
-                (&long_target_om_storage, local_bg_f)
+                    envelope_profile.reconfigure(env_om, env_len, None)
+                }
             } else {
-                (env_om, None)
+                env_om
             };
-            pre_trim_local_bg_f = pre_trim_local_bg_f_inner;
             if make_alignment || !null2_is_done {
                 use crate::simd::oprofile::{P7O_C, P7O_J, P7O_LOOP, P7O_N};
                 use crate::simd::probmx::{
-                    p_decoding_to_gmx, p_null2_odds_from_omx_expectation_reuse,
-                    p_null2_odds_from_posteriors_reuse,
+                    p_null2_odds_from_omx_expectation_reuse, p_null2_odds_from_posteriors_reuse,
                 };
 
                 {
@@ -1952,78 +2029,67 @@ fn score_domain_envelope(
                             );
                         }
                     };
-                    let njc_loop = [
-                        env_om.xf[P7O_N][P7O_LOOP],
-                        env_om.xf[P7O_J][P7O_LOOP],
-                        env_om.xf[P7O_C][P7O_LOOP],
-                    ];
+                    let null2_from_posteriors = make_alignment && !make_alignment_display;
+                    if !null2_is_done && !null2_from_posteriors {
+                        let njc_loop = [
+                            env_om.xf[P7O_N][P7O_LOOP],
+                            env_om.xf[P7O_J][P7O_LOOP],
+                            env_om.xf[P7O_C][P7O_LOOP],
+                        ];
+                        p_null2_odds_from_omx_expectation_reuse(
+                            &scratch.fwd_pmx,
+                            &scratch.bck_pmx,
+                            gm.abc_k,
+                            &env_om.rfv,
+                            njc_loop,
+                            &mut scratch.null2,
+                            &mut scratch.exp_m,
+                            &mut scratch.exp_i,
+                        );
+                        has_simd_null2 = true;
+                    }
                     if make_alignment {
-                        // Always populate SIMD pp matrix and run SIMD OA.
-                        // Match C p7_OptimalAccuracy + p7_OATrace which are
-                        // SIMD on the striped pp matrix — gives byte-identical
-                        // trace boundaries. (Previously alignment_display path
-                        // fell back to generic OA which drifted by 1 residue.)
+                        // C overwrites Backward with posteriors, then Forward with OA.
                         unsafe {
-                            crate::simd::optacc::posterior_decoding_pmx(
+                            crate::simd::optacc::posterior_decoding_in_place(
                                 &scratch.fwd_pmx,
-                                &scratch.bck_pmx,
+                                &mut scratch.bck_pmx,
                                 env_om,
-                                &mut scratch.pp_pmx,
                             );
+                        }
+                        if !null2_is_done && null2_from_posteriors {
+                            p_null2_odds_from_posteriors_reuse(
+                                &scratch.bck_pmx,
+                                gm.abc_k,
+                                &env_om.rfv,
+                                &mut scratch.null2,
+                                &mut scratch.exp_m,
+                                &mut scratch.exp_i,
+                            );
+                            has_simd_null2 = true;
+                        }
+                        unsafe {
                             simd_oasc = Some(crate::simd::optacc::optimal_accuracy_pmx(
                                 env_om,
-                                &scratch.pp_pmx,
-                                &mut scratch.oa_pmx,
+                                &scratch.bck_pmx,
+                                &mut scratch.fwd_pmx,
                             ));
-                            simd_oa_coords = crate::simd::optacc::oa_trace_coords_pmx(
-                                env_om,
-                                &scratch.pp_pmx,
-                                &scratch.oa_pmx,
-                            );
-                            // Full Trace for alignment_display_with_pp.
                             if make_alignment_display {
-                                simd_oa_trace = Some(crate::simd::optacc::oa_trace_pmx(
+                                crate::simd::optacc::oa_trace_pmx_into(
                                     env_om,
-                                    &scratch.pp_pmx,
-                                    &scratch.oa_pmx,
-                                ));
+                                    &scratch.bck_pmx,
+                                    &scratch.fwd_pmx,
+                                    &mut scratch.oa_trace,
+                                );
+                                has_simd_oa_trace = scratch.oa_trace.st.contains(&State::M);
+                            } else {
+                                simd_oa_coords = crate::simd::optacc::oa_trace_coords_pmx(
+                                    env_om,
+                                    &scratch.bck_pmx,
+                                    &scratch.fwd_pmx,
+                                );
                             }
                         }
-                        // Also populate generic env_pp for alignment_display
-                        // PP-line annotations (still uses generic Gmx format).
-                        if make_alignment_display {
-                            p_decoding_to_gmx(
-                                &scratch.fwd_pmx,
-                                &scratch.bck_pmx,
-                                gm.m,
-                                njc_loop,
-                                unsafe { &mut *env_pp_ptr },
-                            );
-                        }
-                    }
-                    if !null2_is_done {
-                        if make_alignment && !make_alignment_display {
-                            p_null2_odds_from_posteriors_reuse(
-                                &scratch.pp_pmx,
-                                gm.abc_k,
-                                &env_om.rfv,
-                                &mut scratch.null2,
-                                &mut scratch.exp_m,
-                                &mut scratch.exp_i,
-                            );
-                        } else {
-                            p_null2_odds_from_omx_expectation_reuse(
-                                &scratch.fwd_pmx,
-                                &scratch.bck_pmx,
-                                gm.abc_k,
-                                &env_om.rfv,
-                                njc_loop,
-                                &mut scratch.null2,
-                                &mut scratch.exp_m,
-                                &mut scratch.exp_i,
-                            );
-                        }
-                        simd_null2_scratch = Some(&scratch.null2);
                     }
                 }
             } else {
@@ -2064,47 +2130,55 @@ fn score_domain_envelope(
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let mut gx = Gmx::new(gm.m, env_len);
-            env_fwd_sc = g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut gx);
+            env_fwd_sc = g_forward_unchecked(sub_dsq, env_len, &env_generic.profile, &mut gx);
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             simd_scratch.env_fwd_gmx.grow_to(gm.m, env_len);
-            env_fwd_sc =
-                g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
+            env_fwd_sc = g_forward_unchecked(
+                sub_dsq,
+                env_len,
+                &env_generic.profile,
+                &mut simd_scratch.env_fwd_gmx,
+            );
         }
     }
 
     // Posterior decoding for PP annotation and null2. C HMMER fills n2sc[]
     // from these per-envelope posteriors for simple regions.
-    if env_pp_ptr.is_null() && simd_null2_scratch.is_none() && !null2_is_done {
-        env_pp_ptr = env_pp_storage.insert(Gmx::new(gm.m, env_len));
-    }
-    let needs_generic_pp = make_alignment && !use_simd
-        || make_alignment_display
-        || simd_null2_scratch.is_none() && !null2_is_done;
-    if !env_pp_ptr.is_null() && unsafe { (*env_pp_ptr).l == 0 } && needs_generic_pp {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let has_simd_alignment = has_simd_oa_trace || simd_oa_coords.is_some();
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let has_simd_alignment = false;
+    if (make_alignment && !has_simd_alignment) || (!has_simd_null2 && !null2_is_done) {
+        let env_gm = &env_generic.profile;
+        simd_scratch.pp_gmx.grow_to(gm.m, env_len);
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let mut gx_fwd = Gmx::new(gm.m, env_len);
-            g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut gx_fwd);
+            g_forward_unchecked(sub_dsq, env_len, env_gm, &mut gx_fwd);
             let mut gx_bck = Gmx::new(gm.m, env_len);
-            g_backward_unchecked(&sub_dsq, env_len, env_gm, &mut gx_bck);
-            g_decoding_unchecked(env_gm, &gx_fwd, &gx_bck, unsafe { &mut *env_pp_ptr });
+            g_backward_unchecked(sub_dsq, env_len, env_gm, &mut gx_bck);
+            g_decoding_unchecked(env_gm, &gx_fwd, &gx_bck, &mut simd_scratch.pp_gmx);
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             simd_scratch.env_fwd_gmx.grow_to(gm.m, env_len);
-            g_forward_unchecked(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
+            g_forward_unchecked(sub_dsq, env_len, env_gm, &mut simd_scratch.env_fwd_gmx);
             simd_scratch.env_bck_gmx.grow_to(gm.m, env_len);
-            g_backward_unchecked(&sub_dsq, env_len, env_gm, &mut simd_scratch.env_bck_gmx);
+            g_backward_unchecked(sub_dsq, env_len, env_gm, &mut simd_scratch.env_bck_gmx);
             g_decoding_unchecked(
                 env_gm,
                 &simd_scratch.env_fwd_gmx,
                 &simd_scratch.env_bck_gmx,
-                unsafe { &mut *env_pp_ptr },
+                &mut simd_scratch.pp_gmx,
             );
         }
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let simd_null2_scratch = has_simd_null2.then_some(simd_scratch.null2.as_slice());
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let simd_null2_scratch: Option<&[f32]> = None;
     let mut dom_correction = 0.0_f32;
     if null2_is_done {
         if let Some(ref n2sc) = n2sc {
@@ -2113,11 +2187,10 @@ fn score_domain_envelope(
             }
         }
     } else {
-        let abc = Alphabet::new(hmm.abc_type)?;
         if let Some(null2_arr) = simd_null2_scratch {
             add_null2_correction(
                 null2_arr,
-                &abc,
+                abc,
                 dsq,
                 ienv,
                 jenv,
@@ -2126,12 +2199,12 @@ fn score_domain_envelope(
             );
         } else {
             let null2_arr = generic_null2::null2_by_expectation_unchecked(
-                env_gm,
-                unsafe { &*env_pp_ptr },
+                &env_generic.profile,
+                &simd_scratch.pp_gmx,
                 1,
                 env_len,
             );
-            add_null2_correction(&null2_arr, &abc, dsq, ienv, jenv, n2sc, &mut dom_correction);
+            add_null2_correction(&null2_arr, abc, dsq, ienv, jenv, n2sc, &mut dom_correction);
         }
     }
 
@@ -2143,20 +2216,16 @@ fn score_domain_envelope(
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
-            if let Some(tr) = simd_oa_trace.take() {
-                // When make_alignment_display=true: use SIMD trace with env_pp for
-                // PP-line annotations. Matches C p7_alidisplay_Create with SIMD OA.
+            if has_simd_oa_trace {
                 oasc = simd_oasc.unwrap_or(0.0);
-                let env_pp = unsafe { &*env_pp_ptr };
-                let abc = Alphabet::new(hmm.abc_type)?;
-                simd_ad = crate::trace::alignment_display_with_pp_emission_odds(
-                    &tr,
-                    &sub_dsq,
+                let display_profile = envelope_profile.profile.as_ref().or(env_om);
+                let display_odds = |k, x| display_profile.and_then(|om| om.fwd_emission_odds(k, x));
+                simd_ad = crate::trace::alignment_display_from_optimized_trace(
+                    &simd_scratch.oa_trace,
+                    sub_dsq,
                     hmm,
-                    &abc,
-                    Some(env_pp),
-                    pre_trim_local_bg_f.as_deref(),
-                    Some(&env_emission_odds),
+                    abc,
+                    &display_odds,
                 )
                 .map(|mut ad| {
                     ad.sqfrom += ienv - 1;
@@ -2195,26 +2264,26 @@ fn score_domain_envelope(
             }
         }
 
-        if simd_ad.is_some() {
+        if has_simd_alignment {
             simd_ad
         } else {
-            let env_pp = unsafe { &*env_pp_ptr };
+            let env_generic = &**env_generic;
+            let env_pp = &simd_scratch.pp_gmx;
             {
                 simd_scratch.oa_gmx.grow_to_zeroed(gm.m, env_len);
                 oasc = g_optimal_accuracy_with_deltas(
-                    env_gm,
+                    &env_generic.profile,
                     env_pp,
                     &mut simd_scratch.oa_gmx,
-                    optacc_deltas,
+                    &env_generic.deltas,
                 );
-                let tr = g_oa_trace_unchecked(env_gm, env_pp, &simd_scratch.oa_gmx)?;
+                let tr = g_oa_trace_unchecked(&env_generic.profile, env_pp, &simd_scratch.oa_gmx)?;
                 if make_alignment_display {
-                    let abc = Alphabet::new(hmm.abc_type)?;
                     crate::trace::alignment_display_with_pp_emission_odds(
                         &tr,
-                        &sub_dsq,
+                        sub_dsq,
                         hmm,
-                        &abc,
+                        abc,
                         Some(env_pp),
                         None,
                         Some(&env_emission_odds),
@@ -2306,17 +2375,16 @@ fn score_domain_envelope(
 
                         // Reconfigure env_om for the trimmed region and re-run
                         // Forward (mirrors p7_domaindef.c:2168-2176).
-                        let mut trim_om = base_om.clone();
-                        trim_om.reconfig_rest_length(new_env_len as i32);
-                        let trim_local_bg_f = if do_longtarget_reparam {
-                            let abc_lt = crate::alphabet::Alphabet::new(hmm.abc_type)?;
+                        let trim_om = if do_longtarget_reparam {
                             let local_bg =
-                                long_target_local_bg(dsq, new_ienv, new_jenv, bg, &abc_lt, seq_len);
-                            let fwd_emissions = base_om.get_fwd_emissions(bg, &abc_lt);
-                            trim_om.update_fwd_emission_scores(&local_bg, &fwd_emissions, &abc_lt);
-                            Some(local_bg.f)
+                                long_target_local_bg(dsq, new_ienv, new_jenv, bg, abc, seq_len);
+                            envelope_profile.reconfigure(
+                                base_om,
+                                new_env_len,
+                                Some((bg, &local_bg, abc)),
+                            )
                         } else {
-                            None
+                            envelope_profile.reconfigure(base_om, new_env_len, None)
                         };
 
                         // Match C p7_domaindef.c:2180-2200: after trim Forward, also
@@ -2334,7 +2402,7 @@ fn score_domain_envelope(
                                         dsq,
                                         new_dsq_offset,
                                         new_env_len,
-                                        &trim_om,
+                                        trim_om,
                                         &mut scratch.fwd_pmx,
                                     )
                                 } else {
@@ -2342,7 +2410,7 @@ fn score_domain_envelope(
                                         dsq,
                                         new_dsq_offset,
                                         new_env_len,
-                                        &trim_om,
+                                        trim_om,
                                         &mut scratch.fwd_pmx,
                                         &mut scratch.fwd_dp,
                                     )
@@ -2355,7 +2423,7 @@ fn score_domain_envelope(
                                         dsq,
                                         new_dsq_offset,
                                         new_env_len,
-                                        &trim_om,
+                                        trim_om,
                                         &mut scratch.bck_pmx,
                                         Some(&scratch.fwd_pmx.row_scale),
                                     );
@@ -2364,7 +2432,7 @@ fn score_domain_envelope(
                                         dsq,
                                         new_dsq_offset,
                                         new_env_len,
-                                        &trim_om,
+                                        trim_om,
                                         env_fwd_sc_current,
                                         &mut scratch.bck_pmx,
                                         Some(&scratch.fwd_pmx.row_scale),
@@ -2374,63 +2442,37 @@ fn score_domain_envelope(
                                 }
                             }
                             unsafe {
-                                crate::simd::optacc::posterior_decoding_pmx(
+                                crate::simd::optacc::posterior_decoding_in_place(
                                     &scratch.fwd_pmx,
-                                    &scratch.bck_pmx,
-                                    &trim_om,
-                                    &mut scratch.pp_pmx,
+                                    &mut scratch.bck_pmx,
+                                    trim_om,
                                 );
                             }
                             let trim_oasc = unsafe {
                                 crate::simd::optacc::optimal_accuracy_pmx(
-                                    &trim_om,
-                                    &scratch.pp_pmx,
-                                    &mut scratch.oa_pmx,
+                                    trim_om,
+                                    &scratch.bck_pmx,
+                                    &mut scratch.fwd_pmx,
                                 )
                             };
-                            let trim_tr = unsafe {
-                                crate::simd::optacc::oa_trace_pmx(
-                                    &trim_om,
-                                    &scratch.pp_pmx,
-                                    &scratch.oa_pmx,
-                                )
-                            };
-                            scratch.trim_pp_gmx.grow_to_zeroed(gm.m, new_env_len);
-                            let njc_loop_trim = [
-                                trim_om.xf[crate::simd::oprofile::P7O_N]
-                                    [crate::simd::oprofile::P7O_LOOP],
-                                trim_om.xf[crate::simd::oprofile::P7O_J]
-                                    [crate::simd::oprofile::P7O_LOOP],
-                                trim_om.xf[crate::simd::oprofile::P7O_C]
-                                    [crate::simd::oprofile::P7O_LOOP],
-                            ];
-                            crate::simd::probmx::p_decoding_to_gmx(
-                                &scratch.fwd_pmx,
-                                &scratch.bck_pmx,
-                                gm.m,
-                                njc_loop_trim,
-                                &mut scratch.trim_pp_gmx,
-                            );
-                            let trim_sub_start = new_dsq_offset;
-                            let trim_sub_end = trim_sub_start + new_env_len;
-                            scratch.trim_sub_dsq.clear();
-                            scratch.trim_sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-                            scratch
-                                .trim_sub_dsq
-                                .extend_from_slice(&dsq[trim_sub_start + 1..=trim_sub_end]);
-                            scratch.trim_sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-                            let abc = crate::alphabet::Alphabet::new(hmm.abc_type)?;
+                            unsafe {
+                                crate::simd::optacc::oa_trace_pmx_into(
+                                    trim_om,
+                                    &scratch.bck_pmx,
+                                    &scratch.fwd_pmx,
+                                    &mut scratch.oa_trace,
+                                );
+                            }
+                            let trim_sub_dsq = &dsq[new_dsq_offset..=new_jenv + 1];
                             let trim_emission_odds =
                                 |k: usize, x: usize| trim_om.fwd_emission_odds(k, x);
                             if let Some(new_ad) =
-                                crate::trace::alignment_display_with_pp_emission_odds(
-                                    &trim_tr,
-                                    &scratch.trim_sub_dsq,
+                                crate::trace::alignment_display_from_optimized_trace(
+                                    &scratch.oa_trace,
+                                    trim_sub_dsq,
                                     hmm,
-                                    &abc,
-                                    Some(&scratch.trim_pp_gmx),
-                                    trim_local_bg_f.as_deref(),
-                                    Some(&trim_emission_odds),
+                                    abc,
+                                    &trim_emission_odds,
                                 )
                             {
                                 trim_rebuilt_ad = Some((new_ad, trim_oasc));
@@ -2444,7 +2486,7 @@ fn score_domain_envelope(
                                         dsq,
                                         new_dsq_offset,
                                         new_env_len,
-                                        &trim_om,
+                                        trim_om,
                                         &mut scratch.fwd_pmx,
                                     )
                                 } else {
@@ -2452,7 +2494,7 @@ fn score_domain_envelope(
                                         dsq,
                                         new_dsq_offset,
                                         new_env_len,
-                                        &trim_om,
+                                        trim_om,
                                         &mut scratch.fwd_pmx,
                                         &mut scratch.fwd_dp,
                                     )
@@ -2464,8 +2506,7 @@ fn score_domain_envelope(
 
                 let (envsc_min, lt_domcorrection) = if do_longtarget_reparam {
                     // Default-model Forward on the (possibly trimmed) region.
-                    let mut default_om = base_om.clone();
-                    default_om.reconfig_rest_length(new_env_len as i32);
+                    let default_om = envelope_profile.restore(base_om, new_env_len, bg, abc);
                     let default_fwd_sc = {
                         let scratch = &mut *simd_scratch;
                         scratch.fwd_pmx.resize_full(gm.m, new_env_len)?;
@@ -2477,7 +2518,7 @@ fn score_domain_envelope(
                                     dsq,
                                     new_dsq_offset,
                                     new_env_len,
-                                    &default_om,
+                                    default_om,
                                     &mut scratch.fwd_pmx,
                                 )
                             } else {
@@ -2485,7 +2526,7 @@ fn score_domain_envelope(
                                     dsq,
                                     new_dsq_offset,
                                     new_env_len,
-                                    &default_om,
+                                    default_om,
                                     &mut scratch.fwd_pmx,
                                     &mut scratch.fwd_dp,
                                 )
@@ -2721,7 +2762,8 @@ fn trace_define_domains_summary(
 /// `fwd_pmx_input`/`fwd_sc_input`; otherwise they are recomputed. The
 /// `long_target` flag enables the nhmmer-specific code paths inside
 /// envelope rescoring. `seed` initializes the stochastic-trace RNG for
-/// reproducibility.
+/// reproducibility. FM-index searches can share their seeding RNG with
+/// stochastic tracing, mirroring the state carried between C FM blocks.
 ///
 /// Returns `(domains, nexpected, seq_bias_simple_nats,
 /// seq_bias_pipeline_nats, stats)`; the two seq-bias values use the
@@ -2732,13 +2774,14 @@ pub(crate) fn define_domains(
     dsq: &[Dsq],
     l: usize,
     gm: &Profile,
-    om: Option<&crate::simd::oprofile::OProfile>,
+    om: Option<&mut crate::simd::oprofile::OProfile>,
     fwd_pmx_input: Option<&crate::simd::probmx::ProbMx>,
     fwd_sc_input: Option<f32>,
     hmm: &Hmm,
     bg: &Bg,
     null_sc: f32,
     seed: u32,
+    mut fm_rng: Option<&mut MersenneTwister>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     simd_scratch: &mut DomainSimdScratch,
     make_alignment: bool,
@@ -2766,7 +2809,7 @@ pub(crate) fn define_domains(
             use crate::simd::probmx::p_domain_decoding_reuse;
 
             let om_storage;
-            let om = if let Some(om) = om {
+            let om = if let Some(om) = om.as_deref() {
                 om
             } else {
                 om_storage = OProfile::convert_unchecked(gm);
@@ -2862,41 +2905,41 @@ pub(crate) fn define_domains(
                 }
                 trace_pmx_forward_anchor_q1e5("rowl", dsq, l, gm.m, l, fwd_pmx_ref);
                 trace_pmx_forward_scale_events_summary(dsq, l, gm.m, fwd_pmx_ref);
-                trace_pmx_backward_specials_summary(dsq, l, gm.m, &bck_pmx);
-                trace_pmx_backward_states_summary(dsq, l, gm.m, &bck_pmx);
-                trace_pmx_backward_scales_summary(dsq, l, gm.m, &bck_pmx);
-                trace_pmx_backward_states_q1e5_summary(dsq, l, gm.m, &bck_pmx);
-                trace_pmx_backward_anchor_q1e5("row0", dsq, l, gm.m, 0, &bck_pmx);
-                trace_pmx_backward_row_parts_q1e5(0, dsq, l, gm.m, &bck_pmx);
+                trace_pmx_backward_specials_summary(dsq, l, gm.m, bck_pmx);
+                trace_pmx_backward_states_summary(dsq, l, gm.m, bck_pmx);
+                trace_pmx_backward_scales_summary(dsq, l, gm.m, bck_pmx);
+                trace_pmx_backward_states_q1e5_summary(dsq, l, gm.m, bck_pmx);
+                trace_pmx_backward_anchor_q1e5("row0", dsq, l, gm.m, 0, bck_pmx);
+                trace_pmx_backward_row_parts_q1e5(0, dsq, l, gm.m, bck_pmx);
                 if l >= 1 {
-                    trace_pmx_backward_anchor_q1e5("row1", dsq, l, gm.m, 1, &bck_pmx);
-                    trace_pmx_backward_row_parts_q1e5(1, dsq, l, gm.m, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row1", dsq, l, gm.m, 1, bck_pmx);
+                    trace_pmx_backward_row_parts_q1e5(1, dsq, l, gm.m, bck_pmx);
                 }
                 if l >= 2 {
-                    trace_pmx_backward_anchor_q1e5("row2", dsq, l, gm.m, 2, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row2", dsq, l, gm.m, 2, bck_pmx);
                 }
                 if l >= 4 {
-                    trace_pmx_backward_anchor_q1e5("row4", dsq, l, gm.m, 4, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row4", dsq, l, gm.m, 4, bck_pmx);
                 }
                 if l >= 8 {
-                    trace_pmx_backward_anchor_q1e5("row8", dsq, l, gm.m, 8, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row8", dsq, l, gm.m, 8, bck_pmx);
                 }
                 if l >= 16 {
-                    trace_pmx_backward_anchor_q1e5("row16", dsq, l, gm.m, 16, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row16", dsq, l, gm.m, 16, bck_pmx);
                 }
                 if l >= 32 {
-                    trace_pmx_backward_anchor_q1e5("row32", dsq, l, gm.m, 32, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row32", dsq, l, gm.m, 32, bck_pmx);
                 }
                 if l >= 64 {
-                    trace_pmx_backward_anchor_q1e5("row64", dsq, l, gm.m, 64, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row64", dsq, l, gm.m, 64, bck_pmx);
                 }
                 if l >= 128 {
-                    trace_pmx_backward_anchor_q1e5("row128", dsq, l, gm.m, 128, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("row128", dsq, l, gm.m, 128, bck_pmx);
                 }
                 if let Some(pos) = first_forward_scale_row(l, fwd_pmx_ref) {
-                    trace_pmx_backward_anchor_q1e5("first_scale", dsq, l, gm.m, pos, &bck_pmx);
+                    trace_pmx_backward_anchor_q1e5("first_scale", dsq, l, gm.m, pos, bck_pmx);
                 }
-                trace_pmx_backward_anchor_q1e5("rowl", dsq, l, gm.m, l, &bck_pmx);
+                trace_pmx_backward_anchor_q1e5("rowl", dsq, l, gm.m, l, bck_pmx);
             }
             let njc_loop = [
                 om.xf[P7O_N][P7O_LOOP],
@@ -2965,39 +3008,57 @@ pub(crate) fn define_domains(
         nregions: regions.len(),
         ..Default::default()
     };
-    let mut n2sc = vec![0.0_f32; l + 1];
     let abc = Alphabet::new(hmm.abc_type)?;
-    let mut env_gm = gm.clone();
-    reconfig_unihit(&mut env_gm, l as i32);
-    let optacc_deltas = OptAccTDelta::from_profile(&env_gm);
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let simd_match_odds: Option<Vec<f32>> = None;
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let simd_match_odds: Option<Vec<f32>> = None;
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    let env_om = if use_simd {
-        if let Some(om) = om {
-            let mut env_om = om.clone();
-            env_om.reconfig_unihit(l as i32);
-            Some(env_om)
-        } else {
-            Some(crate::simd::oprofile::OProfile::convert_unchecked(&env_gm))
-        }
-    } else {
-        None
-    };
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let env_om: Option<crate::simd::oprofile::OProfile> = None;
-
     if regions.is_empty() {
-        // No regions found — matches C: the region state machine never triggers,
-        // so nregions/nenvelopes/ndom stay 0 and no domain is created.
+        // The region state machine never triggered, so no domain was created.
         #[cfg(feature = "tracehash")]
         trace_define_domains_summary(l, gm.m, 0, nexpected, 0.0, stats);
         return Ok((Vec::new(), nexpected, 0.0, 0.0, stats));
     }
 
+    let mut n2sc = vec![0.0_f32; l + 1];
+    // The usual SIMD envelope path never reads the generic unilocal profile.
+    let env_generic = LazyCell::new(|| {
+        let mut profile = gm.clone();
+        reconfig_unihit(&mut profile, l as i32);
+        let deltas = OptAccTDelta::from_profile(&profile);
+        GenericEnvelopeProfile { profile, deltas }
+    });
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let (env_om_storage, unihit_om);
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let (env_om, region_base_om) = match om {
+        Some(om) if use_simd && !long_target => {
+            // Only special transitions and length settings change for a protein envelope.
+            unihit_om = UnihitEnvelopeProfile::new(om, l as i32);
+            let om = unihit_om.profile();
+            // ReconfigMultihit overwrites all special settings changed by ReconfigUnihit.
+            (Some(om), Some(om))
+        }
+        Some(om) if use_simd => {
+            let mut profile = om.clone();
+            profile.reconfig_unihit(l as i32);
+            env_om_storage = profile;
+            (Some(&env_om_storage), Some(&*om))
+        }
+        None if use_simd => {
+            env_om_storage = OProfile::convert_unchecked(&env_generic.profile);
+            (Some(&env_om_storage), None)
+        }
+        _ => (None, None),
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let env_om = None;
+
     let mut domains = Vec::new();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let mut envelope_profile = EnvelopeProfileScratch {
+        mask: hmm.mm.as_deref().filter(|mask| mask.contains(&b'm')),
+        ..Default::default()
+    };
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let mut region_om_storage = None;
+    let mut region_gm_storage = None;
 
     for (region_idx, (&(ri, rj), &is_multi)) in regions.iter().zip(region_multi.iter()).enumerate()
     {
@@ -3010,40 +3071,68 @@ pub(crate) fn define_domains(
             // Multi-domain region: resolve by stochastic traceback clustering
             // Run Forward on the region in multihit mode
             let region_len = rj - ri + 1;
-            let mut region_gm = gm.clone();
-            reconfig_multihit(&mut region_gm, l as i32);
-
-            let mut sub_dsq_storage: Option<Vec<Dsq>> = None;
-            let mut region_fwd_storage: Option<Gmx> = None;
 
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            let region_trace_pmx = if use_simd {
-                if let Some(om) = om {
+            let region_trace_om = if let Some(om) = region_base_om {
+                let region_om = &*region_om_storage.get_or_insert_with(|| {
                     let mut region_om = om.clone();
                     region_om.reconfig_multihit(l as i32);
-                    let mut region_pmx = crate::simd::probmx::ProbMx::new_full(gm.m, region_len)?;
-                    unsafe {
-                        crate::simd::fwd_filter::forward_parser_pmx_offset_with_scratch(
-                            dsq,
-                            ri - 1,
-                            region_len,
-                            &region_om,
-                            &mut region_pmx,
-                            &mut simd_scratch.fwd_dp,
-                        );
-                    }
-                    #[cfg(feature = "tracehash")]
-                    trace_region_forward_summary(dsq, l, gm.m, ri, rj, &region_om, &region_pmx);
-                    Some((region_om, region_pmx))
-                } else {
-                    None
+                    region_om
+                });
+                // Envelope rescoring can overwrite this matrix once sampling is done.
+                simd_scratch.fwd_pmx.resize_full(gm.m, region_len)?;
+                unsafe {
+                    crate::simd::fwd_filter::forward_parser_pmx_offset_with_scratch(
+                        dsq,
+                        ri - 1,
+                        region_len,
+                        region_om,
+                        &mut simd_scratch.fwd_pmx,
+                        &mut simd_scratch.fwd_dp,
+                    );
                 }
+                #[cfg(feature = "tracehash")]
+                trace_region_forward_summary(
+                    dsq,
+                    l,
+                    gm.m,
+                    ri,
+                    rj,
+                    region_om,
+                    &simd_scratch.fwd_pmx,
+                );
+                Some(region_om)
             } else {
                 None
             };
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            let has_simd_region = region_trace_om.is_some();
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let has_simd_region = false;
+            let region_gm = if has_simd_region {
+                gm
+            } else {
+                &*region_gm_storage.get_or_insert_with(|| {
+                    let mut region_gm = gm.clone();
+                    reconfig_multihit(&mut region_gm, l as i32);
+                    region_gm
+                })
+            };
+            let sub_dsq = &dsq[ri - 1..=rj + 1];
+            let mut region_fwd_storage: Option<Gmx> = None;
 
-            let mut rng = MersenneTwister::new(seed);
+            let mut local_rng;
+            let rng = if let Some(rng) = fm_rng.as_deref_mut() {
+                if seed != 0 {
+                    *rng = MersenneTwister::new(seed);
+                }
+                rng
+            } else {
+                local_rng = MersenneTwister::new(seed);
+                &mut local_rng
+            };
             let mut segments = Vec::new();
+            let mut trace_domains = Vec::new();
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let mut trace_pmx_scratch = Trace::new();
             for value in n2sc.iter_mut().take(rj + 1).skip(ri) {
@@ -3054,50 +3143,36 @@ pub(crate) fn define_domains(
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 let tr_storage;
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                let tr = if let Some((ref region_om, ref region_pmx)) = region_trace_pmx {
+                let tr = if let Some(region_om) = region_trace_om {
                     crate::dp::generic_stotrace::stochastic_trace_pmx_into(
-                        &mut rng,
+                        rng,
                         region_len,
                         region_om,
-                        region_pmx,
+                        &simd_scratch.fwd_pmx,
                         &mut trace_pmx_scratch,
                     );
                     &trace_pmx_scratch
                 } else {
-                    let sub_dsq: &[Dsq] = sub_dsq_storage.get_or_insert_with(|| {
-                        let mut sub_dsq = Vec::with_capacity(region_len + 2);
-                        sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-                        sub_dsq.extend_from_slice(&dsq[ri..=rj]);
-                        sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-                        sub_dsq
-                    });
                     let region_fwd: &Gmx = region_fwd_storage.get_or_insert_with(|| {
                         let mut region_fwd = Gmx::new(gm.m, region_len);
-                        g_forward_unchecked(sub_dsq, region_len, &region_gm, &mut region_fwd);
+                        g_forward_unchecked(sub_dsq, region_len, region_gm, &mut region_fwd);
                         region_fwd
                     });
                     tr_storage =
-                        g_stochastic_trace(&mut rng, sub_dsq, region_len, &region_gm, region_fwd);
+                        g_stochastic_trace(rng, sub_dsq, region_len, region_gm, region_fwd);
                     &tr_storage
                 };
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let tr_storage;
                 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let tr = {
-                    let sub_dsq: &[Dsq] = sub_dsq_storage.get_or_insert_with(|| {
-                        let mut sub_dsq = Vec::with_capacity(region_len + 2);
-                        sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-                        sub_dsq.extend_from_slice(&dsq[ri..=rj]);
-                        sub_dsq.push(crate::alphabet::DSQ_SENTINEL);
-                        sub_dsq
-                    });
                     let region_fwd: &Gmx = region_fwd_storage.get_or_insert_with(|| {
                         let mut region_fwd = Gmx::new(gm.m, region_len);
-                        g_forward_unchecked(sub_dsq, region_len, &region_gm, &mut region_fwd);
+                        g_forward_unchecked(sub_dsq, region_len, region_gm, &mut region_fwd);
                         region_fwd
                     });
                     tr_storage =
-                        g_stochastic_trace(&mut rng, sub_dsq, region_len, &region_gm, region_fwd);
+                        g_stochastic_trace(rng, sub_dsq, region_len, region_gm, region_fwd);
                     &tr_storage
                 };
                 let mut in_domain = false;
@@ -3106,7 +3181,7 @@ pub(crate) fn define_domains(
                 let mut seg_j = 0;
                 let mut seg_m = 0;
                 let mut zstart = 0usize;
-                let mut trace_domains = Vec::new();
+                trace_domains.clear();
 
                 for z in 0..tr.n {
                     match tr.st[z] {
@@ -3147,25 +3222,36 @@ pub(crate) fn define_domains(
                 for (domain_idx, &(sqfrom, sqto, tfrom, tto)) in trace_domains.iter().enumerate() {
                     #[cfg(feature = "tracehash")]
                     trace_region_null2_segment(
-                        gm.m, ri, rj, trace_idx, domain_idx, sqfrom, sqto, tfrom, tto, &tr,
+                        gm.m, ri, rj, trace_idx, domain_idx, sqfrom, sqto, tfrom, tto, tr,
                     );
                     #[cfg(not(feature = "tracehash"))]
                     let _ = domain_idx;
                     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-                    let null2 = if let Some((ref region_om, _)) = region_trace_pmx {
-                        null2_by_trace_optimized(region_om, tr, tfrom, tto)
-                    } else {
-                        generic_null2::null2_by_trace_unchecked(&region_gm, tr, tfrom, tto)
+                    let null2 = {
+                        if let Some(region_om) = region_trace_om {
+                            null2_by_trace_optimized(
+                                region_om,
+                                tr,
+                                tfrom,
+                                tto,
+                                &mut simd_scratch.exp_m,
+                                &mut simd_scratch.null2,
+                            );
+                        } else {
+                            simd_scratch.null2 =
+                                generic_null2::null2_by_trace_unchecked(region_gm, tr, tfrom, tto);
+                        }
+                        &simd_scratch.null2
                     };
                     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-                    let null2 = generic_null2::null2_by_trace_unchecked(&region_gm, tr, tfrom, tto);
+                    let null2 = &generic_null2::null2_by_trace_unchecked(region_gm, tr, tfrom, tto);
                     while pos <= sqfrom && pos <= region_len {
                         n2sc[ri + pos - 1] += 1.0;
                         pos += 1;
                     }
                     while pos <= sqto && pos <= region_len {
                         let x = dsq[ri + pos - 1] as usize;
-                        n2sc[ri + pos - 1] += null2_ratio_for_code(&null2, &abc, x);
+                        n2sc[ri + pos - 1] += null2_ratio_for_code(null2, &abc, x);
                         pos += 1;
                     }
                 }
@@ -3201,18 +3287,19 @@ pub(crate) fn define_domains(
                             dsq,
                             l,
                             gm,
-                            &env_gm,
-                            env_om.as_ref(),
+                            &env_generic,
+                            env_om,
                             hmm,
                             ienv,
                             jenv,
                             null_sc,
                             bg,
+                            &abc,
                             Some(&mut n2sc),
                             true,
-                            simd_match_odds.as_deref(),
-                            &optacc_deltas,
                             &mut *simd_scratch,
+                            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                            &mut envelope_profile,
                             make_alignment,
                             make_alignment_display,
                             long_target,
@@ -3232,18 +3319,19 @@ pub(crate) fn define_domains(
                     dsq,
                     l,
                     gm,
-                    &env_gm,
-                    env_om.as_ref(),
+                    &env_generic,
+                    env_om,
                     hmm,
                     ri,
                     rj,
                     null_sc,
                     bg,
+                    &abc,
                     Some(&mut n2sc),
                     false,
-                    simd_match_odds.as_deref(),
-                    &optacc_deltas,
                     &mut *simd_scratch,
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                    &mut envelope_profile,
                     make_alignment,
                     make_alignment_display,
                     long_target,
@@ -3259,18 +3347,19 @@ pub(crate) fn define_domains(
                 dsq,
                 l,
                 gm,
-                &env_gm,
-                env_om.as_ref(),
+                &env_generic,
+                env_om,
                 hmm,
                 ri,
                 rj,
                 null_sc,
                 bg,
+                &abc,
                 Some(&mut n2sc),
                 false,
-                simd_match_odds.as_deref(),
-                &optacc_deltas,
                 &mut *simd_scratch,
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                &mut envelope_profile,
                 make_alignment,
                 make_alignment_display,
                 long_target,
@@ -3292,6 +3381,63 @@ pub(crate) fn define_domains(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn unihit_envelope_profile_restores_full_target_configuration() {
+        let hmm = crate::hmmfile::read_first_hmm_file_auto(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/hmmer/testsuite/20aa.hmm"
+        )))
+        .unwrap();
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
+        let bg = Bg::new(&abc);
+        let mut gm = Profile::new(hmm.m, &abc);
+        crate::profile::profile_config(&hmm, &bg, &mut gm, 23, crate::profile::P7_LOCAL).unwrap();
+        let mut om = OProfile::convert(&gm).unwrap();
+        // The byte filter and the remaining kernels can be configured independently.
+        om.reconfig_msv_length(17);
+        let original = (om.xf, om.xw, om.nj, om.l, om.tjb_b);
+        {
+            let guard = UnihitEnvelopeProfile::new(&mut om, 31);
+            assert_eq!(guard.profile().nj, 0.0);
+            assert_eq!(guard.profile().l, 31);
+        }
+        assert_eq!((om.xf, om.xw, om.nj, om.l, om.tjb_b), original);
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn trace_null2_reuses_and_reinitializes_buffers() {
+        let hmm = crate::hmmfile::read_first_hmm_file_auto(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/hmmer/testsuite/20aa.hmm"
+        )))
+        .unwrap();
+        let abc = Alphabet::new(hmm.abc_type).unwrap();
+        let bg = Bg::new(&abc);
+        let mut gm = Profile::new(hmm.m, &abc);
+        crate::profile::profile_config(&hmm, &bg, &mut gm, 10, crate::profile::P7_LOCAL).unwrap();
+        let om = crate::simd::oprofile::OProfile::convert(&gm).unwrap();
+        let mut trace = Trace::new();
+        let mut counts = vec![10.0; 128];
+        let mut odds = vec![10.0; 32];
+        for node in [3, 5] {
+            trace.clear();
+            trace.append(State::M, node, 1);
+            null2_by_trace_optimized(&om, &trace, 0, 0, &mut counts, &mut odds);
+            assert_eq!(odds.len(), abc.k);
+            for (residue, value) in odds.iter().enumerate() {
+                assert_eq!(
+                    value.to_bits(),
+                    om.fwd_emission_odds(node, residue).unwrap().to_bits()
+                );
+            }
+        }
+        trace.clear();
+        null2_by_trace_optimized(&om, &trace, 0, 0, &mut counts, &mut odds);
+        assert_eq!(odds, vec![1.0; abc.k]);
+    }
 
     #[test]
     fn long_target_local_bg_distributes_degenerates_and_normalizes() {

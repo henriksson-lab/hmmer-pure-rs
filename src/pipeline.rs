@@ -9,7 +9,7 @@ use crate::sequence::Sequence;
 use crate::simd::msv_filter::MsvResult;
 use crate::simd::oprofile::OProfile;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-use crate::simd::vit_filter::{p7_viterbi_filter, VitResult};
+use crate::simd::vit_filter::{p7_viterbi_filter_with_scratch, VitResult};
 use crate::stats;
 use crate::tophits::*;
 use crate::util::cmath::{c_exp_f64, c_log_f64, ESL_CONST_LOG2};
@@ -356,6 +356,15 @@ impl PipelineOptions {
 
     /// Check that every value is in its valid range.
     pub fn validate(&self) -> crate::errors::HmmerResult<()> {
+        self.validate_impl(false)
+    }
+
+    /// Easel's filter cutoffs accept any finite real and bias windows can be zero.
+    pub(crate) fn validate_for_cli(&self) -> crate::errors::HmmerResult<()> {
+        self.validate_impl(true)
+    }
+
+    fn validate_impl(&self, cli: bool) -> crate::errors::HmmerResult<()> {
         use crate::errors::HmmerError;
         for (label, t) in [
             ("report", self.report),
@@ -388,13 +397,14 @@ impl PipelineOptions {
             }
         }
         for (label, f) in [("f1", self.f1), ("f2", self.f2), ("f3", self.f3)] {
-            if !f.is_finite() || f <= 0.0 {
+            if !f.is_finite() || (!cli && f <= 0.0) {
+                let validity = if cli { "finite" } else { "finite and positive" };
                 return Err(HmmerError::InvalidArg(format!(
-                    "{label} filter threshold must be finite and positive"
+                    "{label} filter threshold must be {validity}"
                 )));
             }
         }
-        if self.bias_windows.contains(&0) {
+        if !cli && self.bias_windows.contains(&0) {
             return Err(HmmerError::InvalidArg(
                 "bias window lengths must be positive".into(),
             ));
@@ -465,6 +475,10 @@ pub struct Pipeline {
     ))]
     msv_dp: Vec<crate::simd::sse::__m128i>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    vit_dp: Vec<crate::simd::sse::__m128i>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fwd_dp: Vec<crate::simd::sse::__m128>,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     fwd_pmx: crate::simd::probmx::ProbMx,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     domain_scratch: crate::domaindef::DomainSimdScratch,
@@ -515,6 +529,10 @@ impl Pipeline {
                 not(feature = "tracehash")
             ))]
             msv_dp: Vec::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            vit_dp: Vec::new(),
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            fwd_dp: Vec::new(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             fwd_pmx: crate::simd::probmx::ProbMx::empty(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -867,6 +885,37 @@ impl Pipeline {
         sq: &Sequence,
         th: &mut TopHits,
     ) -> HmmerResult<bool> {
+        self.run_with_scan_cutoffs(gm, om, bg, hmm, sq, th, false, None, None)
+    }
+
+    #[cfg(all(
+        feature = "cli",
+        not(feature = "tracehash"),
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub(crate) unsafe fn scan_msv_score(&mut self, sq: &Sequence, om: &OProfile) -> MsvResult {
+        crate::simd::msv_filter::p7_msv_filter_with_scratch_rust_helper(
+            &sq.dsq,
+            sq.n,
+            om,
+            &mut self.msv_dp,
+        )
+    }
+
+    /// Pressed CLI scans load per-model cutoffs after passing the bias stage.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with_scan_cutoffs(
+        &mut self,
+        gm: &mut Profile,
+        om: &mut OProfile,
+        bg: &Bg,
+        hmm: &crate::hmm::Hmm,
+        sq: &Sequence,
+        th: &mut TopHits,
+        defer_cutoffs: bool,
+        prefiltered: Option<(f64, f32)>,
+        fm_rng: Option<&mut crate::util::random::MersenneTwister>,
+    ) -> HmmerResult<bool> {
         let l = sq.n;
         if l == 0 {
             return Ok(false);
@@ -889,42 +938,42 @@ impl Pipeline {
         // postViterbi_LongTarget (p7_pipeline.c:1289) does NOT re-run MSV or
         // Viterbi — it calls p7_ForwardParser directly. Match that here.
         if !self.do_max && !self.long_target {
-            let mut filter_p = 0.0_f64;
-
-            // Stage 1: MSV filter
-            let usc: f32;
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-            {
-                if crate::simd::sse::available() {
-                    #[cfg(feature = "tracehash")]
-                    let msv_result =
-                        unsafe { crate::simd::msv_filter::p7_msv_filter(&sq.dsq, l, om) };
-                    #[cfg(not(feature = "tracehash"))]
-                    let msv_result = unsafe {
-                        crate::simd::msv_filter::p7_msv_filter_with_scratch_rust_helper(
-                            &sq.dsq,
-                            l,
-                            om,
-                            &mut self.msv_dp,
-                        )
-                    };
-                    usc = match msv_result {
-                        MsvResult::Ok(sc) => sc,
-                        MsvResult::Overflow => f32::INFINITY,
-                    };
-                } else {
+            let (filter_p, bias_score) = if let Some(scores) = prefiltered {
+                scores
+            } else {
+                // Stage 1: MSV filter
+                let usc: f32;
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                {
+                    if crate::simd::sse::available() {
+                        #[cfg(feature = "tracehash")]
+                        let msv_result =
+                            unsafe { crate::simd::msv_filter::p7_msv_filter(&sq.dsq, l, om) };
+                        #[cfg(not(feature = "tracehash"))]
+                        let msv_result = unsafe {
+                            crate::simd::msv_filter::p7_msv_filter_with_scratch_rust_helper(
+                                &sq.dsq,
+                                l,
+                                om,
+                                &mut self.msv_dp,
+                            )
+                        };
+                        usc = match msv_result {
+                            MsvResult::Ok(sc) => sc,
+                            MsvResult::Overflow => f32::INFINITY,
+                        };
+                    } else {
+                        let mut gx = Gmx::new(gm.m, l);
+                        usc = crate::dp::generic_msv::g_msv_unchecked(&sq.dsq, l, gm, &mut gx, 2.0);
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                {
                     let mut gx = Gmx::new(gm.m, l);
                     usc = crate::dp::generic_msv::g_msv_unchecked(&sq.dsq, l, gm, &mut gx, 2.0);
                 }
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                let mut gx = Gmx::new(gm.m, l);
-                usc = crate::dp::generic_msv::g_msv_unchecked(&sq.dsq, l, gm, &mut gx, 2.0);
-            }
-            if usc != f32::INFINITY {
-                let msv_pval = msv_pvalue(usc, null_sc, &self.evparam);
-                if msv_pval > self.f1 {
+                let mut filter_p = msv_pvalue(usc, null_sc, &self.evparam);
+                if filter_p > self.f1 {
                     #[cfg(feature = "tracehash")]
                     trace_pipeline_decision(
                         "pipeline_msv_decision",
@@ -933,62 +982,68 @@ impl Pipeline {
                         gm.m,
                         usc,
                         null_sc,
-                        msv_pval,
+                        filter_p,
                         true,
                         false,
                     );
                     return Ok(false);
                 }
-                filter_p = msv_pval;
-            }
-            #[cfg(feature = "tracehash")]
-            trace_pipeline_decision(
-                "pipeline_msv_decision",
-                &sq.dsq,
-                l,
-                gm.m,
-                usc,
-                null_sc,
-                filter_p,
-                true,
-                true,
-            );
-            self.n_past_msv += 1;
+                #[cfg(feature = "tracehash")]
+                trace_pipeline_decision(
+                    "pipeline_msv_decision",
+                    &sq.dsq,
+                    l,
+                    gm.m,
+                    usc,
+                    null_sc,
+                    filter_p,
+                    true,
+                    true,
+                );
 
-            // Stage 1b: Bias composition filter
-            if self.do_biasfilter {
-                filtersc = bg.filter_score(&sq.dsq, l);
-                let bias_pval = msv_pvalue(usc, filtersc, &self.evparam);
-                if bias_pval > self.f1 {
-                    #[cfg(feature = "tracehash")]
-                    trace_pipeline_decision(
-                        "pipeline_bias_decision",
-                        &sq.dsq,
-                        l,
-                        gm.m,
-                        usc,
-                        filtersc,
-                        bias_pval,
-                        true,
-                        false,
-                    );
-                    return Ok(false);
+                // Stage 1b: Bias composition filter
+                if self.do_biasfilter {
+                    filtersc = bg.filter_score(&sq.dsq, l);
+                    let bias_pval = msv_pvalue(usc, filtersc, &self.evparam);
+                    if bias_pval > self.f1 {
+                        #[cfg(feature = "tracehash")]
+                        trace_pipeline_decision(
+                            "pipeline_bias_decision",
+                            &sq.dsq,
+                            l,
+                            gm.m,
+                            usc,
+                            filtersc,
+                            bias_pval,
+                            true,
+                            false,
+                        );
+                        self.n_past_msv += 1;
+                        return Ok(false);
+                    }
+                    filter_p = bias_pval;
                 }
-                filter_p = bias_pval;
-            }
-            #[cfg(feature = "tracehash")]
-            trace_pipeline_decision(
-                "pipeline_bias_decision",
-                &sq.dsq,
-                l,
-                gm.m,
-                usc,
-                filtersc,
-                filter_p,
-                self.do_biasfilter,
-                true,
-            );
+                #[cfg(feature = "tracehash")]
+                trace_pipeline_decision(
+                    "pipeline_bias_decision",
+                    &sq.dsq,
+                    l,
+                    gm.m,
+                    usc,
+                    filtersc,
+                    filter_p,
+                    self.do_biasfilter,
+                    true,
+                );
+                (filter_p, filtersc)
+            };
+            filtersc = bias_score;
+            self.n_past_msv += 1;
             self.n_past_bias += 1;
+
+            if defer_cutoffs {
+                self.new_model_thresholds(&hmm.cutoff)?;
+            }
 
             // Stage 2: Viterbi filter (uses filtersc as baseline, matching C)
             #[cfg(feature = "tracehash")]
@@ -1006,7 +1061,9 @@ impl Pipeline {
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 {
                     if crate::simd::sse::available() {
-                        let vit_result = unsafe { p7_viterbi_filter(&sq.dsq, l, om) };
+                        let vit_result = unsafe {
+                            p7_viterbi_filter_with_scratch(&sq.dsq, l, om, &mut self.vit_dp)
+                        };
                         vit_sc = match vit_result {
                             VitResult::Ok(sc) => sc,
                             VitResult::Overflow => f32::INFINITY,
@@ -1029,27 +1086,25 @@ impl Pipeline {
                     vit_sc_for_trace = vit_sc;
                 }
 
-                if vit_sc != f32::INFINITY {
-                    let vit_pval = viterbi_pvalue(vit_sc, filtersc, &self.evparam);
+                let vit_pval = viterbi_pvalue(vit_sc, filtersc, &self.evparam);
+                #[cfg(feature = "tracehash")]
+                {
+                    vit_p_for_trace = vit_pval;
+                }
+                if vit_pval > self.f2 {
                     #[cfg(feature = "tracehash")]
-                    {
-                        vit_p_for_trace = vit_pval;
-                    }
-                    if vit_pval > self.f2 {
-                        #[cfg(feature = "tracehash")]
-                        trace_pipeline_decision(
-                            "pipeline_vit_decision",
-                            &sq.dsq,
-                            l,
-                            gm.m,
-                            vit_sc_for_trace,
-                            filtersc,
-                            vit_p_for_trace,
-                            vit_ran,
-                            false,
-                        );
-                        return Ok(false);
-                    }
+                    trace_pipeline_decision(
+                        "pipeline_vit_decision",
+                        &sq.dsq,
+                        l,
+                        gm.m,
+                        vit_sc_for_trace,
+                        filtersc,
+                        vit_p_for_trace,
+                        vit_ran,
+                        false,
+                    );
+                    return Ok(false);
                 }
             }
             #[cfg(feature = "tracehash")]
@@ -1066,6 +1121,9 @@ impl Pipeline {
             );
             self.n_past_vit += 1;
         } else {
+            if defer_cutoffs {
+                self.new_model_thresholds(&hmm.cutoff)?;
+            }
             self.n_past_msv += 1;
             self.n_past_bias += 1;
             self.n_past_vit += 1;
@@ -1099,7 +1157,14 @@ impl Pipeline {
             if crate::simd::sse::available() {
                 self.fwd_pmx.resize_parser(l)?;
                 fwd_sc = unsafe {
-                    crate::simd::fwd_filter::forward_parser_pmx(&sq.dsq, l, om, &mut self.fwd_pmx)
+                    crate::simd::fwd_filter::forward_parser_pmx_offset_with_scratch(
+                        &sq.dsq,
+                        0,
+                        l,
+                        om,
+                        &mut self.fwd_pmx,
+                        &mut self.fwd_dp,
+                    )
                 };
                 fwd_pmx_for_domains = Some(&self.fwd_pmx);
             } else {
@@ -1114,7 +1179,8 @@ impl Pipeline {
         }
 
         let fwd_pval = forward_pvalue(fwd_sc, filtersc, &self.evparam);
-        if !self.do_max && fwd_pval > self.f3 {
+        let forward_threshold = if self.do_max { 1.0 } else { self.f3 };
+        if fwd_pval > forward_threshold {
             return Ok(false);
         }
         self.n_past_fwd += 1;
@@ -1135,6 +1201,7 @@ impl Pipeline {
                 bg,
                 null_sc,
                 self.seed,
+                fm_rng,
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 &mut self.domain_scratch,
                 self.do_alignment,
@@ -1417,14 +1484,25 @@ pub(crate) fn check_model_inputs(
     bg: &Bg,
     hmm: &crate::hmm::Hmm,
 ) -> HmmerResult<()> {
-    use crate::errors::HmmerError;
     let abc = crate::alphabet::Alphabet::new(hmm.abc_type)?;
+    check_model_inputs_with_alphabet(gm, om, bg, hmm, &abc)
+}
+
+pub(crate) fn check_model_inputs_with_alphabet(
+    gm: &Profile,
+    om: &OProfile,
+    bg: &Bg,
+    hmm: &crate::hmm::Hmm,
+    abc: &crate::alphabet::Alphabet,
+) -> HmmerResult<()> {
+    use crate::errors::HmmerError;
     if gm.m == 0 || gm.m > i32::MAX as usize || om.m != gm.m || hmm.m != gm.m {
         return Err(HmmerError::InvalidArg(
             "profile, optimized profile and model must have the same nonzero length".into(),
         ));
     }
-    if gm.abc_kp != abc.kp
+    if hmm.abc_type != abc.abc_type
+        || gm.abc_kp != abc.kp
         || gm.abc_k != abc.k
         || om.abc_kp != abc.kp
         || om.abc_k != abc.k

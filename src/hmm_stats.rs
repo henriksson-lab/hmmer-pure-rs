@@ -10,6 +10,7 @@ use crate::errors::HmmerResult;
 use crate::hmm::{Hmm, DM, II, IM, MI, MM};
 use crate::profile;
 use crate::util::cmath::{c_log_f64, ESL_CONST_LOG2, ESL_CONST_LOG2R};
+use crate::util::vectorops::{f_rel_entropy_c, f_sum};
 
 /// One row of `hmmstat`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,16 +37,30 @@ pub struct HmmStats {
 ///
 /// C: the per-model body of hmmstat.c `main`.
 pub fn hmm_stats(hmm: &Hmm) -> HmmerResult<HmmStats> {
+    let (stats, _) = calculate_stats(hmm, false)?;
+    Ok(stats)
+}
+
+/// Keep the C positional statistic in double precision for report formatting.
+#[cfg(feature = "cli")]
+pub(crate) fn hmm_stats_for_cli(hmm: &Hmm) -> HmmerResult<(HmmStats, f64)> {
+    calculate_stats(hmm, true)
+}
+
+fn calculate_stats(hmm: &Hmm, c_report: bool) -> HmmerResult<(HmmStats, f64)> {
     let bg = background(hmm)?;
-    Ok(HmmStats {
+    let occupancy = profile::hmm_calculate_occupancy(hmm);
+    let position_relative_entropy = mean_position_relative_entropy(hmm, &bg, &occupancy, c_report);
+    let stats = HmmStats {
         nseq: hmm.nseq,
         eff_nseq: hmm.eff_nseq,
         m: hmm.m,
         relative_entropy: crate::model_build::mean_match_relative_entropy(hmm, &bg),
         information: mean_match_info(hmm, &bg),
-        position_relative_entropy: mean_position_relative_entropy(hmm, &bg),
-        composition_kl: composition_kld(hmm, &bg),
-    })
+        position_relative_entropy: position_relative_entropy as f32,
+        composition_kl: composition_kld(hmm, &bg, &occupancy),
+    };
+    Ok((stats, position_relative_entropy))
 }
 
 /// The default background of `hmm`'s alphabet, after checking the model's
@@ -126,52 +141,62 @@ pub fn logo_data(hmm: &Hmm, height: LogoHeight) -> HmmerResult<LogoData> {
 
 /// Mean information content per match emission.
 fn mean_match_info(h: &crate::Hmm, bg: &Bg) -> f32 {
-    let k = h.abc_k;
-    let mut sum = 0.0_f32;
-    for node in 1..=h.m {
-        let mut node_entropy = 0.0_f32;
-        for x in 0..k {
-            let p = h.mat[node][x];
+    fn entropy(probabilities: &[f32]) -> f32 {
+        let mut value = 0.0_f32;
+        for &p in probabilities {
             if p > 0.0 {
-                node_entropy -= p * c_log_f64(p as f64) as f32 * (ESL_CONST_LOG2R as f32);
+                value -= p * c_log_f64(p as f64) as f32 * (ESL_CONST_LOG2R as f32);
             }
         }
-        let mut bg_entropy = 0.0_f32;
-        for x in 0..k {
-            if bg.f[x] > 0.0 {
-                bg_entropy -= bg.f[x] * c_log_f64(bg.f[x] as f64) as f32 * (ESL_CONST_LOG2R as f32);
-            }
-        }
-        sum += bg_entropy - node_entropy;
+        value
+    }
+
+    let bg_entropy = entropy(&bg.f[..h.abc_k]);
+    let mut sum = 0.0_f32;
+    for row in &h.mat[1..=h.m] {
+        sum += bg_entropy - entropy(&row[..h.abc_k]);
     }
     sum / h.m as f32
 }
 
 /// Mean position-wise relative entropy.
-fn mean_position_relative_entropy(h: &crate::Hmm, bg: &Bg) -> f32 {
-    let mocc = profile::hmm_calculate_occupancy(h);
-    let occ_sum: f32 = mocc[1..=h.m].iter().sum();
-    if occ_sum <= 0.0 {
+fn mean_position_relative_entropy(h: &crate::Hmm, bg: &Bg, mocc: &[f32], c_report: bool) -> f64 {
+    let occ_sum = f_sum(&mocc[1..=h.m]);
+    if !c_report && occ_sum <= 0.0 {
         return 0.0;
     }
 
     let mut mre = 0.0_f64;
     for (node, &occ) in mocc.iter().enumerate().take(h.m + 1).skip(1) {
-        mre += (occ as f64) * f_rel_entropy_c(&h.mat[node][..h.abc_k], &bg.f[..h.abc_k]) as f64;
+        let relative_entropy = f_rel_entropy_c(&h.mat[node][..h.abc_k], &bg.f[..h.abc_k]);
+        mre += if c_report {
+            (occ * relative_entropy) as f64
+        } else {
+            occ as f64 * relative_entropy as f64
+        };
     }
-    mre /= fsum_c(&mocc[1..=h.m]) as f64;
+    mre /= occ_sum as f64;
 
-    if h.m < 2 {
-        return mre as f32;
-    }
-
-    let trans_occ_sum = fsum_c(&mocc[2..=h.m]);
-    if trans_occ_sum <= 0.0 {
-        return mre as f32;
+    let trans_occ_sum = f_sum(&mocc[2..=h.m]);
+    if !c_report && trans_occ_sum <= 0.0 {
+        return mre;
     }
 
     let mut tre = 0.0_f64;
     for node in 2..=h.m {
+        if c_report {
+            // C multiplies the occupancy by MM or MI in float, then uses
+            // an unguarded double log of each float ratio. Zero transitions
+            // can therefore make the reported statistic nonfinite.
+            let prev = mocc[node - 1];
+            let transitions = &h.t[node - 1];
+            let log_ratio = |t: usize| c_log_f64((transitions[t] / bg.p1) as f64);
+            let xm = (prev * transitions[MM]) as f64 * log_ratio(MM);
+            let xi = (prev * transitions[MI]) as f64 * (log_ratio(MM) + log_ratio(IM));
+            let xd = (1.0 - prev as f64) * transitions[DM] as f64 * log_ratio(DM);
+            tre += (xm + xi + xd) / ESL_CONST_LOG2;
+            continue;
+        }
         let prev_occ = mocc[node - 1] as f64;
         let p1 = bg.p1 as f64;
         let mm = h.t[node - 1][MM] as f64;
@@ -186,12 +211,11 @@ fn mean_position_relative_entropy(h: &crate::Hmm, bg: &Bg) -> f32 {
     }
     tre /= trans_occ_sum as f64;
 
-    (mre + tre) as f32
+    mre + tre
 }
 
 /// KL divergence between model composition and background.
-fn composition_kld(h: &crate::Hmm, bg: &Bg) -> f32 {
-    let mocc = profile::hmm_calculate_occupancy(h);
+fn composition_kld(h: &crate::Hmm, bg: &Bg, mocc: &[f32]) -> f32 {
     let mut avg = vec![0.0_f32; h.abc_k];
     for (node, &occ) in mocc.iter().enumerate().take(h.m + 1).skip(1) {
         for (x, value) in avg.iter_mut().enumerate().take(h.abc_k) {
@@ -208,31 +232,6 @@ fn composition_kld(h: &crate::Hmm, bg: &Bg) -> f32 {
     }
 
     rel_entropy(&avg, &bg.f[..h.abc_k]) as f32
-}
-
-fn fsum_c(values: &[f32]) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut c = 0.0_f32;
-    for &value in values {
-        let y = value - c;
-        let t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    sum
-}
-
-fn f_rel_entropy_c(p: &[f32], q: &[f32]) -> f32 {
-    let mut kl = 0.0_f32;
-    for (&px, &qx) in p.iter().zip(q.iter()) {
-        if px > 0.0 {
-            if qx == 0.0 {
-                return f32::INFINITY;
-            }
-            kl = (kl as f64 + (px as f64) * (c_log_f64((px / qx) as f64) / ESL_CONST_LOG2)) as f32;
-        }
-    }
-    kl
 }
 
 fn rel_entropy(p: &[f32], q: &[f32]) -> f64 {
@@ -362,9 +361,10 @@ mod tests {
         let h = two_node_hmm();
 
         let match_re = mean_match_relative_entropy(&h, &bg);
-        let pos_re = mean_position_relative_entropy(&h, &bg);
+        let pos_re =
+            mean_position_relative_entropy(&h, &bg, &profile::hmm_calculate_occupancy(&h), false);
 
-        assert!((pos_re - match_re).abs() > 0.001);
+        assert!((pos_re - match_re as f64).abs() > 0.001);
     }
 
     #[test]
@@ -373,7 +373,7 @@ mod tests {
         let bg = Bg::new(&abc);
         let h = two_node_hmm();
 
-        let kld = composition_kld(&h, &bg);
+        let kld = composition_kld(&h, &bg, &profile::hmm_calculate_occupancy(&h));
 
         assert!(kld > 0.0);
     }

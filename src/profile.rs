@@ -228,7 +228,7 @@ impl Profile {
             ));
         }
         let mut profile = Self::try_new(hmm.m, &abc)?;
-        profile_config(hmm, bg, &mut profile, length, mode.into())?;
+        profile_config_with_alphabet(hmm, bg, &mut profile, &abc, length, mode.into())?;
         Ok(profile)
     }
 
@@ -438,7 +438,7 @@ pub fn hmm_average_match_composition(hmm: &Hmm) -> Vec<f32> {
         }
     }
 
-    let sum: f32 = avg.iter().sum();
+    let sum = crate::util::vectorops::f_sum(&avg);
     if sum > 0.0 {
         for p in &mut avg {
             *p /= sum;
@@ -498,7 +498,8 @@ fn check_config_shapes(
             "target length must be nonnegative".into(),
         ));
     }
-    if hmm.abc_k != abc.k
+    if hmm.abc_type != abc.abc_type
+        || hmm.abc_k != abc.k
         || bg.k != abc.k
         || bg.abc_type != abc.abc_type
         || bg.f.len() < abc.k
@@ -554,7 +555,18 @@ fn check_config_shapes(
 /// ([`Profile::from_hmm`] checks them).
 pub fn profile_config(hmm: &Hmm, bg: &Bg, gm: &mut Profile, l: i32, mode: i32) -> HmmerResult<()> {
     let abc = Alphabet::new(hmm.abc_type)?;
-    check_config_shapes(hmm, bg, gm, &abc, l)?;
+    profile_config_with_alphabet(hmm, bg, gm, &abc, l, mode)
+}
+
+pub(crate) fn profile_config_with_alphabet(
+    hmm: &Hmm,
+    bg: &Bg,
+    gm: &mut Profile,
+    abc: &Alphabet,
+    l: i32,
+    mode: i32,
+) -> HmmerResult<()> {
+    check_config_shapes(hmm, bg, gm, abc, l)?;
 
     gm.m = hmm.m;
     gm.max_length = hmm.max_length;
@@ -646,7 +658,7 @@ pub fn profile_config(hmm: &Hmm, bg: &Bg, gm: &mut Profile, l: i32, mode: i32) -
             // Match C: log((double)mat[k][x] / bg->f[x]) — double precision division + log
             sc[x] = c_log_to_f32((hmm.mat[k][x] as f64) / (bg.f[x] as f64));
         }
-        f_expect_sc_vec(&abc, &mut sc, &bg.f);
+        f_expect_sc_vec(abc, &mut sc, &bg.f);
 
         for x in 0..abc.kp {
             gm.rsc[x][k * P7P_NR + P7P_MSC] = sc[x];

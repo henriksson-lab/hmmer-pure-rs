@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::alphabet::AlphabetType;
 use crate::errors::{HmmerError, HmmerResult};
-use crate::hmm::Hmm;
+use crate::hmm::{Hmm, COMPO_UNSET};
 use crate::hmmfile_binary;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::oprofile::AlignedF32x4;
@@ -101,6 +101,15 @@ fn read_nonnegative_len<R: Read>(r: &mut R, field: &str) -> HmmerResult<usize> {
 }
 
 fn read_len_prefixed_cstr<R: Read>(r: &mut R, len: usize, field: &str) -> HmmerResult<String> {
+    read_len_prefixed_cstr_reusing(r, len, field, Vec::new())
+}
+
+fn read_len_prefixed_cstr_reusing<R: Read>(
+    r: &mut R,
+    len: usize,
+    field: &str,
+    mut bytes: Vec<u8>,
+) -> HmmerResult<String> {
     if len == 0 {
         return Ok(String::new());
     }
@@ -109,18 +118,20 @@ fn read_len_prefixed_cstr<R: Read>(r: &mut R, len: usize, field: &str) -> HmmerR
             "{field} length overflows usize"
         )));
     };
-    let bytes = read_bytes(r, stored_len)?;
-    if bytes.last() != Some(&0) {
+    bytes.resize(stored_len, 0);
+    r.read_exact(&mut bytes).map_err(HmmerError::Io)?;
+    if bytes.pop() != Some(0) {
         return Err(HmmerError::Format(format!(
             "{field} is missing trailing NUL terminator"
         )));
     }
-    if bytes[..len].contains(&0) {
+    if bytes.contains(&0) {
         return Err(HmmerError::Format(format!(
             "{field} contains embedded NUL byte"
         )));
     }
-    Ok(String::from_utf8_lossy(&bytes[..len]).to_string())
+    Ok(String::from_utf8(bytes)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned()))
 }
 
 fn require_nonempty_required_string(value: String, field: &str) -> HmmerResult<String> {
@@ -305,16 +316,24 @@ pub fn write_h3f_record<W: Write>(
     for offset in offsets {
         w.write_all(&offset.to_ne_bytes()).map_err(HmmerError::Io)?;
     }
-    // C writes p7_MAXABET(=20) compo floats (impl_sse/io.c:118). For nucleic
-    // (K=4) models the unused tail entries are 0.0 in C's array, whereas our
-    // `om.compo` keeps COMPO_UNSET (-1.0) there. Emit the real composition for
-    // [0..K) and 0.0 for the tail so the .h3f matches C byte-for-byte. Amino
-    // (K=20) uses every entry, so this is a no-op for amino models.
-    for (i, value) in om.compo.iter().enumerate() {
-        let out = if i < om.abc_k { *value } else { 0.0 };
-        write_f32_ne(w, out)?;
+    // C writes all p7_MAXABET slots, zeroing the unused nucleotide tail.
+    let composition = filter_composition(&om.compo, om.abc_k);
+    for i in 0..P7_MAXABET {
+        write_f32_ne(w, composition.get(i).copied().unwrap_or(0.0))?;
     }
     write_u32_ne(w, V3F_FMAGIC)
+}
+
+/// HMMER leaves the bias-model emissions at zero if COMPO is absent.
+/// Older Rust pressed files stored the in-memory sentinel in these slots.
+pub(crate) fn filter_composition(composition: &[f32; P7_MAXABET], k: usize) -> &[f32] {
+    const ZERO: [f32; P7_MAXABET] = [0.0; P7_MAXABET];
+    let composition = &composition[..k.min(P7_MAXABET)];
+    if composition.iter().all(|&value| value == COMPO_UNSET) {
+        &ZERO[..composition.len()]
+    } else {
+        composition
+    }
 }
 
 /// Write one C HMMER3/f `.h3p` optimized-profile remainder record.
@@ -428,6 +447,14 @@ fn alphabet_dimensions(abc_type: i32, sidecar: &str) -> HmmerResult<(usize, usiz
 /// records, invalid headers, or malformed payloads return errors. On
 /// success the reader is positioned immediately after the record.
 pub fn read_h3f_record<R: Read>(r: &mut R) -> HmmerResult<Option<MsvFilterData>> {
+    read_h3f_record_reusing(r, None)
+}
+
+/// Read a new filter record, taking reusable buffers from a previous one.
+pub(crate) fn read_h3f_record_reusing<R: Read>(
+    r: &mut R,
+    previous: Option<&mut MsvFilterData>,
+) -> HmmerResult<Option<MsvFilterData>> {
     let Some(magic) = read_record_magic_ne(r)? else {
         return Ok(None);
     };
@@ -439,8 +466,16 @@ pub fn read_h3f_record<R: Read>(r: &mut R) -> HmmerResult<Option<MsvFilterData>>
     let abc_type = read_i32_ne(r)?;
     let m = validate_pressed_record_header(m, abc_type, ".h3f")?;
     let name_len = read_nonnegative_len(r, ".h3f name length")?;
+    let (name_bytes, mut msv_scores) = previous
+        .map(|record| {
+            (
+                std::mem::take(&mut record.name).into_bytes(),
+                std::mem::take(&mut record.msv_scores),
+            )
+        })
+        .unwrap_or_default();
     let name = require_nonempty_required_string(
-        read_len_prefixed_cstr(r, name_len, ".h3f name")?,
+        read_len_prefixed_cstr_reusing(r, name_len, ".h3f name", name_bytes)?,
         ".h3f name",
     )?;
     let max_length = read_i32_ne(r)?;
@@ -462,7 +497,13 @@ pub fn read_h3f_record<R: Read>(r: &mut R) -> HmmerResult<Option<MsvFilterData>>
         ".h3f MSV vector block",
     )?;
     let msv_bytes = pressed_vector_bytes(&[k, q_total, 16], ".h3f MSV vector block")?; // sbv + rbv
-    let msv_scores = read_bytes(r, msv_bytes)?;
+                                                                                       // Drop an unusually large buffer when this slot returns to ordinary
+                                                                                       // profiles, so a series of outliers cannot fill the whole batch.
+    if msv_scores.capacity() > 256 * 1024 && msv_scores.capacity() > msv_bytes.saturating_mul(2) {
+        msv_scores = Vec::new();
+    }
+    msv_scores.resize(msv_bytes, 0);
+    r.read_exact(&mut msv_scores).map_err(HmmerError::Io)?;
 
     let mut evparam = [0.0f32; 6];
     for i in 0..6 {
@@ -633,6 +674,63 @@ where
     M: Read + Seek,
 {
     let mut profiles = Vec::new();
+    visit_pressed_records(h3f, h3p, h3m, |_, profile| {
+        profiles.push(profile);
+        Ok(())
+    })?;
+    Ok(profiles)
+}
+
+pub(crate) fn read_pressed_pairs_from<F, P, M>(
+    h3f: &mut F,
+    h3p: &mut P,
+    h3m: &mut M,
+) -> HmmerResult<(Vec<Hmm>, Vec<OProfile>)>
+where
+    F: Read + Seek,
+    P: Read + Seek,
+    M: Read + Seek,
+{
+    let mut hmms = Vec::<Hmm>::new();
+    let mut profiles = Vec::new();
+    visit_pressed_records(h3f, h3p, h3m, |hmm, profile| {
+        if let Some(first) = hmms.first() {
+            if hmm.abc_type != first.abc_type {
+                return Err(HmmerError::Format(format!(
+                    "Binary HMM file contains mixed alphabets: first record is {:?}, record {} is {:?}",
+                    first.abc_type,
+                    hmms.len() + 1,
+                    hmm.abc_type
+                )));
+            }
+        }
+        hmms.push(hmm);
+        profiles.push(profile);
+        Ok(())
+    })?;
+    if hmmfile_binary::read_binary_hmm(h3m)?.is_some() {
+        return Err(HmmerError::Format(format!(
+            ".h3f/.h3p contain {} records but .h3m contains additional records",
+            hmms.len()
+        )));
+    }
+    validate_pressed_oprofiles_match_hmms(&hmms, &profiles)?;
+    Ok((hmms, profiles))
+}
+
+/// Validate each associated stream record while visiting both the model and
+/// profile. Callers retaining only profiles avoid allocating model storage.
+fn visit_pressed_records<F, P, M>(
+    h3f: &mut F,
+    h3p: &mut P,
+    h3m: &mut M,
+    mut visit: impl FnMut(Hmm, OProfile) -> HmmerResult<()>,
+) -> HmmerResult<()>
+where
+    F: Read + Seek,
+    P: Read + Seek,
+    M: Read + Seek,
+{
     let mut max_h3p_position = 0_u64;
     loop {
         let current_foffset = h3f.stream_position().map_err(HmmerError::Io)? as i64;
@@ -687,7 +785,7 @@ where
                 };
                 max_h3p_position =
                     max_h3p_position.max(h3p.stream_position().map_err(HmmerError::Io)?);
-                profiles.push(oprofile_from_pressed_records(&msv, &profile)?);
+                visit(hmm, oprofile_from_pressed_records(&msv, &profile)?)?;
             }
             None => break,
         }
@@ -700,7 +798,7 @@ where
         )));
     }
 
-    Ok(profiles)
+    Ok(())
 }
 
 /// Validate that hydrated pressed optimized profiles line up with `.h3m`
@@ -1086,7 +1184,7 @@ fn skip_exact<R: Read>(r: &mut R, len: usize) -> HmmerResult<()> {
     r.read_exact(&mut buf).map_err(HmmerError::Io)
 }
 
-fn pressed_sidecar_paths(hmm_path: &Path) -> [PathBuf; 4] {
+pub(crate) fn pressed_sidecar_paths(hmm_path: &Path) -> [PathBuf; 4] {
     let sidecar_path = |suffix: &str| {
         let mut path = hmm_path.as_os_str().to_os_string();
         path.push(suffix);
@@ -1286,6 +1384,15 @@ pub fn oprofile_from_pressed_records(
     msv: &MsvFilterData,
     profile: &ProfileData,
 ) -> HmmerResult<OProfile> {
+    oprofile_from_pressed_records_reusing_msv(msv, profile, None)
+}
+
+/// Complete a profile that already decoded its MSV stripes from this record.
+pub(crate) fn oprofile_from_pressed_records_reusing_msv(
+    msv: &MsvFilterData,
+    profile: &ProfileData,
+    staged_msv: Option<OProfile>,
+) -> HmmerResult<OProfile> {
     if (msv.name.as_str(), msv.m, msv.abc_type)
         != (profile.name.as_str(), profile.m, profile.abc_type)
     {
@@ -1295,21 +1402,14 @@ pub fn oprofile_from_pressed_records(
         )));
     }
 
-    let (abc_k, abc_kp) = alphabet_dimensions(msv.abc_type, "pressed profile")?;
-    let q16 = nqb(msv.m);
-    let q16x = q16 + P7O_EXTRA_SB;
+    let msv_profile = match staged_msv {
+        Some(profile) => profile,
+        None => msv_oprofile(msv)?,
+    };
+    let abc_kp = msv_profile.abc_kp;
     let q8 = nqw(msv.m);
     let q4 = nqf(msv.m);
 
-    let q16_total = checked_add_usize(q16x, q16, "pressed .h3f vector block")?;
-    let expected_msv = pressed_vector_bytes(&[abc_kp, q16_total, 16], "pressed .h3f vector block")?;
-    if msv.msv_scores.len() != expected_msv {
-        return Err(HmmerError::Format(format!(
-            "Pressed .h3f vector block has {} bytes, expected {}",
-            msv.msv_scores.len(),
-            expected_msv
-        )));
-    }
     let expected_vit = checked_add_usize(
         pressed_vector_bytes(&[8, q8, 16], "pressed .h3p Viterbi block")?,
         pressed_vector_bytes(&[abc_kp, q8, 16], "pressed .h3p Viterbi block")?,
@@ -1333,22 +1433,6 @@ pub fn oprofile_from_pressed_records(
             profile.forward_data.len(),
             expected_fwd
         )));
-    }
-
-    let mut offset = 0;
-    let mut sbv = vec![vec![[0u8; 16]; q16x]; abc_kp];
-    for rows in &mut sbv {
-        for vector in rows {
-            vector.copy_from_slice(&msv.msv_scores[offset..offset + 16]);
-            offset += 16;
-        }
-    }
-    let mut rbv = vec![vec![[0u8; 16]; q16]; abc_kp];
-    for rows in &mut rbv {
-        for vector in rows {
-            vector.copy_from_slice(&msv.msv_scores[offset..offset + 16]);
-            offset += 16;
-        }
     }
 
     let mut offset = 0;
@@ -1384,14 +1468,6 @@ pub fn oprofile_from_pressed_records(
     let tfv_a: Vec<AlignedF32x4> = tfv.iter().copied().map(AlignedF32x4::from_array).collect();
 
     Ok(OProfile {
-        rbv,
-        sbv,
-        tbm_b: msv.tbm_b,
-        tec_b: msv.tec_b,
-        tjb_b: msv.tjb_b,
-        scale_b: msv.scale_b,
-        base_b: msv.base_b,
-        bias_b: msv.bias_b,
         rwv,
         twv,
         xw: profile.xw,
@@ -1406,15 +1482,85 @@ pub fn oprofile_from_pressed_records(
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         tfv_a,
         xf: profile.xf,
-        m: msv.m,
         l: profile.l,
-        max_length: msv.max_length,
         nj: profile.nj,
         mode: profile.mode,
-        evparam: msv.evparam,
         cutoff: profile.cutoff,
+        ..msv_profile
+    })
+}
+
+/// Hydrate only the tables used by MSV. Load the complete profile before
+/// running any of the later pipeline stages.
+pub(crate) fn msv_oprofile(msv: &MsvFilterData) -> HmmerResult<OProfile> {
+    msv_oprofile_reusing(msv, None)
+}
+
+/// Reuse a previous MSV-only profile's stripe buffers.
+pub(crate) fn msv_oprofile_reusing(
+    msv: &MsvFilterData,
+    previous: Option<OProfile>,
+) -> HmmerResult<OProfile> {
+    let (abc_k, abc_kp) = alphabet_dimensions(msv.abc_type, "pressed profile")?;
+    let q16 = nqb(msv.m);
+    let q16x = q16 + P7O_EXTRA_SB;
+    let q16_total = checked_add_usize(q16x, q16, "pressed .h3f vector block")?;
+    let expected_msv = pressed_vector_bytes(&[abc_kp, q16_total, 16], "pressed .h3f vector block")?;
+    if msv.msv_scores.len() != expected_msv {
+        return Err(HmmerError::Format(format!(
+            "Pressed .h3f vector block has {} bytes, expected {}",
+            msv.msv_scores.len(),
+            expected_msv
+        )));
+    }
+    let (mut sbv, mut rbv, mut name) = previous
+        .map(|profile| (profile.sbv, profile.rbv, profile.name))
+        .unwrap_or_default();
+    sbv.resize_with(abc_kp, Vec::new);
+    rbv.resize_with(abc_kp, Vec::new);
+    let (vectors, _) = msv.msv_scores.as_chunks::<16>();
+    let mut vectors = vectors.iter();
+    for (rows, width) in [(&mut sbv, q16x), (&mut rbv, q16)] {
+        for row in rows {
+            row.resize(width, [0; 16]);
+            for (vector, bytes) in row.iter_mut().zip(vectors.by_ref()) {
+                *vector = *bytes;
+            }
+        }
+    }
+    name.clone_from(&msv.name);
+    Ok(OProfile {
+        rbv,
+        sbv,
+        tbm_b: msv.tbm_b,
+        tec_b: msv.tec_b,
+        tjb_b: msv.tjb_b,
+        scale_b: msv.scale_b,
+        base_b: msv.base_b,
+        bias_b: msv.bias_b,
+        rwv: Vec::new(),
+        twv: Vec::new(),
+        xw: Default::default(),
+        scale_w: 0.0,
+        base_w: 0,
+        ddbound_w: 0,
+        ncj_roundoff: 0.0,
+        rfv: Vec::new(),
+        tfv: Vec::new(),
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        rfv_a: Vec::new(),
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        tfv_a: Vec::new(),
+        xf: Default::default(),
+        m: msv.m,
+        l: 0,
+        max_length: msv.max_length,
+        nj: 0.0,
+        mode: 0,
+        evparam: msv.evparam,
+        cutoff: [0.0; 6],
         compo: msv.compo,
-        name: msv.name.clone(),
+        name,
         abc_k,
         abc_kp,
     })
@@ -2123,6 +2269,50 @@ mod tests {
 
         assert_eq!(msv.offsets, [11, 22, 33]);
         assert_oprofile_exact(&actual, &expected);
+    }
+
+    #[test]
+    fn msv_profile_reuses_buffers_across_record_shapes() {
+        let mut previous = None;
+        for hmm in [fn3_hmm(), made1_hmm(), fn3_hmm()] {
+            let mut bytes = Vec::new();
+            let expected = oprofile_for_press(&hmm);
+            write_h3f_record(&mut bytes, &hmm, &expected, [0; 3]).unwrap();
+            let msv = read_h3f_record(&mut Cursor::new(bytes)).unwrap().unwrap();
+            let profile = msv_oprofile_reusing(&msv, previous).unwrap();
+            assert_oprofile_exact(&profile, &msv_oprofile(&msv).unwrap());
+            assert_eq!(profile.rbv, expected.rbv);
+            assert_eq!(profile.sbv, expected.sbv);
+            previous = Some(profile);
+        }
+    }
+
+    #[test]
+    fn h3f_reader_reuses_record_buffers() {
+        let mut larger = fn3_hmm();
+        larger.name = "larger-model".to_string();
+        let smaller = made1_hmm();
+        let write_filter = |hmm: &Hmm| {
+            let mut bytes = Vec::new();
+            let profile = oprofile_for_press(hmm);
+            write_h3f_record(&mut bytes, hmm, &profile, [0; 3]).unwrap();
+            Cursor::new(bytes)
+        };
+        let mut previous = read_h3f_record(&mut write_filter(&larger))
+            .unwrap()
+            .unwrap();
+        let expected = read_h3f_record(&mut write_filter(&smaller))
+            .unwrap()
+            .unwrap();
+        let old_name = previous.name.as_ptr();
+        let old_scores = previous.msv_scores.as_ptr();
+        let actual = read_h3f_record_reusing(&mut write_filter(&smaller), Some(&mut previous))
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual.name, expected.name);
+        assert_eq!(actual.msv_scores, expected.msv_scores);
+        assert_eq!(actual.name.as_ptr(), old_name);
+        assert_eq!(actual.msv_scores.as_ptr(), old_scores);
     }
 
     // === Regression tests for pressed-DB byte parity with C hmmpress ===

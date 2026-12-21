@@ -169,6 +169,10 @@ impl SequenceModelBuilder {
         &self.alphabet
     }
 
+    pub(crate) fn background(&self) -> &Bg {
+        &self.background
+    }
+
     /// C: none (Rust-only)
     ///
     /// Set nucleotide window settings (`--w_length`, `--w_beta`); see

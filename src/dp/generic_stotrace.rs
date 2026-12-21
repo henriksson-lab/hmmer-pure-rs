@@ -9,6 +9,7 @@ use crate::profile::*;
 use crate::trace::{State, Trace};
 use crate::util::cmath::c_expf_to_f32;
 use crate::util::random::MersenneTwister;
+use crate::util::vectorops::f_norm;
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use crate::simd::oprofile::*;
@@ -126,7 +127,7 @@ fn select_m_pmx(
     } else {
         0.0
     } * tfv(om, k, P7O_DM);
-    match choose_probs(rng, &[bm, mm, im, dm]) {
+    match choose_probs(rng, [bm, mm, im, dm]) {
         0 => State::B,
         1 => State::M,
         2 => State::I,
@@ -146,7 +147,7 @@ fn select_d_pmx(
     let prev_k = k - 1;
     let md = ox.mmx(i, prev_k) * tfv(om, prev_k, P7O_MD);
     let dd = ox.dmx(i, prev_k) * tfv_dd(om, prev_k);
-    if choose_probs(rng, &[md, dd]) == 0 {
+    if choose_probs(rng, [md, dd]) == 0 {
         State::M
     } else {
         State::D
@@ -164,7 +165,7 @@ fn select_i_pmx(
 ) -> State {
     let mi = ox.mmx(i - 1, k) * tfv(om, k, P7O_MI);
     let ii = ox.imx(i - 1, k) * tfv(om, k, P7O_II);
-    if choose_probs(rng, &[mi, ii]) == 0 {
+    if choose_probs(rng, [mi, ii]) == 0 {
         State::M
     } else {
         State::I
@@ -176,7 +177,7 @@ fn select_i_pmx(
 fn select_c_pmx(rng: &mut MersenneTwister, om: &OProfile, ox: &ProbMx, i: usize) -> State {
     let c = ox.xmx(i - 1, PXC) * om.xf[P7O_C][P7O_LOOP];
     let e = ox.xmx(i, PXE) * om.xf[P7O_E][P7O_MOVE] * ox.row_scale[i];
-    if choose_probs(rng, &[c, e]) == 0 {
+    if choose_probs(rng, [c, e]) == 0 {
         State::C
     } else {
         State::E
@@ -188,7 +189,7 @@ fn select_c_pmx(rng: &mut MersenneTwister, om: &OProfile, ox: &ProbMx, i: usize)
 fn select_j_pmx(rng: &mut MersenneTwister, om: &OProfile, ox: &ProbMx, i: usize) -> State {
     let j = ox.xmx(i - 1, PXJ) * om.xf[P7O_J][P7O_LOOP];
     let e = ox.xmx(i, PXE) * om.xf[P7O_E][P7O_LOOP] * ox.row_scale[i];
-    if choose_probs(rng, &[j, e]) == 0 {
+    if choose_probs(rng, [j, e]) == 0 {
         State::J
     } else {
         State::E
@@ -200,7 +201,7 @@ fn select_j_pmx(rng: &mut MersenneTwister, om: &OProfile, ox: &ProbMx, i: usize)
 fn select_b_pmx(rng: &mut MersenneTwister, om: &OProfile, ox: &ProbMx, i: usize) -> State {
     let n = ox.xmx(i, PXN) * om.xf[P7O_N][P7O_MOVE];
     let j = ox.xmx(i, PXJ) * om.xf[P7O_J][P7O_MOVE];
-    if choose_probs(rng, &[n, j]) == 0 {
+    if choose_probs(rng, [n, j]) == 0 {
         State::N
     } else {
         State::J
@@ -247,43 +248,18 @@ fn select_e_pmx(
 /// Sample an index from a (non-normalized) probability vector. Probabilities
 /// are first normalized in-place (Kahan-summed); ties yield the first index.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn choose_probs(rng: &mut MersenneTwister, probs: &[f32]) -> usize {
-    let mut normed = probs.to_vec();
-    f_norm(&mut normed);
+fn choose_probs<const N: usize>(rng: &mut MersenneTwister, mut probs: [f32; N]) -> usize {
+    f_norm(&mut probs);
     let roll = rng.next_f64();
     let mut cumsum = 0.0_f64;
-    let total: f64 = normed.iter().map(|&p| p as f64).sum();
-    for (idx, &p) in normed.iter().enumerate() {
+    let total: f64 = probs.iter().map(|&p| p as f64).sum();
+    for (idx, &p) in probs.iter().enumerate() {
         cumsum += p as f64;
         if roll < cumsum / total {
             return idx;
         }
     }
-    probs.len() - 1
-}
-
-/// Normalize a slice to sum to 1.0 using Kahan summation; if the sum is zero,
-/// assigns a uniform distribution. Counterpart of Easel's `esl_vec_FNorm`.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn f_norm(vec: &mut [f32]) {
-    let mut sum = 0.0_f32;
-    let mut c = 0.0_f32;
-    for &v in vec.iter() {
-        let y = v - c;
-        let t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    if sum != 0.0 {
-        for v in vec {
-            *v /= sum;
-        }
-    } else {
-        let p = 1.0 / vec.len() as f32;
-        for v in vec {
-            *v = p;
-        }
-    }
+    N - 1
 }
 
 /// Stochastic traceback of a Forward matrix.
@@ -340,7 +316,7 @@ pub(crate) fn g_stochastic_trace(
                 for k in 2..=m {
                     scores[k + m] = gx.dmx(i, k);
                 }
-                let choice = sample_from(rng, &scores);
+                let choice = sample_from(rng, &mut scores);
                 if choice <= m {
                     let k = choice;
                     cur_state = State::M;
@@ -362,7 +338,7 @@ pub(crate) fn g_stochastic_trace(
                 let mm = gx.mmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_MM);
                 let im = gx.imx(i - 1, k - 1) + gm.tsc(k - 1, P7P_IM);
                 let dm = gx.dmx(i - 1, k - 1) + gm.tsc(k - 1, P7P_DM);
-                let choice = sample_from(rng, &[bm, mm, im, dm]);
+                let choice = sample_from(rng, &mut [bm, mm, im, dm]);
                 i -= 1;
                 cur_k = k - 1;
                 match choice {
@@ -493,19 +469,6 @@ fn f_log_sum(vec: &[f32]) -> f32 {
     crate::util::cmath::c_logf_to_f32(sum) + max
 }
 
-/// Kahan-summed total. Port of `esl_vec_FSum`.
-fn f_sum(vec: &[f32]) -> f32 {
-    let mut sum = 0.0_f32;
-    let mut c = 0.0_f32;
-    for &v in vec {
-        let y = v - c;
-        let t = sum + y;
-        c = (t - sum) - y;
-        sum = t;
-    }
-    sum
-}
-
 /// In-place log-space normalization to a probability vector. Faithful port of
 /// `esl_vec_FLogNorm` = FLogSum -> FIncrement(-denom) -> FExp -> FNorm.
 fn f_log_norm(vec: &mut [f32]) {
@@ -516,32 +479,19 @@ fn f_log_norm(vec: &mut [f32]) {
     for v in vec.iter_mut() {
         *v = c_expf_to_f32(*v);
     }
-    let sum = f_sum(vec);
-    if sum != 0.0 {
-        for v in vec.iter_mut() {
-            *v /= sum;
-        }
-    } else {
-        let n = vec.len() as f32;
-        for v in vec.iter_mut() {
-            *v = 1.0 / n;
-        }
-    }
+    f_norm(vec);
 }
 
 /// Normalize two log-space scores with `esl_vec_FLogNorm` and draw 0/1 with
 /// `esl_rnd_FChoose` (= `sample_discrete`). Mirrors C's
 /// `esl_vec_FLogNorm(sc,2); esl_rnd_FChoose(r, sc, 2)`.
 fn sample_two(rng: &mut MersenneTwister, a: f32, b: f32) -> usize {
-    let mut sc = [a, b];
-    f_log_norm(&mut sc);
-    rng.sample_discrete(&sc)
+    sample_from(rng, &mut [a, b])
 }
 
 /// Normalize a log-space score vector with `esl_vec_FLogNorm` and draw an index
 /// with `esl_rnd_FChoose` (= `sample_discrete`).
-fn sample_from(rng: &mut MersenneTwister, scores: &[f32]) -> usize {
-    let mut sc = scores.to_vec();
-    f_log_norm(&mut sc);
-    rng.sample_discrete(&sc)
+fn sample_from(rng: &mut MersenneTwister, scores: &mut [f32]) -> usize {
+    f_log_norm(scores);
+    rng.sample_discrete(scores)
 }

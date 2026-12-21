@@ -48,7 +48,24 @@ pub fn model_columns(
     alphabet: AlphabetType,
     options: &ModelColumnOptions,
 ) -> HmmerResult<Vec<usize>> {
-    let columns: Vec<usize> = match options.architecture {
+    model_columns_and_weights(
+        msa,
+        alphabet,
+        options,
+        f64::from(options.fragment_threshold),
+        false,
+    )
+    .map(|(columns, _)| columns)
+}
+
+pub(crate) fn model_columns_and_weights(
+    msa: &Msa,
+    alphabet: AlphabetType,
+    options: &ModelColumnOptions,
+    fragment_threshold: f64,
+    retain_weights: bool,
+) -> HmmerResult<(Vec<usize>, Option<Vec<f64>>)> {
+    match options.architecture {
         Architecture::Hand => {
             let Some(rf) = &msa.rf else {
                 return Err(HmmerError::Format(
@@ -58,14 +75,25 @@ pub fn model_columns(
             let columns: Vec<usize> = rf
                 .iter()
                 .enumerate()
-                .filter_map(|(i, &c)| (!matches!(c, b'.' | b'-' | b'_' | b'~')).then_some(i + 1))
+                .filter_map(|(i, &c)| (!matches!(c, b'.' | b'-' | b'_')).then_some(i + 1))
                 .collect();
             if columns.is_empty() {
                 return Err(HmmerError::Format(
                     "alimask --hand requires at least one RF consensus column".into(),
                 ));
             }
-            return Ok(columns);
+            let weights = if retain_weights && options.weighting != RelativeWeighting::Given {
+                let abc = Alphabet::new(alphabet)?;
+                Some(builder::alignment_weights(
+                    msa,
+                    &abc,
+                    true,
+                    options.weighting,
+                ))
+            } else {
+                None
+            };
+            Ok((columns, weights))
         }
         Architecture::Fast { symfrac } => {
             if alphabet == AlphabetType::Unknown {
@@ -74,26 +102,29 @@ pub fn model_columns(
             let abc = Alphabet::new(alphabet)?;
             msa.validate_digitizable(&abc)?;
             builder::check_msa_shape(msa, &abc)?;
-            builder::model_mask_from_msa(
+            let weights = builder::alignment_weights(msa, &abc, false, options.weighting);
+            let columns: Vec<usize> = builder::weighted_model_mask(
                 msa,
                 &abc,
                 symfrac,
-                options.fragment_threshold,
+                fragment_threshold,
                 false,
-                options.weighting,
+                &weights,
             )
             .iter()
             .enumerate()
             .filter_map(|(i, &c)| (c == b'x').then_some(i + 1))
-            .collect()
+            .collect();
+            if columns.is_empty() {
+                return Err(HmmerError::Format(
+                    "alimask could not infer any model consensus columns".into(),
+                ));
+            }
+            let weights = (retain_weights && options.weighting != RelativeWeighting::Given)
+                .then_some(weights);
+            Ok((columns, weights))
         }
-    };
-    if columns.is_empty() {
-        return Err(HmmerError::Format(
-            "alimask could not infer any model consensus columns".into(),
-        ));
     }
-    Ok(columns)
 }
 
 /// C: none (Rust-only)

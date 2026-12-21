@@ -14,10 +14,13 @@
 
 use crate::alphabet::Alphabet;
 use crate::bg::Bg;
-use crate::calibrate::{p7_lambda, CalibrationConfig};
-use crate::dp::generic_fwdback::{g_forward_unchecked, g_hybrid_unchecked};
-use crate::dp::generic_msv::g_msv_unchecked;
-use crate::dp::generic_viterbi::g_viterbi_unchecked;
+use crate::calibrate::{
+    msv_overflow_maxsc, p7_lambda_f64, simulated_bitscore, viterbi_overflow_maxsc,
+    CalibrationConfig, IidSampler, SimdScoreScratch,
+};
+use crate::dp::generic_fwdback::{g_forward_score_only, g_hybrid_score_only};
+use crate::dp::generic_msv::g_msv_score_only;
+use crate::dp::generic_viterbi::{g_viterbi_score_only, g_viterbi_unchecked};
 use crate::dp::gmx::Gmx;
 use crate::errors::{HmmerError, HmmerResult};
 use crate::hmm::Hmm;
@@ -26,8 +29,8 @@ use crate::profile::{
 };
 use crate::simd::oprofile::OProfile;
 use crate::stats::gumbel;
-use crate::trace::{g_trace_unchecked, State};
-use crate::util::cmath::{c_log_f64, c_logf_to_f32, c_sqrt_f64, ESL_CONST_LOG2};
+use crate::trace::viterbi_alignment_length;
+use crate::util::cmath::{c_log_f64, c_logf_to_f32};
 use crate::util::random::Mt19937;
 
 /// The scoring algorithm (hmmsim `--vit` default, `--fwd`, `--hyb`, `--msv`).
@@ -119,14 +122,24 @@ pub fn simulate(
     options: &SimulateOptions,
     rng: &mut Mt19937,
 ) -> HmmerResult<Simulation> {
+    simulate_with_scoring(hmm, options, rng, false, true)
+}
+
+pub(crate) fn simulate_with_scoring(
+    hmm: &Hmm,
+    options: &SimulateOptions,
+    rng: &mut Mt19937,
+    fast: bool,
+    alignment_lengths: bool,
+) -> HmmerResult<Simulation> {
     if options.samples == 0 || options.length == 0 || options.samples > i32::MAX as usize {
         return Err(HmmerError::InvalidArg(
             "samples and length must be positive (samples at most i32::MAX)".into(),
         ));
     }
-    if !(options.msv_nu > 1.0 && options.msv_nu.is_finite()) {
+    if !(options.msv_nu >= 1.0 && options.msv_nu.is_finite()) {
         return Err(HmmerError::InvalidArg(
-            "msv_nu must be finite and > 1.0".into(),
+            "msv_nu must be finite and >= 1.0".into(),
         ));
     }
     options.calibration.validate()?;
@@ -145,48 +158,89 @@ pub fn simulate(
     }
     let mut gm = Profile::new(hmm.m, &abc);
     profile::profile_config(hmm, &bg, &mut gm, l_i32, options.mode.into())?;
-    let expected = calibrated_model_params(options, hmm, &abc, &bg, rng)?;
+    let sampler = IidSampler::new(&bg.f);
+    let expected = calibrated_model_params(options, hmm, &abc, &bg, &sampler, rng)?;
     if !options.length_model {
         elide_length_model(&mut gm, &mut bg);
     }
     bg.set_length(l);
 
     let mut scores = Vec::with_capacity(options.samples.min(1 << 16));
-    let mut alignment_lengths = Vec::with_capacity(options.samples.min(1 << 16));
-    // One DP matrix for every sample (C reuses its matrix the same way).
-    let mut gx = Gmx::new(gm.m, l);
-    let mut dsq = Vec::with_capacity(l + 2);
-    for _ in 0..options.samples {
-        dsq.clear();
-        dsq.push(crate::alphabet::DSQ_SENTINEL);
-        for _ in 0..l {
-            dsq.push(rng.sample_residue(&bg.f));
+    let mut lengths = Vec::new();
+    let needs_trace = alignment_lengths && options.algorithm == SimAlgorithm::Viterbi;
+    if alignment_lengths {
+        lengths.reserve(options.samples.min(1 << 16));
+        if !needs_trace {
+            lengths.resize(options.samples, l);
         }
-        dsq.push(crate::alphabet::DSQ_SENTINEL);
+    }
+    let supports_fast = match options.algorithm {
+        // MSV uses local ungapped scores even with a glocal profile.
+        SimAlgorithm::Msv => true,
+        SimAlgorithm::Viterbi | SimAlgorithm::Forward => matches!(
+            options.mode,
+            SearchMode::LocalMultihit | SearchMode::LocalUnihit
+        ),
+        SimAlgorithm::Hybrid => false,
+    };
+    let om = (fast && supports_fast).then(|| OProfile::convert_unchecked(&gm));
+    let mut scratch = SimdScoreScratch::default();
+    // Keep only the active two rows unless Viterbi traceback needs the matrix.
+    let matrix_length = if needs_trace { l } else { 1 };
+    let mut gx = None;
+    let mut msv_row = Vec::new();
+    let mut dsq = Vec::with_capacity(l + 2);
+    let null = bg.null_one(l);
+    for _ in 0..options.samples {
+        sampler.draw(&mut dsq, l, || rng.next_f64());
 
-        let null_sc = bg.null_one(l);
-        let sc = match options.algorithm {
-            SimAlgorithm::Forward => g_forward_unchecked(&dsq, l, &gm, &mut gx),
-            SimAlgorithm::Hybrid => g_hybrid_unchecked(&dsq, l, &gm, &mut gx),
-            SimAlgorithm::Msv => g_msv_unchecked(&dsq, l, &gm, &mut gx, options.msv_nu),
-            SimAlgorithm::Viterbi => g_viterbi_unchecked(&dsq, l, &gm, &mut gx),
+        let optimized_score = om.as_ref().and_then(|om| {
+            let score = match options.algorithm {
+                SimAlgorithm::Msv => scratch.msv(&dsq, l, om),
+                SimAlgorithm::Viterbi => scratch.viterbi(&dsq, l, om),
+                SimAlgorithm::Forward => scratch.forward(&dsq, l, om),
+                SimAlgorithm::Hybrid => return None,
+            };
+            score.is_finite().then_some(score)
+        });
+        let score = match (optimized_score, needs_trace) {
+            (Some(score), false) => score,
+            (optimized_score, _) => {
+                let generic_score = match options.algorithm {
+                    SimAlgorithm::Msv => {
+                        g_msv_score_only(&dsq, l, &gm, &mut msv_row, options.msv_nu)
+                    }
+                    SimAlgorithm::Forward => g_forward_score_only(
+                        &dsq,
+                        l,
+                        &gm,
+                        gx.get_or_insert_with(|| Gmx::new(gm.m, matrix_length)),
+                    ),
+                    SimAlgorithm::Hybrid => g_hybrid_score_only(
+                        &dsq,
+                        l,
+                        &gm,
+                        gx.get_or_insert_with(|| Gmx::new(gm.m, matrix_length)),
+                    ),
+                    SimAlgorithm::Viterbi => {
+                        let matrix = gx.get_or_insert_with(|| Gmx::new(gm.m, matrix_length));
+                        if needs_trace {
+                            let score = g_viterbi_unchecked(&dsq, l, &gm, matrix);
+                            lengths.push(viterbi_alignment_length(&dsq, l, &gm, matrix));
+                            score
+                        } else {
+                            g_viterbi_score_only(&dsq, l, &gm, matrix)
+                        }
+                    }
+                };
+                optimized_score.unwrap_or(generic_score)
+            }
         };
-        let bits = ((sc - null_sc) as f64 / ESL_CONST_LOG2) as f32;
-        let alilen = if options.algorithm == SimAlgorithm::Viterbi {
-            g_trace_unchecked(&dsq, l, &gm, &gx)
-                .st
-                .iter()
-                .filter(|&&state| matches!(state, State::M | State::D | State::I))
-                .count()
-        } else {
-            l
-        };
-        scores.push(bits as f64);
-        alignment_lengths.push(alilen);
+        scores.push(simulated_bitscore(score, null));
     }
     Ok(Simulation {
         scores,
-        alignment_lengths,
+        alignment_lengths: lengths,
         expected,
     })
 }
@@ -199,100 +253,45 @@ fn calibrated_model_params(
     hmm: &Hmm,
     abc: &Alphabet,
     bg: &Bg,
+    sampler: &IidSampler,
     rng: &mut Mt19937,
 ) -> HmmerResult<ExpectedParams> {
-    let lambda = p7_lambda(hmm, bg) as f64;
-    let c = &options.calibration;
-    let l = options.length;
-    let mu = match options.algorithm {
-        SimAlgorithm::Msv => calibrate_msv_mu(hmm, abc, bg, l, c.em_l, c.em_n, lambda, rng)?,
-        SimAlgorithm::Viterbi => {
-            calibrate_viterbi_mu(hmm, abc, bg, l, c.ev_l, c.ev_n, lambda, rng)?
+    let lambda = p7_lambda_f64(hmm, bg);
+    let config = &options.calibration;
+    let (length, count, mode) = match options.algorithm {
+        SimAlgorithm::Msv => (config.em_l, config.em_n, OptimizedCalibrationMode::Msv),
+        SimAlgorithm::Viterbi => (config.ev_l, config.ev_n, OptimizedCalibrationMode::Viterbi),
+        SimAlgorithm::Forward => (config.ef_l, config.ef_n, OptimizedCalibrationMode::Forward),
+        SimAlgorithm::Hybrid => return Ok(ExpectedParams { mu: 0.0, lambda }),
+    };
+    let scores = simulate_optimized_calibration_scores(
+        hmm,
+        abc,
+        bg,
+        sampler,
+        options.length,
+        length,
+        count,
+        rng,
+        mode,
+    )?;
+
+    // evalues.c sets the predicted location to zero on error. hmmsim
+    // uses that location and proceeds with scoring.
+    let mu = match mode {
+        OptimizedCalibrationMode::Msv | OptimizedCalibrationMode::Viterbi => {
+            gumbel::fit_complete_loc(&scores, lambda).unwrap_or(0.0)
         }
-        SimAlgorithm::Forward => {
-            calibrate_forward_tau(hmm, abc, bg, l, c.ef_l, c.ef_n, c.eft, lambda, rng)?
-        }
-        SimAlgorithm::Hybrid => 0.0,
+        OptimizedCalibrationMode::Forward => gumbel::fit_complete(&scores)
+            .map(|(gmu, glam)| {
+                gumbel::invcdf(1.0 - config.eft, gmu, glam) + c_log_f64(config.eft) / lambda
+            })
+            .unwrap_or(0.0),
     };
     Ok(ExpectedParams { mu, lambda })
 }
 
-fn calibrate_msv_mu(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    lambda: f64,
-    rng: &mut Mt19937,
-) -> HmmerResult<f64> {
-    let scores = simulate_optimized_calibration_scores(
-        hmm,
-        abc,
-        bg,
-        sim_l,
-        l,
-        n,
-        rng,
-        OptimizedCalibrationMode::Msv,
-    )?;
-    Ok(gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0))
-}
-
-fn calibrate_viterbi_mu(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    lambda: f64,
-    rng: &mut Mt19937,
-) -> HmmerResult<f64> {
-    let scores = simulate_optimized_calibration_scores(
-        hmm,
-        abc,
-        bg,
-        sim_l,
-        l,
-        n,
-        rng,
-        OptimizedCalibrationMode::Viterbi,
-    )?;
-    Ok(gumbel::fit_complete_loc(&scores, lambda).unwrap_or_else(|_| fallback_gumbel(&scores).0))
-}
-
-fn calibrate_forward_tau(
-    hmm: &Hmm,
-    abc: &Alphabet,
-    bg: &Bg,
-    sim_l: usize,
-    l: usize,
-    n: usize,
-    tailp: f64,
-    lambda: f64,
-    rng: &mut Mt19937,
-) -> HmmerResult<f64> {
-    let scores = simulate_optimized_calibration_scores(
-        hmm,
-        abc,
-        bg,
-        sim_l,
-        l,
-        n,
-        rng,
-        OptimizedCalibrationMode::Forward,
-    )?;
-    let (gmu, glam) = gumbel::fit_complete(&scores).unwrap_or_else(|_| fallback_gumbel(&scores));
-    let tau = gumbel::invcdf(1.0 - tailp, gmu, glam) + c_log_f64(tailp) / lambda;
-    if tau.is_finite() {
-        Ok(tau)
-    } else {
-        Ok(fallback_exponential(&scores).0)
-    }
-}
-
+#[derive(Clone, Copy)]
 enum OptimizedCalibrationMode {
     Msv,
     Viterbi,
@@ -303,6 +302,7 @@ fn simulate_optimized_calibration_scores(
     hmm: &Hmm,
     abc: &Alphabet,
     bg: &Bg,
+    sampler: &IidSampler,
     sim_l: usize,
     l: usize,
     n: usize,
@@ -316,92 +316,30 @@ fn simulate_optimized_calibration_scores(
     let mut om = OProfile::convert_unchecked(&gm);
     om.reconfig_length(l as i32);
     bg.set_length(l);
-    let msv_maxsc = (255.0 - om.base_b as f32) / om.scale_b;
-    let vit_maxsc = (32767.0 - om.base_w as f32) / om.scale_w;
+    let msv_maxsc = msv_overflow_maxsc(om.base_b, om.scale_b);
+    let vit_maxsc = viterbi_overflow_maxsc(om.base_w, om.scale_w);
     let mut scores = Vec::with_capacity(n);
+    let mut dsq = Vec::with_capacity(l + 2);
+    let mut scratch = SimdScoreScratch::default();
+    let null = bg.null_one(l);
 
     for _ in 0..n {
-        let mut dsq = Vec::with_capacity(l + 2);
-        dsq.push(crate::alphabet::DSQ_SENTINEL);
-        for _ in 0..l {
-            dsq.push(rng.sample_residue(&bg.f));
-        }
-        dsq.push(crate::alphabet::DSQ_SENTINEL);
+        sampler.draw(&mut dsq, l, || rng.next_f64());
 
-        let sc = match mode {
-            OptimizedCalibrationMode::Msv => optimized_msv_filter_score(&dsq, l, &om, msv_maxsc),
-            OptimizedCalibrationMode::Viterbi => {
-                optimized_viterbi_filter_score(&dsq, l, &om, vit_maxsc)
-            }
-            OptimizedCalibrationMode::Forward => optimized_forward_parser_score(&dsq, l, &om),
+        let (sc, overflow) = match mode {
+            OptimizedCalibrationMode::Msv => (scratch.msv(&dsq, l, &om), msv_maxsc),
+            OptimizedCalibrationMode::Viterbi => (scratch.viterbi(&dsq, l, &om), vit_maxsc),
+            OptimizedCalibrationMode::Forward => (scratch.forward(&dsq, l, &om), f32::INFINITY),
         };
-        let null_sc = bg.null_one(l);
-        let bits = (sc as f64 - null_sc as f64) / ESL_CONST_LOG2;
-        if bits.is_finite() {
-            scores.push(bits);
+        if matches!(mode, OptimizedCalibrationMode::Forward) && !sc.is_finite() {
+            // Forward's range error aborts calibration before any more draws.
+            scores.clear();
+            break;
         }
-    }
-
-    if scores.is_empty() {
-        scores.push(0.0);
+        let sc = if sc == f32::INFINITY { overflow } else { sc };
+        scores.push(simulated_bitscore(sc, null));
     }
     Ok(scores)
-}
-
-fn optimized_msv_filter_score(dsq: &[u8], l: usize, om: &OProfile, maxsc: f32) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        match unsafe { crate::simd::msv_filter::p7_msv_filter(dsq, l, om) } {
-            crate::simd::msv_filter::MsvResult::Ok(s) => s,
-            crate::simd::msv_filter::MsvResult::Overflow => maxsc,
-        }
-    }
-}
-
-fn optimized_viterbi_filter_score(dsq: &[u8], l: usize, om: &OProfile, maxsc: f32) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        match unsafe { crate::simd::vit_filter::p7_viterbi_filter(dsq, l, om) } {
-            crate::simd::vit_filter::VitResult::Ok(s) => s,
-            crate::simd::vit_filter::VitResult::Overflow => maxsc,
-        }
-    }
-}
-
-fn optimized_forward_parser_score(dsq: &[u8], l: usize, om: &OProfile) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        unsafe { crate::simd::fwd_filter::forward_parser(dsq, l, om) }
-    }
-}
-
-pub(crate) fn fallback_gumbel(scores: &[f64]) -> (f64, f64) {
-    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
-    let var = sample_variance(scores, mean).max(1e-6);
-    let lambda = std::f64::consts::PI / c_sqrt_f64(6.0 * var);
-    let euler_gamma = std::f64::consts::EULER_GAMMA;
-    (mean - euler_gamma / lambda, lambda)
-}
-
-pub(crate) fn fallback_exponential(scores: &[f64]) -> (f64, f64) {
-    let mu = scores.iter().copied().fold(f64::INFINITY, f64::min);
-    let mean = scores.iter().sum::<f64>() / scores.len() as f64;
-    let lambda = 1.0 / (mean - mu).max(1e-6);
-    (mu, lambda)
-}
-
-pub(crate) fn sample_variance(scores: &[f64], mean: f64) -> f64 {
-    if scores.len() < 2 {
-        return 0.0;
-    }
-    scores
-        .iter()
-        .map(|score| {
-            let delta = score - mean;
-            delta * delta
-        })
-        .sum::<f64>()
-        / (scores.len() - 1) as f64
 }
 
 fn elide_length_model(gm: &mut Profile, bg: &mut Bg) {

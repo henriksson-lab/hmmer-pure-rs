@@ -377,10 +377,7 @@ fn search_pool(threads: usize) -> rayon::ThreadPool {
 /// number of search threads, which also decides how C splits a share into
 /// blocks.
 fn worker_ncpus(cpu: usize) -> usize {
-    let available = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    cpu.min(available).max(1)
+    crate::subcmd::cap_worker_threads(cpu).max(1)
 }
 
 /// Entry point for `hmmpgmd`: HMMER search daemon.
@@ -1107,6 +1104,52 @@ struct WorkerReply {
     hits: Vec<SearchHit>,
 }
 
+/// One process's search time, matching Easel's process and child CPU ticks.
+struct SearchClock {
+    started: Instant,
+    #[cfg(unix)]
+    cpu_start: Option<[i128; 2]>,
+}
+
+impl SearchClock {
+    fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            #[cfg(unix)]
+            cpu_start: process_cpu_ticks(),
+        }
+    }
+
+    fn finish(self, stats: &mut WireStats) {
+        stats.elapsed = self.started.elapsed().as_secs_f64();
+        #[cfg(unix)]
+        if let (Some(start), Some(end)) = (self.cpu_start, process_cpu_ticks()) {
+            // SAFETY: this POSIX clock frequency query takes no pointers.
+            let frequency = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            if frequency > 0 {
+                stats.user = (end[0] - start[0]).max(0) as f64 / frequency as f64;
+                stats.sys = (end[1] - start[1]).max(0) as f64 / frequency as f64;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_cpu_ticks() -> Option<[i128; 2]> {
+    let mut ticks = std::mem::MaybeUninit::<libc::tms>::uninit();
+    // SAFETY: on success, POSIX times initializes the supplied tms structure.
+    unsafe {
+        if libc::times(ticks.as_mut_ptr()) == -1 {
+            return None;
+        }
+        let ticks = ticks.assume_init();
+        Some([
+            i128::from(ticks.tms_utime) + i128::from(ticks.tms_cutime),
+            i128::from(ticks.tms_stime) + i128::from(ticks.tms_cstime),
+        ])
+    }
+}
+
 /// C: process_SearchCmd (hmmer/src/hmmdwrkr.c): search the share
 /// `inx..inx+cnt` of the database `command` names.
 ///
@@ -1240,13 +1283,13 @@ fn search_seqdb_share(
                 options.seed,
             )
             .map_err(|e| crate::subcmd::error_detail(&e))?;
-            pool.install(|| Searcher::for_sequence(&query, &builder, search))
+            pool.install(|| Searcher::for_sequence_cli(&query, &builder, search))
         }
         ClientQuery::Hmm(hmm) => {
             if hmm.abc_type != AlphabetType::Amino {
                 return Err("Only amino HMM queries can search a protein sequence database".into());
             }
-            Searcher::with_options(hmm, search)
+            Searcher::for_cli(hmm.clone(), search)
         }
     }
     .map_err(|e| crate::subcmd::error_detail(&e))?;
@@ -1341,7 +1384,7 @@ fn scan_hmmdb_share(
     // Admit every hit here; C's running search space is applied below.
     pipeline.database_size = Some(options.z.unwrap_or(f64::MIN_POSITIVE));
     scanner
-        .set_pipeline_options(pipeline)
+        .set_pipeline_options_for_cli(pipeline)
         .map_err(|e| crate::subcmd::error_detail(&e))?;
     let start = inx.min(cache.n);
     let end = inx.saturating_add(cnt).min(cache.n);
@@ -1596,7 +1639,6 @@ fn run_client_search(
     worker_pool: &WorkerPool,
     command: &SearchCommand,
 ) -> Result<Vec<u8>, ClientError> {
-    let timer = Instant::now();
     let total = match command.cmd {
         HMMD_CMD_SEARCH => match &state.seq {
             Some(cache) if command.dbx < cache.dbs.len() => cache.dbs[command.dbx].count,
@@ -1617,11 +1659,13 @@ fn run_client_search(
             }
         },
     };
-    let gathered = match search_on_workers(state, worker_pool, command, total)? {
+    let clock = SearchClock::start();
+    let mut gathered = match search_on_workers(state, worker_pool, command, total)? {
         Some(gathered) => gathered,
         None => search_locally(state, command, total)?,
     };
-    Ok(forward_results(state, command, gathered, timer.elapsed()))
+    clock.finish(&mut gathered.stats);
+    Ok(forward_results(state, command, gathered))
 }
 
 /// C: the database split of process_search (hmmer/src/hmmdmstr.c).
@@ -2461,12 +2505,7 @@ fn workaround_bug_h74(hits: &mut [WireHit]) {
 /// (hmmer/src/hmmdmstr.c): set the database sizes, sort the hits, apply
 /// the request's thresholds and serialize the reply (status, stats with the
 /// hit offsets, hits).
-fn forward_results(
-    state: &ServerState,
-    command: &SearchCommand,
-    gathered: Gathered,
-    elapsed: Duration,
-) -> Vec<u8> {
+fn forward_results(state: &ServerState, command: &SearchCommand, gathered: Gathered) -> Vec<u8> {
     let Gathered {
         mut stats,
         mut hits,
@@ -2509,22 +2548,23 @@ fn forward_results(
         stats.nincluded = nincluded;
         stats.domz = domz;
     }
-    stats.elapsed = elapsed.as_secs_f64();
     stats.nhits = hits.len() as u64;
 
     let mut offsets = Vec::with_capacity(hits.len());
-    let mut hit_bytes = Vec::new();
+    let mut hit_bytes_len = 0;
     for hit in &hits {
-        offsets.push(hit_bytes.len() as u64);
-        hit_bytes.extend_from_slice(&hit.bytes);
+        offsets.push(hit_bytes_len as u64);
+        hit_bytes_len += hit.bytes.len();
     }
-    let mut body = Vec::with_capacity(HMMD_SEARCH_STATS_SIZE + offsets.len() * 8 + hit_bytes.len());
-    write_wire_stats(&mut body, &stats, &offsets);
-    body.extend_from_slice(&hit_bytes);
-    let mut reply = Vec::with_capacity(HMMD_SEARCH_STATUS_SIZE + body.len());
+    // The fixed stats size already includes the first offset or sentinel.
+    let payload_len = HMMD_SEARCH_STATS_SIZE + offsets.len().saturating_sub(1) * 8 + hit_bytes_len;
+    let mut reply = Vec::with_capacity(HMMD_SEARCH_STATUS_SIZE + payload_len);
     reply.extend_from_slice(&0u32.to_be_bytes());
-    reply.extend_from_slice(&(body.len() as u64).to_be_bytes());
-    reply.extend_from_slice(&body);
+    reply.extend_from_slice(&(payload_len as u64).to_be_bytes());
+    write_wire_stats(&mut reply, &stats, &offsets);
+    for hit in hits {
+        reply.extend_from_slice(&hit.bytes);
+    }
     reply
 }
 
@@ -3975,7 +4015,9 @@ fn run_worker(host: &str, wport: u16, cpu: usize) -> ExitCode {
 /// search command, answered with C's `send_results` payload.
 fn run_worker_search(state: &ServerState, cmd: u32, body: &[u8]) -> Result<Vec<u8>, String> {
     let command = parse_worker_command_body(cmd, body)?;
-    let reply = worker_search(state, &command, command.inx, command.cnt)?;
+    let clock = SearchClock::start();
+    let mut reply = worker_search(state, &command, command.inx, command.cnt)?;
+    clock.finish(&mut reply.stats);
     let payload = serialize_worker_reply(&reply);
     // C: send_results logs the reply.
     eprintln!("Bytes: {}  hits: {}  sent", payload.len(), reply.hits.len());
@@ -4380,6 +4422,23 @@ mod tests {
         )
     }
 
+    #[test]
+    fn search_accepts_finite_nonpositive_filter_options() {
+        for (database, state) in [("--seqdb", test_seqdb()), ("--hmmdb", test_hmmdb())] {
+            let request = format!("@{database} 1 --F1 -1\n>q\nACDEFGHIKLMNPQRSTVWY\n//\n");
+            let command = parse_c_client_command(&request).unwrap();
+            let pool: WorkerPool = Arc::new(Mutex::new(Vec::new()));
+            let reply = run_client_search(&state, &pool, &command).unwrap();
+            let payload = &reply[HMMD_SEARCH_STATUS_SIZE..];
+            assert_eq!(be_u64(&reply, 4) as usize, payload.len());
+            assert_eq!(payload.len(), HMMD_SEARCH_STATS_SIZE);
+            assert_eq!(be_u64(payload, HMMD_SEARCH_STATS_SIZE - 8), u64::MAX);
+            let (stats, hits) = parse_search_payload(payload).unwrap();
+            assert_eq!(stats.n_past_msv, 0);
+            assert!(hits.is_empty());
+        }
+    }
+
     /// C: cachedb.c names sequences by position, keeps the description
     /// after the key word, and shuffles the search order.
     #[test]
@@ -4411,8 +4470,15 @@ mod tests {
         let command = parse_c_client_command("@--seqdb 1\n>q\nACDEFGHIKLMNPQRSTVWY\n//\n").unwrap();
         let pool: WorkerPool = Arc::new(Mutex::new(Vec::new()));
         let reply = run_client_search(&state, &pool, &command).unwrap();
-        let (stats, hits) = parse_search_payload(&reply[HMMD_SEARCH_STATUS_SIZE..]).unwrap();
+        let payload = &reply[HMMD_SEARCH_STATUS_SIZE..];
+        let (stats, hits) = parse_search_payload(payload).unwrap();
         assert_eq!((stats.nhits, stats.nreported, stats.nincluded), (2, 2, 2));
+        assert_eq!(be_u64(&reply, 4) as usize, payload.len());
+        assert_eq!(be_u64(payload, HMMD_SEARCH_STATS_SIZE - 8), 0);
+        assert_eq!(
+            be_u64(payload, HMMD_SEARCH_STATS_SIZE),
+            hits[0].bytes.len() as u64
+        );
         assert_eq!((stats.n_past_msv, stats.n_past_fwd), (2, 2));
         assert_eq!(stats.z, 2.0);
         let names: Vec<String> = hits
@@ -4569,6 +4635,52 @@ mod tests {
         write_u32_ne(&mut body, 8, inx as u32);
         write_u32_ne(&mut body, 12, cnt as u32);
         (command.cmd, body)
+    }
+
+    #[test]
+    fn daemon_replies_include_search_timing() {
+        let state = test_hmmdb();
+        let request = "@--hmmdb 1\n>q\nACDEFGHIKLMNPQRSTVWY\n//\n";
+        let (cmd, body) = worker_body(request, 0, 1);
+        let worker = run_worker_search(&state, cmd, &body).unwrap();
+        let command = parse_c_client_command(request).unwrap();
+        let pool: WorkerPool = Arc::new(Mutex::new(Vec::new()));
+        let client = run_client_search(&state, &pool, &command).unwrap();
+        assert_eq!(
+            be_u64(&client, 4) as usize,
+            client.len() - HMMD_SEARCH_STATUS_SIZE
+        );
+        for payload in [&worker[..], &client[HMMD_SEARCH_STATUS_SIZE..]] {
+            let (stats, hits) = parse_search_payload(payload).unwrap();
+            assert!(!hits.is_empty());
+            assert!(stats.elapsed.is_finite() && stats.elapsed > 0.0);
+            assert!(stats.user.is_finite() && stats.user >= 0.0);
+            assert!(stats.sys.is_finite() && stats.sys >= 0.0);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cpu_ticks_populate_both_wire_fields() {
+        let Some([user, sys]) = process_cpu_ticks() else {
+            return;
+        };
+        // SAFETY: this POSIX clock frequency query takes no pointers.
+        let frequency = i128::from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) });
+        if frequency <= 0 {
+            return;
+        }
+        let clock = SearchClock {
+            started: Instant::now(),
+            cpu_start: Some([user - frequency, sys - 2 * frequency]),
+        };
+        let mut stats = WireStats::default();
+        clock.finish(&mut stats);
+        let mut payload = Vec::new();
+        write_wire_stats(&mut payload, &stats, &[]);
+        let (stats, _) = parse_search_payload(&payload).unwrap();
+        assert!(stats.user >= 1.0, "{}", stats.user);
+        assert!(stats.sys >= 2.0, "{}", stats.sys);
     }
 
     #[test]

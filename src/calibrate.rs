@@ -9,8 +9,9 @@ use crate::profile::*;
 use crate::simd::oprofile::OProfile;
 use crate::stats;
 
-use crate::util::cmath::{c_log_f64, ESL_CONST_LOG2, ESL_CONST_LOG2R};
+use crate::util::cmath::{c_log_f64, ESL_CONST_LOG2};
 use crate::util::random::MersenneTwister;
+use crate::util::vectorops::f_rel_entropy_c;
 
 /// Monte Carlo sample sizes and lengths used to calibrate model E-values.
 ///
@@ -79,85 +80,111 @@ impl Default for CalibrationConfig {
     }
 }
 
-/// Sample an iid digital sequence of length `l` from background frequencies `bg_f`.
-/// Sentinels are added at positions 0 and l+1 so the result is 1-based.
-fn random_seq(rng: &mut MersenneTwister, l: usize, bg_f: &[f32]) -> Vec<Dsq> {
-    let mut dsq = Vec::with_capacity(l + 2);
-    dsq.push(DSQ_SENTINEL);
-    for _ in 0..l {
-        dsq.push(rng.sample_residue(bg_f));
+/// Reuse Easel's double-precision sampling thresholds for a fixed background.
+pub(crate) struct IidSampler {
+    thresholds: Vec<f64>,
+    ordered: bool,
+}
+
+impl IidSampler {
+    pub(crate) fn new(weights: &[f32]) -> Self {
+        let norm: f64 = weights.iter().copied().map(f64::from).sum();
+        let mut sum = 0.0;
+        let thresholds = weights
+            .iter()
+            .map(|&weight| {
+                sum += f64::from(weight);
+                sum / norm
+            })
+            .collect();
+        let ordered = norm > 0.0 && norm.is_finite() && weights.iter().all(|&weight| weight >= 0.0);
+        Self {
+            thresholds,
+            ordered,
+        }
     }
-    dsq.push(DSQ_SENTINEL);
-    dsq
+
+    fn sample(&self, roll: f64) -> Dsq {
+        let index = if self.ordered {
+            self.thresholds
+                .partition_point(|&threshold| threshold <= roll)
+        } else {
+            // Preserve the existing linear selection for malformed weights.
+            self.thresholds
+                .iter()
+                .position(|&threshold| roll < threshold)
+                .unwrap_or(self.thresholds.len())
+        };
+        index.min(self.thresholds.len().saturating_sub(1)) as Dsq
+    }
+
+    pub(crate) fn draw(&self, dsq: &mut Vec<Dsq>, l: usize, mut roll: impl FnMut() -> f64) {
+        dsq.clear();
+        dsq.push(DSQ_SENTINEL);
+        dsq.extend((0..l).map(|_| self.sample(roll())));
+        dsq.push(DSQ_SENTINEL);
+    }
 }
 
-fn simulated_bitscore(sc: f32, null_sc: f32) -> f64 {
-    (sc as f64 - null_sc as f64) / ESL_CONST_LOG2
+/// C's float null subtraction followed by division by the double log of 2.
+pub(crate) fn simulated_bitscore(sc: f32, null_sc: f32) -> f64 {
+    (sc - null_sc) as f64 / ESL_CONST_LOG2
 }
 
-fn msv_overflow_maxsc(base_b: u8, scale_b: f32) -> f32 {
+pub(crate) fn msv_overflow_maxsc(base_b: u8, scale_b: f32) -> f32 {
     (255.0 - base_b as f32) / scale_b
 }
 
-fn viterbi_overflow_maxsc(base_w: i16, scale_w: f32) -> f32 {
+pub(crate) fn viterbi_overflow_maxsc(base_w: i16, scale_w: f32) -> f32 {
     (32767.0 - base_w as f32) / scale_w
 }
 
-/// Score a simulated sequence with the optimized (quantized) MSV filter, mirroring
-/// C's `p7_MSVMu`, which always calls `p7_MSVFilter`. Uses the SSE2 filter, which
-/// runs over NEON on aarch64 (`simd::sse`); `maxsc` is the
-/// quantized overflow cap `(255 - base_b)/scale_b`. There is intentionally no generic
-/// DP fallback, so the byte-quantized scores match C on every supported target.
-fn msv_filter_score(dsq: &[Dsq], l: usize, om: &OProfile, maxsc: f32) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        match unsafe { crate::simd::msv_filter::p7_msv_filter(dsq, l, om) } {
-            crate::simd::msv_filter::MsvResult::Ok(s) => s,
-            crate::simd::msv_filter::MsvResult::Overflow => maxsc,
-        }
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = (dsq, l, om, maxsc);
-        compile_error!(
-            "calibration has no optimized MSV filter for this target; C always uses p7_MSVFilter"
-        );
-    }
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::simd::sse::{__m128, __m128i};
+
+/// Reusable SIMD rows for scoring i.i.d. sequences. Scores are in nats;
+/// optimized MSV/Viterbi overflow is represented as positive infinity.
+#[derive(Default)]
+pub(crate) struct SimdScoreScratch {
+    #[cfg(not(feature = "tracehash"))]
+    msv: Vec<__m128i>,
+    viterbi: Vec<__m128i>,
+    forward: Vec<__m128>,
 }
 
-/// Score a simulated sequence with the optimized (quantized) Viterbi filter, mirroring
-/// C's `p7_ViterbiMu`, which always calls `p7_ViterbiFilter`. `maxsc` is the quantized
-/// overflow cap `(32767 - base_w)/scale_w`.
-fn viterbi_filter_score(dsq: &[Dsq], l: usize, om: &OProfile, maxsc: f32) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        match unsafe { crate::simd::vit_filter::p7_viterbi_filter(dsq, l, om) } {
-            crate::simd::vit_filter::VitResult::Ok(s) => s,
-            crate::simd::vit_filter::VitResult::Overflow => maxsc,
+impl SimdScoreScratch {
+    pub(crate) fn msv(&mut self, dsq: &[Dsq], l: usize, om: &OProfile) -> f32 {
+        use crate::simd::msv_filter::{self, MsvResult};
+        #[cfg(not(feature = "tracehash"))]
+        let result = unsafe {
+            msv_filter::p7_msv_filter_with_scratch_rust_helper(dsq, l, om, &mut self.msv)
+        };
+        #[cfg(feature = "tracehash")]
+        let result = unsafe { msv_filter::p7_msv_filter(dsq, l, om) };
+        match result {
+            MsvResult::Ok(score) => score,
+            MsvResult::Overflow => f32::INFINITY,
         }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = (dsq, l, om, maxsc);
-        compile_error!(
-            "calibration has no optimized Viterbi filter for this target; C always uses p7_ViterbiFilter"
-        );
-    }
-}
 
-/// Score a simulated sequence with the optimized Forward parser, mirroring C's
-/// `p7_Tau`, which always calls `p7_ForwardParser`.
-fn forward_filter_score(dsq: &[Dsq], l: usize, om: &OProfile) -> f32 {
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        unsafe { crate::simd::fwd_filter::forward_parser(dsq, l, om) }
+    pub(crate) fn viterbi(&mut self, dsq: &[Dsq], l: usize, om: &OProfile) -> f32 {
+        use crate::simd::vit_filter::{self, VitResult};
+        match unsafe { vit_filter::p7_viterbi_filter_with_scratch(dsq, l, om, &mut self.viterbi) } {
+            VitResult::Ok(score) => score,
+            VitResult::Overflow => f32::INFINITY,
+        }
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        let _ = (dsq, l, om);
-        compile_error!(
-            "calibration has no optimized Forward parser for this target; C always uses p7_ForwardParser"
-        );
+
+    pub(crate) fn forward(&mut self, dsq: &[Dsq], l: usize, om: &OProfile) -> f32 {
+        unsafe {
+            crate::simd::fwd_filter::forward_parser_score_with_scratch(
+                dsq,
+                0,
+                l,
+                om,
+                &mut self.forward,
+            )
+        }
     }
 }
 
@@ -180,21 +207,15 @@ pub fn p7_lambda(hmm: &Hmm, bg: &Bg) -> f32 {
 /// [`p7_lambda`] in double precision, as C computes it: the calibration
 /// fits use this value; only the stored parameters are rounded to `float`.
 pub(crate) fn p7_lambda_f64(hmm: &Hmm, bg: &Bg) -> f64 {
-    let k = hmm.abc_k;
-    // Use f64 precision for entropy computation in bits (log2), matching C's double
-    let mut h = 0.0_f64;
-
-    for row in hmm.mat.iter().take(hmm.m + 1).skip(1) {
-        let mut node_h = 0.0_f64;
-        for (&p, &f) in row.iter().zip(&bg.f).take(k) {
-            let (p, f) = (p as f64, f as f64);
-            if p > 0.0 && f > 0.0 {
-                node_h += p * c_log_f64(p / f) * ESL_CONST_LOG2R;
-            }
-        }
-        h += node_h;
-    }
-    h /= hmm.m as f64;
+    let background = &bg.f[..bg.f.len().min(hmm.abc_k)];
+    let h = hmm
+        .mat
+        .iter()
+        .take(hmm.m + 1)
+        .skip(1)
+        .map(|row| f_rel_entropy_c(row, background) as f64)
+        .sum::<f64>()
+        / hmm.m as f64;
 
     // lambda with edge-correction: log(2) + 1.44 / (M * H)
     ESL_CONST_LOG2 + 1.44 / (hmm.m as f64 * h)
@@ -258,33 +279,68 @@ pub fn calibrate_with_config(
     // rounds it to float only when storing it.
     let lambda = p7_lambda_f64(hmm, bg);
     let mut rng = MersenneTwister::new(seed);
-
-    // MSV calibration (evalues.c:105)
-    let mmu = calibrate_msv(hmm, abc, bg, lambda, config.em_l, config.em_n, &mut rng)
+    let mut gm = Profile::new(hmm.m, abc);
+    profile_config(hmm, bg, &mut gm, config.ev_l as i32, P7_LOCAL)
         .map_err(|_| "failed to determine msv mu".to_string())?;
-    hmm.evparam[P7_MMU] = mmu;
+    let mut om = OProfile::convert_unchecked(&gm);
+    let mut bg = bg.clone();
+    let sampler = IidSampler::new(&bg.f);
+    let mut dsq = Vec::new();
+    let mut scratch = SimdScoreScratch::default();
+
+    let msv_maxsc = msv_overflow_maxsc(om.base_b, om.scale_b);
+    let vit_maxsc = viterbi_overflow_maxsc(om.base_w, om.scale_w);
+    let mut collect_scores =
+        |l, n, kernel: fn(&mut SimdScoreScratch, &[Dsq], usize, &OProfile) -> f32, overflow| {
+            om.reconfig_length(l as i32);
+            bg.set_length(l);
+            let null = bg.null_one(l);
+            (0..n)
+                .map(|_| {
+                    sampler.draw(&mut dsq, l, || rng.next_f64());
+                    let score = kernel(&mut scratch, &dsq, l, &om);
+                    let score = if score == f32::INFINITY {
+                        overflow
+                    } else {
+                        score
+                    };
+                    simulated_bitscore(score, null)
+                })
+                .collect::<Vec<_>>()
+        };
+
+    let mmu = {
+        let scores = collect_scores(config.em_l, config.em_n, SimdScoreScratch::msv, msv_maxsc);
+        stats::gumbel::fit_complete_loc(&scores, lambda)
+            .map_err(|_| "failed to determine msv mu".to_string())?
+    };
+    hmm.evparam[P7_MMU] = mmu as f32;
     hmm.evparam[P7_MLAMBDA] = lambda as f32;
 
-    // Viterbi calibration (evalues.c:106)
-    let vmu = calibrate_viterbi(hmm, abc, bg, lambda, config.ev_l, config.ev_n, &mut rng)
-        .map_err(|_| "failed to determine vit mu".to_string())?;
-    hmm.evparam[P7_VMU] = vmu;
+    let vmu = {
+        let scores = collect_scores(
+            config.ev_l,
+            config.ev_n,
+            SimdScoreScratch::viterbi,
+            vit_maxsc,
+        );
+        stats::gumbel::fit_complete_loc(&scores, lambda)
+            .map_err(|_| "failed to determine vit mu".to_string())?
+    };
+    hmm.evparam[P7_VMU] = vmu as f32;
     hmm.evparam[P7_VLAMBDA] = lambda as f32;
 
-    // Forward calibration (evalues.c:107)
-    let (ftau, flambda) = calibrate_forward(
-        hmm,
-        abc,
-        bg,
-        lambda,
+    let fwd_scores = collect_scores(
         config.ef_l,
         config.ef_n,
-        config.eft,
-        &mut rng,
-    )
-    .map_err(|_| "failed to determine fwd tau".to_string())?;
-    hmm.evparam[P7_FTAU] = ftau;
-    hmm.evparam[P7_FLAMBDA] = flambda as f32;
+        SimdScoreScratch::forward,
+        f32::INFINITY,
+    );
+    let (gmu, glam) = stats::gumbel::fit_complete(&fwd_scores)
+        .map_err(|_| "failed to determine fwd tau".to_string())?;
+    let ftau = stats::gumbel::invcdf(1.0 - config.eft, gmu, glam) + c_log_f64(config.eft) / lambda;
+    hmm.evparam[P7_FTAU] = ftau as f32;
+    hmm.evparam[P7_FLAMBDA] = lambda as f32;
 
     hmm.flags |= P7H_STATS;
     Ok(())
@@ -305,146 +361,40 @@ pub(crate) fn check_calibration_inputs(hmm: &Hmm, abc: &Alphabet, bg: &Bg) -> Hm
     Ok(())
 }
 
-/// Estimate the MSV Gumbel location parameter mu by simulating random
-/// sequences and ML-fitting their MSV bit scores at fixed `lambda`.
-/// Counterpart to C's `p7_MSVMu()`.
-fn calibrate_msv(
-    hmm: &Hmm,
-    abc: &crate::alphabet::Alphabet,
-    bg: &Bg,
-    lambda: f64,
-    l: usize,
-    n: usize,
-    rng: &mut MersenneTwister,
-) -> Result<f32, String> {
-    let mut bg = bg.clone();
-    bg.set_length(l);
-
-    let mut gm = Profile::new(hmm.m, abc);
-    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let om = OProfile::convert_unchecked(&gm);
-    let maxsc = msv_overflow_maxsc(om.base_b, om.scale_b);
-
-    let mut scores = Vec::with_capacity(n);
-
-    for _ in 0..n {
-        // Match C p7_MSVMu loop order: xfIID, then NullOne, then MSVFilter.
-        let dsq = random_seq(rng, l, &bg.f);
-        let null_sc = bg.null_one(l);
-        let sc = msv_filter_score(&dsq, l, &om, maxsc);
-        let bits = simulated_bitscore(sc, null_sc);
-        scores.push(bits);
-    }
-
-    // esl_gumbel_FitCompleteLoc (evalues.c:267 / :336); its failure is C's
-    // "failed to determine msv mu" / "vit mu". C feeds every score to the
-    // fit; there is no finiteness filtering or minimum-count fallback.
-    let mu = stats::gumbel::fit_complete_loc(&scores, lambda).map_err(|e| e.to_string())?;
-    Ok(mu as f32)
-}
-
-/// Estimate the Viterbi Gumbel location parameter mu by simulation and ML
-/// fitting at fixed `lambda`. Counterpart to C's `p7_ViterbiMu()`.
-fn calibrate_viterbi(
-    hmm: &Hmm,
-    abc: &crate::alphabet::Alphabet,
-    bg: &Bg,
-    lambda: f64,
-    l: usize,
-    n: usize,
-    rng: &mut MersenneTwister,
-) -> Result<f32, String> {
-    let mut bg = bg.clone();
-    bg.set_length(l);
-
-    let mut gm = Profile::new(hmm.m, abc);
-    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let om = OProfile::convert_unchecked(&gm);
-    let maxsc = viterbi_overflow_maxsc(om.base_w, om.scale_w);
-
-    let mut scores = Vec::with_capacity(n);
-
-    for _ in 0..n {
-        // Match C p7_ViterbiMu loop order: xfIID, then NullOne, then ViterbiFilter.
-        let dsq = random_seq(rng, l, &bg.f);
-        let null_sc = bg.null_one(l);
-        let sc = viterbi_filter_score(&dsq, l, &om, maxsc);
-        let bits = simulated_bitscore(sc, null_sc);
-        scores.push(bits);
-    }
-
-    // esl_gumbel_FitCompleteLoc (evalues.c:267 / :336); its failure is C's
-    // "failed to determine msv mu" / "vit mu". C feeds every score to the
-    // fit; there is no finiteness filtering or minimum-count fallback.
-    let mu = stats::gumbel::fit_complete_loc(&scores, lambda).map_err(|e| e.to_string())?;
-    Ok(mu as f32)
-}
-
-/// Estimate the Forward exponential-tail location `tau` by simulation:
-/// fit a Gumbel to the simulated Forward scores, then back the origin off by
-/// `log(tailp)/lambda` so the right tail of mass `tailp` has origin 1.0.
-/// Returns `(tau, lambda)`. Counterpart to C's `p7_Tau()`.
-#[allow(clippy::too_many_arguments)]
-fn calibrate_forward(
-    hmm: &Hmm,
-    abc: &crate::alphabet::Alphabet,
-    bg: &Bg,
-    lambda: f64,
-    l: usize,
-    n: usize,
-    tailp: f64,
-    rng: &mut MersenneTwister,
-) -> Result<(f32, f64), String> {
-    let mut bg = bg.clone();
-    bg.set_length(l);
-
-    let mut gm = Profile::new(hmm.m, abc);
-    profile_config(hmm, &bg, &mut gm, l as i32, P7_LOCAL).map_err(|e| e.to_string())?;
-    let mut om = OProfile::convert_unchecked(&gm);
-    // C: p7_Tau calls p7_oprofile_ReconfigLength(om, L), which sets the
-    // N/C/J transition probabilities directly; converted from the profile's
-    // log scores they can differ in the last bit and shift tau.
-    om.reconfig_length(l as i32);
-
-    let mut scores = Vec::with_capacity(n);
-
-    for _ in 0..n {
-        // Match C p7_Tau loop order: xfIID, then ForwardParser, then NullOne.
-        let dsq = random_seq(rng, l, &bg.f);
-        let sc = forward_filter_score(&dsq, l, &om);
-        // p7_ForwardParser throws eslERANGE on a NaN score (fwdback.c:1191),
-        // which p7_Tau propagates (evalues.c:433).
-        if sc.is_nan() {
-            return Err("forward score is NaN".to_string());
-        }
-        let null_sc = bg.null_one(l);
-        let bits = simulated_bitscore(sc, null_sc);
-        scores.push(bits);
-    }
-
-    // Fit Gumbel to Forward scores; esl_gumbel_FitComplete's eslENORESULT
-    // (evalues.c:437) is C's "failed to determine fwd tau". No finiteness
-    // filtering or minimum-count fallback, as in C.
-    let (gmu, glam) = stats::gumbel::fit_complete(&scores).map_err(|e| e.to_string())?;
-
-    // C code: tau = esl_gumbel_invcdf(1.0-tailp, gmu, glam) + (log(tailp) / lambda)
-    // First find x where Gumbel tail mass = tailp, then back up by log(tailp)/lambda
-    // to set the origin of the exponential tail to 1.0 instead of tailp.
-    let tau = stats::gumbel::invcdf(1.0 - tailp, gmu, glam) + (c_log_f64(tailp) / lambda);
-
-    Ok((tau as f32, lambda))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::random::Mt19937;
     use std::path::Path;
 
     #[test]
-    fn simulated_bitscore_uses_double_log2() {
-        let sc = 12.75_f32;
-        let null_sc = -3.125_f32;
-        let expected = (sc as f64 - null_sc as f64) / ESL_CONST_LOG2;
+    fn prepared_sampler_matches_both_random_streams() {
+        let amino = Bg::new(&Alphabet::amino());
+        let dna = Bg::new(&Alphabet::dna());
+        for weights in [amino.f.as_slice(), dna.f.as_slice(), &[0.0, 0.4, 0.6, 0.0]] {
+            let sampler = IidSampler::new(weights);
+            let mut mt = Mt19937::new(23);
+            let mut mt_reference = Mt19937::new(23);
+            let mut fast = MersenneTwister::new(23);
+            let mut fast_reference = MersenneTwister::new(23);
+            for _ in 0..10_000 {
+                assert_eq!(
+                    sampler.sample(mt.next_f64()),
+                    mt_reference.sample_residue(weights)
+                );
+                assert_eq!(
+                    sampler.sample(fast.next_f64()),
+                    fast_reference.sample_residue(weights)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simulated_bitscore_uses_float_subtraction_and_double_log2() {
+        let sc = 16.0_f32;
+        let null_sc = 1e-7_f32;
+        let expected = sc as f64 / ESL_CONST_LOG2;
 
         assert_eq!(
             simulated_bitscore(sc, null_sc).to_bits(),
@@ -502,9 +452,9 @@ mod tests {
 
 #[cfg(test)]
 mod lambda_test {
+    use super::p7_lambda_f64;
     use crate::alphabet::Alphabet;
     use crate::bg::Bg;
-    use crate::util::cmath::{c_log_f64, ESL_CONST_LOG2, ESL_CONST_LOG2R};
     use std::path::Path;
 
     #[test]
@@ -520,22 +470,7 @@ mod lambda_test {
         let abc = Alphabet::new(hmm.abc_type).unwrap();
         let bg = Bg::new(&abc);
 
-        // Compute H (mean relative entropy) in bits (log2) to match C
-        let mut h = 0.0_f64;
-        for node in 1..=hmm.m {
-            for x in 0..hmm.abc_k {
-                let p = hmm.mat[node][x] as f64;
-                let f = bg.f[x] as f64;
-                if p > 0.0 && f > 0.0 {
-                    h += p * c_log_f64(p / f) * ESL_CONST_LOG2R;
-                }
-            }
-        }
-        h /= hmm.m as f64;
-        let lambda = ESL_CONST_LOG2 + 1.44 / (hmm.m as f64 * h);
-        eprintln!("H={:.6} bits, lambda={:.5} (C expects 0.72049)", h, lambda);
-
-        // Lambda should be close to C's 0.72049
+        let lambda = p7_lambda_f64(&hmm, &bg);
         assert!(
             (lambda - 0.72049).abs() < 0.001,
             "lambda={} too far from C's 0.72049",

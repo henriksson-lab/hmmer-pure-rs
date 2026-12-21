@@ -1,9 +1,10 @@
 //! hmmbuild — build profile HMM(s) from multiple sequence alignment(s).
 
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
+use rayon::prelude::*;
 
 use hmmer_pure_rs::alphabet::AlphabetType;
 use hmmer_pure_rs::bg::Bg;
@@ -132,8 +133,8 @@ struct Args {
     #[arg(long = "seed", default_value = "42")]
     seed: u32,
 
-    /// Number of parallel CPU workers (accepted for C compatibility)
-    #[arg(long = "cpu", default_value = "2")]
+    /// Number of parallel CPU workers
+    #[arg(long = "cpu", value_parser = crate::subcmd::parse_cpu, allow_negative_numbers = true, default_value = "2")]
     cpu: usize,
 
     #[arg(
@@ -331,12 +332,13 @@ fn parse_pextend(s: &str) -> Result<f64, String> {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
+    let command = <Args as clap::CommandFactory>::command();
+    let args = crate::subcmd::prepare_cpu_args(&command, args);
     let seed_was_requested = args
         .iter()
         .any(|arg| arg == "--seed" || arg.starts_with("--seed="));
-    let cpu_was_requested = args
-        .iter()
-        .any(|arg| arg == "--cpu" || arg.starts_with("--cpu="));
+    let cpu_was_requested =
+        crate::subcmd::GivenOptions::new(&command, &args).is_used("--cpu", Some("2"));
     let wid_was_requested = args
         .iter()
         .any(|arg| arg == "--wid" || arg.starts_with("--wid="));
@@ -373,8 +375,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let mx_was_requested = args
         .iter()
         .any(|arg| arg == "--mx" || arg.starts_with("--mx="));
-    let args =
-        crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&args);
     let _stall_compat = args.stall;
 
@@ -501,10 +501,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     };
 
     // Build output file
-    let mut out_file = std::fs::File::create(&args.hmmfile).unwrap_or_else(|e| {
+    let out_file = std::fs::File::create(&args.hmmfile).unwrap_or_else(|e| {
         eprintln!("Error creating HMM file: {}", e);
         std::process::exit(1);
     });
+    let mut out_file = BufWriter::new(out_file);
 
     writeln!(
         summary,
@@ -807,10 +808,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
 
     let mut msa_out = args.msa_out.as_ref().map(|p| {
-        std::fs::File::create(p).unwrap_or_else(|e| {
+        let file = std::fs::File::create(p).unwrap_or_else(|e| {
             eprintln!("Error creating processed alignment output file: {}", e);
             std::process::exit(1);
-        })
+        });
+        BufWriter::new(file)
     });
     let mut options = BuildOptions::default();
     options.architecture = if args.hand {
@@ -884,100 +886,153 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     });
 
+    let workers = crate::subcmd::cap_worker_threads(args.cpu);
+    let pool = (workers > 1).then(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .start_handler(|_| crate::util::simd_env::init())
+            .build()
+            .unwrap_or_else(|e| {
+                crate::subcmd::p7_fail(format!("Could not start build workers: {e}"))
+            })
+    });
+    let batch_size = pool
+        .as_ref()
+        .map_or(1, |pool| pool.current_num_threads().saturating_mul(2));
+    let save_processed = msa_out.is_some();
+    let build = |alignment: msa::Msa| {
+        let built = model_builder.build_for_cli(&alignment, save_processed);
+        (alignment, built)
+    };
+
     let mut nnamed = 0usize;
     let mut idx = 0usize;
-    // C: hmmbuild.c serial_loop: read, name and build one alignment at a
-    // time, so a malformed later alignment fails after the earlier ones
-    // were built and reported.
-    while let Some(mut alignment) = afp
-        .read()
-        .unwrap_or_else(|e| crate::subcmd::exit_on_msa_error(e))
-    {
-        let alignment = &mut alignment;
-        if let Err(e) = alignment.validate_digitizable(&abc) {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
+    loop {
+        enum InputError {
+            Read(hmmer_pure_rs::errors::HmmerError),
+            Invalid(hmmer_pure_rs::errors::HmmerError),
+            Name(String),
+            MissingReference,
         }
-        if let Err(msg) = set_msa_name(
-            alignment,
-            idx + 1,
-            &mut nnamed,
-            args.name.as_deref(),
-            &args.msafile,
-        ) {
-            // p7_Fail("%s\n", errmsg)
-            eprintln!("\nError: {msg}\n");
-            std::process::exit(1);
+        let mut batch = Vec::new();
+        let mut error = None;
+        for offset in 0..batch_size {
+            let mut alignment = match afp.read() {
+                Ok(Some(alignment)) => alignment,
+                Ok(None) => break,
+                Err(e) => {
+                    error = Some(InputError::Read(e));
+                    break;
+                }
+            };
+            if let Err(e) = alignment.validate_digitizable(&abc) {
+                error = Some(InputError::Invalid(e));
+                break;
+            }
+            if let Err(msg) = set_msa_name(
+                &mut alignment,
+                idx + offset + 1,
+                &mut nnamed,
+                args.name.as_deref(),
+                &args.msafile,
+            ) {
+                error = Some(InputError::Name(msg));
+                break;
+            }
+            if args.hand && alignment.rf.is_none() && !(args.singlemx && alignment.nseq == 1) {
+                error = Some(InputError::MissingReference);
+                break;
+            }
+            batch.push(alignment);
         }
-        let alignment = &*alignment;
-        if args.hand && alignment.rf.is_none() {
-            eprintln!("Model file does not contain an RF line, required for --hand.");
-            std::process::exit(1);
-        }
-        if let Some(ref mut out) = msa_out {
-            model_builder
-                .write_processed_alignment(out, alignment)
+
+        // p7_Builder handles records independently. Keep the queue bounded
+        // and publish results in input order, including valid records before
+        // a later read or build failure.
+        let eof = batch.len() < batch_size;
+        let results: Vec<_> = match &pool {
+            Some(pool) => pool.install(|| batch.into_par_iter().map(build).collect()),
+            None => batch.into_iter().map(build).collect(),
+        };
+        for (alignment, built) in results {
+            let (mut hmm, processed) = built.unwrap_or_else(|e| {
+                let detail = crate::subcmd::error_detail(&e);
+                if !args.hand && detail.contains("has no consensus columns w/") {
+                    eprintln!("hmm construction error during trace counting");
+                }
+                crate::subcmd::p7_fail(format!("build failed: {detail}"))
+            });
+            if args.singlemx && alignment.nseq == 1 {
+                if let Some(name) = &args.name {
+                    hmm.name.clone_from(name);
+                }
+            }
+            let rel_entropy = mean_match_relative_entropy(&hmm, &bg);
+            // The summary describes the input MSA. The single-sequence
+            // builder normally names the output HMM after the sequence.
+            let description = alignment.desc.as_deref().unwrap_or("");
+            let table_name: &str = &alignment.name;
+            if abc.abc_type == AlphabetType::Amino {
+                writeln!(
+                    summary,
+                    "{:<5} {} {:>5} {:>5} {:>5} {} {} {}",
+                    idx + 1,
+                    hmmer_pure_rs::output::pad_right(table_name, 20),
+                    alignment.nseq,
+                    alignment.alen,
+                    hmm.m,
+                    fmt_width8_2(hmm.eff_nseq as f64),
+                    fmt_width6_3(rel_entropy as f64),
+                    description,
+                )
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            } else {
+                writeln!(
+                    summary,
+                    "{:<5} {} {:>5} {:>5} {:>5} {:>5} {} {} {}",
+                    idx + 1,
+                    hmmer_pure_rs::output::pad_right(table_name, 20),
+                    alignment.nseq,
+                    alignment.alen,
+                    hmm.m,
+                    hmm.max_length,
+                    fmt_width8_2(hmm.eff_nseq as f64),
+                    fmt_width6_3(rel_entropy as f64),
+                    description,
+                )
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            }
+
+            // Publish completed records before handling a later failure.
+            hmmfile::write_hmm(&mut out_file, &hmm)
+                .and_then(|()| out_file.flush().map_err(Into::into))
                 .unwrap_or_else(|e| {
-                    eprintln!("Error writing processed alignment: {e}");
+                    eprintln!("Error writing HMM: {}", e);
                     std::process::exit(1);
                 });
-        }
-        let hmm = model_builder.build(alignment).unwrap_or_else(|e| {
-            let detail = crate::subcmd::error_detail(&e);
-            // build.c:191: p7_Fastmodelmaker reports a failed matassign2hmm
-            // (here: no consensus columns) on stderr before the builder's
-            // own message; p7_Handmodelmaker does not.
-            if !args.hand && detail.contains("has no consensus columns w/") {
-                eprintln!("hmm construction error during trace counting");
+            if let (Some(out), Some(processed)) = (msa_out.as_mut(), processed) {
+                msa::write_stockholm_full(out, &processed, 200, None)
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                out.flush()
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
             }
-            // hmmbuild.c:1045: p7_Fail("build failed: %s", bld->errbuf).
-            eprintln!("\nError: build failed: {detail}");
-            std::process::exit(1);
-        });
-
-        let rel_entropy = mean_match_relative_entropy(&hmm, &bg);
-        let description = alignment.desc.as_deref().unwrap_or(""); // C prints msa->desc
-                                                                   // hmmbuild.c:1291-1311 prints msa->name here, not hmm->name. The two
-                                                                   // differ under --singlemx, where p7_SingleBuilder names the model after
-                                                                   // the sequence (seqmodel.c:88) while the table still shows the
-                                                                   // alignment's name (set by set_msa_name, including -n).
-        let table_name: &str = &alignment.name;
-        if abc.abc_type == AlphabetType::Amino {
-            writeln!(
-                summary,
-                "{:<5} {} {:>5} {:>5} {:>5} {} {} {}",
-                idx + 1,
-                hmmer_pure_rs::output::pad_right(table_name, 20),
-                alignment.nseq,
-                alignment.alen,
-                hmm.m,
-                fmt_width8_2(hmm.eff_nseq as f64),
-                fmt_width6_3(rel_entropy as f64),
-                description,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        } else {
-            writeln!(
-                summary,
-                "{:<5} {} {:>5} {:>5} {:>5} {:>5} {} {} {}",
-                idx + 1,
-                hmmer_pure_rs::output::pad_right(table_name, 20),
-                alignment.nseq,
-                alignment.alen,
-                hmm.m,
-                hmm.max_length,
-                fmt_width8_2(hmm.eff_nseq as f64),
-                fmt_width6_3(rel_entropy as f64),
-                description,
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+            idx += 1;
         }
 
-        hmmfile::write_hmm(&mut out_file, &hmm).unwrap_or_else(|e| {
-            eprintln!("Error writing HMM: {}", e);
+        if let Some(error) = error {
+            match error {
+                InputError::Read(e) => crate::subcmd::exit_on_msa_error(e),
+                InputError::Invalid(e) => eprintln!("Error: {e}"),
+                InputError::Name(msg) => eprintln!("\nError: {msg}\n"),
+                InputError::MissingReference => {
+                    eprintln!("Model file does not contain an RF line, required for --hand.")
+                }
+            }
             std::process::exit(1);
-        });
-        idx += 1;
+        }
+        if eof {
+            break;
+        }
     }
     writeln!(summary).unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 

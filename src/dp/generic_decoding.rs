@@ -6,7 +6,7 @@
 use crate::dp::gmx::*;
 use crate::errors::HmmerResult;
 use crate::profile::*;
-use crate::util::cmath::{c_exp_to_f32, c_expf_to_f32};
+use crate::util::cmath::{c_exp_f64, c_expf_to_f32};
 
 /// Posterior decoding of residue assignments from filled Forward/Backward matrices.
 ///
@@ -42,6 +42,16 @@ pub fn g_decoding(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> HmmerResu
 /// [`g_decoding`] without its argument checks, for callers that have
 /// already validated them (or built them consistently).
 pub(crate) fn g_decoding_unchecked(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut Gmx) -> f32 {
+    g_decoding_impl(gm, fwd, Some(bck), pp)
+}
+
+/// Reuse Backward as the posterior matrix, as C's gxf/gxb alignment does.
+pub(crate) fn g_decoding_in_place(gm: &Profile, fwd: &Gmx, bck: &mut Gmx) -> f32 {
+    g_decoding_impl(gm, fwd, None, bck)
+}
+
+#[inline]
+fn g_decoding_impl(gm: &Profile, fwd: &Gmx, bck: Option<&Gmx>, pp: &mut Gmx) -> f32 {
     let l = fwd.l;
     let m = gm.m;
     let overall_sc = fwd.xmx(l, P7G_C) + gm.xsc[P7P_C][P7P_MOVE];
@@ -49,75 +59,73 @@ pub(crate) fn g_decoding_unchecked(gm: &Profile, fwd: &Gmx, bck: &Gmx, pp: &mut 
     pp.m = m;
     pp.l = l;
 
+    let cells = (m + 1) * P7G_NSCELLS;
+    let fwd_stride = fwd.row_width() * P7G_NSCELLS;
+    let bck_stride = bck.map_or(0, |mx| mx.row_width() * P7G_NSCELLS);
+    let pp_stride = pp.row_width() * P7G_NSCELLS;
     // Row 0: all zero
-    pp.set_xmx(0, P7G_E, 0.0);
-    pp.set_xmx(0, P7G_N, 0.0);
-    pp.set_xmx(0, P7G_J, 0.0);
-    pp.set_xmx(0, P7G_B, 0.0);
-    pp.set_xmx(0, P7G_C, 0.0);
-    for k in 0..=m {
-        pp.set_mmx(0, k, 0.0);
-        pp.set_imx(0, k, 0.0);
-        pp.set_dmx(0, k, 0.0);
-    }
+    pp.xmx[..P7G_NXCELLS].fill(0.0);
+    pp.dp_mem[..cells].fill(0.0);
 
     for i in 1..=l {
+        let fwd_start = i * fwd_stride;
+        let bck_start = i * bck_stride;
+        let pp_start = i * pp_stride;
+        let fwd_row = fwd.dp_mem[fwd_start..fwd_start + cells]
+            .as_chunks::<P7G_NSCELLS>()
+            .0;
+        let bck_row = bck.map(|mx| {
+            mx.dp_mem[bck_start..bck_start + cells]
+                .as_chunks::<P7G_NSCELLS>()
+                .0
+        });
+        // The special cells are independent of the core cells. Read them
+        // while the Backward row is still intact.
+        let bck_specials = bck.unwrap_or(pp);
+        let n_pp = c_expf_to_f32(
+            fwd.xmx(i - 1, P7G_N) + bck_specials.xmx(i, P7G_N) + gm.xsc[P7P_N][P7P_LOOP]
+                - overall_sc,
+        );
+        let j_pp = c_expf_to_f32(
+            fwd.xmx(i - 1, P7G_J) + bck_specials.xmx(i, P7G_J) + gm.xsc[P7P_J][P7P_LOOP]
+                - overall_sc,
+        );
+        let c_pp = c_expf_to_f32(
+            fwd.xmx(i - 1, P7G_C) + bck_specials.xmx(i, P7G_C) + gm.xsc[P7P_C][P7P_LOOP]
+                - overall_sc,
+        );
+        let row = pp.dp_mem[pp_start..pp_start + cells]
+            .as_chunks_mut::<P7G_NSCELLS>()
+            .0;
+        row[0] = [0.0; P7G_NSCELLS];
+
         let mut denom = 0.0_f32;
-
-        pp.set_mmx(i, 0, 0.0);
-        pp.set_imx(i, 0, 0.0);
-        pp.set_dmx(i, 0, 0.0);
-
-        for k in 1..m {
-            let mm_pp = c_expf_to_f32(fwd.mmx(i, k) + bck.mmx(i, k) - overall_sc);
-            pp.set_mmx(i, k, mm_pp);
+        for (k, (cell, fwd)) in row[1..m].iter_mut().zip(&fwd_row[1..m]).enumerate() {
+            let backward = bck_row.map_or_else(|| *cell, |source| source[k + 1]);
+            let mm_pp = c_expf_to_f32(fwd[P7G_M] + backward[P7G_M] - overall_sc);
+            let im_pp = c_expf_to_f32(fwd[P7G_I] + backward[P7G_I] - overall_sc);
+            *cell = [mm_pp, im_pp, 0.0];
             denom += mm_pp;
-
-            let im_pp = c_expf_to_f32(fwd.imx(i, k) + bck.imx(i, k) - overall_sc);
-            pp.set_imx(i, k, im_pp);
             denom += im_pp;
-
-            pp.set_dmx(i, k, 0.0);
         }
 
-        let mm_pp = c_expf_to_f32(fwd.mmx(i, m) + bck.mmx(i, m) - overall_sc);
-        pp.set_mmx(i, m, mm_pp);
-        denom += mm_pp;
-        pp.set_imx(i, m, 0.0);
-        pp.set_dmx(i, m, 0.0);
-
-        // Special states
-        pp.set_xmx(i, P7G_E, 0.0);
-
-        let n_pp = c_expf_to_f32(
-            fwd.xmx(i - 1, P7G_N) + bck.xmx(i, P7G_N) + gm.xsc[P7P_N][P7P_LOOP] - overall_sc,
-        );
-        pp.set_xmx(i, P7G_N, n_pp);
-
-        let j_pp = c_expf_to_f32(
-            fwd.xmx(i - 1, P7G_J) + bck.xmx(i, P7G_J) + gm.xsc[P7P_J][P7P_LOOP] - overall_sc,
-        );
-        pp.set_xmx(i, P7G_J, j_pp);
-
-        pp.set_xmx(i, P7G_B, 0.0);
-
-        let c_pp = c_expf_to_f32(
-            fwd.xmx(i - 1, P7G_C) + bck.xmx(i, P7G_C) + gm.xsc[P7P_C][P7P_LOOP] - overall_sc,
-        );
-        pp.set_xmx(i, P7G_C, c_pp);
+        let backward_match = bck_row.map_or_else(|| row[m][P7G_M], |source| source[m][P7G_M]);
+        let last_match = c_expf_to_f32(fwd_row[m][P7G_M] + backward_match - overall_sc);
+        denom += last_match;
 
         denom += n_pp + j_pp + c_pp;
 
-        // Normalize
         let denom_inv = 1.0 / denom;
-        for k in 1..m {
-            pp.set_mmx(i, k, pp.mmx(i, k) * denom_inv);
-            pp.set_imx(i, k, pp.imx(i, k) * denom_inv);
+        for cell in &mut row[1..m] {
+            cell[P7G_M] *= denom_inv;
+            cell[P7G_I] *= denom_inv;
         }
-        pp.set_mmx(i, m, pp.mmx(i, m) * denom_inv);
-        pp.set_xmx(i, P7G_N, pp.xmx(i, P7G_N) * denom_inv);
-        pp.set_xmx(i, P7G_J, pp.xmx(i, P7G_J) * denom_inv);
-        pp.set_xmx(i, P7G_C, pp.xmx(i, P7G_C) * denom_inv);
+        row[m] = [last_match * denom_inv, 0.0, 0.0];
+        pp.set_xmx(i, P7G_E, 0.0);
+        pp.set_xmx(i, P7G_B, 0.0);
+        pp.set_xmx(i, P7G_N, n_pp * denom_inv);
+        pp.set_xmx(i, P7G_J, j_pp * denom_inv);
+        pp.set_xmx(i, P7G_C, c_pp * denom_inv);
     }
 
     overall_sc
@@ -177,13 +185,13 @@ pub(crate) fn domain_decoding(
     for i in 1..=l {
         // B-state posterior at position i-1 (B at i-1 leads to M_1 at i)
         // In generic log-space: exp(fwd_B[i-1] + bck_B[i-1] - overall_sc)
-        let b_post =
-            c_exp_to_f32((fwd.xmx(i - 1, P7G_B) + bck.xmx(i - 1, P7G_B) - overall_sc) as f64);
-        btot[i] = btot[i - 1] + b_post;
+        let b_log = fwd.xmx(i - 1, P7G_B) + bck.xmx(i - 1, P7G_B) - overall_sc;
+        // C uses double exp() and adds to the cumulative total before rounding.
+        btot[i] = (f64::from(btot[i - 1]) + c_exp_f64(b_log as f64)) as f32;
 
         // E-state posterior at position i
-        let e_post = c_exp_to_f32((fwd.xmx(i, P7G_E) + bck.xmx(i, P7G_E) - overall_sc) as f64);
-        etot[i] = etot[i - 1] + e_post;
+        let e_log = fwd.xmx(i, P7G_E) + bck.xmx(i, P7G_E) - overall_sc;
+        etot[i] = (f64::from(etot[i - 1]) + c_exp_f64(e_log as f64)) as f32;
 
         // mocc = 1 - P(N loop) - P(J loop) - P(C loop)
         let n_post = c_expf_to_f32(
@@ -211,6 +219,27 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn domain_totals_round_after_adding_the_posterior() {
+        let abc = Alphabet::amino();
+        let mut gm = Profile::new(1, &abc);
+        gm.xsc[P7P_C][P7P_MOVE] = 0.0;
+        let mut fwd = Gmx::new(1, 2);
+        let mut bck = Gmx::new(1, 2);
+        fwd.l = 2;
+        fwd.set_xmx(2, P7G_C, 0.0);
+        for (i, log_posterior) in [-0.1, -0.4].into_iter().enumerate() {
+            fwd.set_xmx(i, P7G_B, log_posterior);
+            bck.set_xmx(i, P7G_B, 0.0);
+            fwd.set_xmx(i + 1, P7G_E, log_posterior);
+            bck.set_xmx(i + 1, P7G_E, 0.0);
+        }
+
+        let (btot, etot, _) = domain_decoding(&gm, &fwd, &bck);
+        assert_eq!(btot[2].to_bits(), 0x3fc9_9ec3);
+        assert_eq!(etot[2].to_bits(), 0x3fc9_9ec3);
+    }
+
+    #[test]
     fn test_decoding_basic() {
         crate::logsum::p7_flogsuminit();
         let hmm = crate::hmmfile::read_hmm_file(Path::new(concat!(
@@ -229,14 +258,26 @@ mod tests {
         let dsq = abc.digitize(b"ACDEFGHIKLMNPQRSTVWY");
         let l = dsq.len() - 2;
 
-        let mut gx_fwd = Gmx::new(gm.m, l);
+        let mut gx_fwd = Gmx::new(gm.m + 1, l);
         g_forward_unchecked(&dsq, l, &gm, &mut gx_fwd);
 
-        let mut gx_bck = Gmx::new(gm.m, l);
+        let mut gx_bck = Gmx::new(gm.m + 2, l);
         g_backward_unchecked(&dsq, l, &gm, &mut gx_bck);
 
-        let mut pp = Gmx::new(gm.m, l);
-        g_decoding_unchecked(&gm, &gx_fwd, &gx_bck, &mut pp);
+        let mut pp = Gmx::new(gm.m + 3, l);
+        let separate = g_decoding_unchecked(&gm, &gx_fwd, &gx_bck, &mut pp);
+        let reused = g_decoding_in_place(&gm, &gx_fwd, &mut gx_bck);
+        assert_eq!(separate.to_bits(), reused.to_bits());
+        for i in 0..=l {
+            for state in 0..P7G_NXCELLS {
+                assert_eq!(pp.xmx(i, state).to_bits(), gx_bck.xmx(i, state).to_bits());
+            }
+            for k in 0..=gm.m {
+                assert_eq!(pp.mmx(i, k).to_bits(), gx_bck.mmx(i, k).to_bits());
+                assert_eq!(pp.imx(i, k).to_bits(), gx_bck.imx(i, k).to_bits());
+                assert_eq!(pp.dmx(i, k).to_bits(), gx_bck.dmx(i, k).to_bits());
+            }
+        }
 
         // Posterior probabilities should be between 0 and 1
         let mocc = domain_occupancy(&pp);

@@ -399,10 +399,11 @@ pub(crate) fn write_nhmmscan_stdout_hits(
             let indicator = if dom.is_included { "!" } else { "?" };
             let hmm_left = if hmmfrom == 1 { '[' } else { '.' };
             let hmm_right = if hmmto == hit.n { ']' } else { '.' };
-            let ali_left = '.';
-            let ali_right = '.';
-            let env_left = '.';
-            let env_right = '.';
+            let ali_left = if dom.iali == 1 { '[' } else { '.' };
+            // C nhmmscan sets the alignment display's L to the model length.
+            let ali_right = if dom.jali == hit.n as i64 { ']' } else { '.' };
+            let env_left = if dom.ienv == 1 { '[' } else { '.' };
+            let env_right = if dom.jenv == hit.n as i64 { ']' } else { '.' };
             let acc = dom.oasc / (1.0 + (dom.jenv - dom.ienv).abs() as f32);
             writeln!(
                 out,

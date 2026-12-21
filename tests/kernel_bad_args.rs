@@ -10,7 +10,7 @@ use hmmer_pure_rs::dp::generic_msv::g_msv;
 use hmmer_pure_rs::dp::generic_null2::{null2_by_expectation, null2_by_trace, null2_score};
 use hmmer_pure_rs::dp::generic_optacc::{g_oa_trace, g_optimal_accuracy, pp_to_char};
 use hmmer_pure_rs::dp::generic_viterbi::g_viterbi;
-use hmmer_pure_rs::dp::gmx::{Gmx, P7G_C, P7G_M, P7G_NSCELLS, P7G_NXCELLS};
+use hmmer_pure_rs::dp::gmx::{Gmx, P7G_C, P7G_I, P7G_J, P7G_M, P7G_N, P7G_NSCELLS, P7G_NXCELLS};
 use hmmer_pure_rs::hmm::Hmm;
 use hmmer_pure_rs::profile::{profile_config, Profile, P7_LOCAL};
 use hmmer_pure_rs::simd::oprofile::OProfile;
@@ -140,6 +140,41 @@ fn matrix_allocation_rejects_overflow_and_getters_are_checked() {
     assert!(ProbMx::new(usize::MAX).is_err());
     assert!(ProbMx::new_full(usize::MAX, 1).is_err());
     assert!(ProbMx::new_full(1, usize::MAX).is_err());
+}
+
+#[test]
+fn generic_oa_trace_annotations_follow_the_emitted_residues() {
+    let (_, abc, _, gm) = model();
+    let (dsq, l) = target(&abc);
+    let [mut fwd, mut bck, mut pp, mut ox] =
+        std::array::from_fn(|_| Gmx::try_new(gm.m, l).unwrap());
+    g_forward(&dsq, l, &gm, &mut fwd).unwrap();
+    g_backward(&dsq, l, &gm, &mut bck).unwrap();
+    g_decoding(&gm, &fwd, &bck, &mut pp).unwrap();
+    g_optimal_accuracy(&gm, &pp, &mut ox).unwrap();
+
+    let tr = g_oa_trace(&gm, &pp, &ox).unwrap();
+    let posteriors = tr.pp.as_ref().unwrap();
+    let mut previous_residue = 0;
+    for (z, &probability) in posteriors.iter().enumerate() {
+        let i = tr.i[z];
+        let k = tr.k[z];
+        let expected = match tr.st[z] {
+            State::M => pp.cell(i, k, P7G_M),
+            State::I => pp.cell(i, k, P7G_I),
+            State::N if i > 0 => pp.special(i, P7G_N),
+            State::J if i > 0 => pp.special(i, P7G_J),
+            State::C if i > 0 => pp.special(i, P7G_C),
+            _ => Some(0.0),
+        };
+        assert_eq!(Some(probability), expected, "trace position {z}");
+        if i > 0 {
+            assert_eq!(i, previous_residue + 1);
+            previous_residue = i;
+        }
+    }
+    assert_eq!((tr.m, tr.l, posteriors.len()), (gm.m, l, tr.n));
+    assert_eq!(previous_residue, l);
 }
 
 #[test]

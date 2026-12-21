@@ -7,17 +7,14 @@ use std::path::PathBuf;
 use clap::Parser;
 
 use crate::subcmd::{GivenOptions, HEADER_RULE};
-use hmmer_pure_rs::alphabet::Alphabet;
-use hmmer_pure_rs::bg::Bg;
 use hmmer_pure_rs::errors::HmmerError;
-use hmmer_pure_rs::hmmfile_binary;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::output::{fmt_fixed0, fmt_g};
 use hmmer_pure_rs::pipeline::{ModelCutoff, PipelineOptions, Threshold};
 use hmmer_pure_rs::pressed;
 use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
-use hmmer_pure_rs::{HmmDatabase, NucleotideScanOptions, NucleotideScanner, Strands};
+use hmmer_pure_rs::{scan::PressedNucleotideScanner, NucleotideScanOptions, Strands};
 
 #[derive(Parser)]
 #[command(
@@ -113,6 +110,9 @@ struct Args {
     #[arg(short = 'Z', value_parser = parse_positive_f64)]
     z_value: Option<f64>,
 
+    #[command(flatten)]
+    _domain_options: crate::subcmd::nhmmer::IgnoredDomainOptions,
+
     /// Random number seed
     #[arg(long = "seed", default_value = "42")]
     seed: u32,
@@ -150,7 +150,7 @@ struct Args {
     bgfile: Option<PathBuf>,
 
     /// Number of CPU threads
-    #[arg(long = "cpu", default_value = "0")]
+    #[arg(long = "cpu", value_parser = crate::subcmd::parse_cpu, allow_negative_numbers = true, default_value = "0")]
     cpu: usize,
 
     /// Save per-sequence hits to tabular file
@@ -239,11 +239,8 @@ fn parse_window_beta(s: &str) -> Result<f64, String> {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let cmdline = args.join(" ");
     let table_cmdline = normalize_nhmmscan_table_cmdline(&cmdline);
-    let raw_args = hmmer_pure_rs::util::apply_hmmer_ncpu_env_default(args);
-    let raw_args = crate::subcmd::expand_long_option_abbrevs(
-        &<Args as clap::CommandFactory>::command(),
-        raw_args,
-    );
+    let raw_args =
+        crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
     let args = Args::parse_from(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
     // nhmmscan.c: decode --qformat.
@@ -261,16 +258,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     logsum::p7_flogsuminit();
 
-    if args.cpu > 0 {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(args.cpu)
-            .start_handler(|_| hmmer_pure_rs::util::simd_env::init())
-            .build_global()
-            .ok();
-    }
-
     // C nhmmscan requires a pressed HMM database and refuses plain ASCII HMMs.
-    let pressed_available = pressed::pressed_db_available(&args.hmmdb).unwrap_or_else(|e| {
+    let database = crate::subcmd::resolve_scan_database_path(&args.hmmdb);
+    let pressed_available = pressed::pressed_db_sidecars_complete(&database).unwrap_or_else(|e| {
         eprintln!("Error opening pressed HMM database: {}", e);
         std::process::exit(1);
     });
@@ -281,30 +271,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
         std::process::exit(1);
     }
-    let h3m_path = pressed::pressed_h3m_path(&args.hmmdb);
-    let hmms = hmmfile_binary::read_binary_hmm_file(&h3m_path).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM database: {}", e);
-        std::process::exit(1);
-    });
-    let pressed_oprofiles = pressed::read_pressed_oprofiles(&args.hmmdb).unwrap_or_else(|e| {
-        eprintln!("Error reading pressed optimized profiles: {}", e);
-        std::process::exit(1);
-    });
-    let db = HmmDatabase::from_pressed_parts(hmms, pressed_oprofiles).unwrap_or_else(|e| {
-        eprintln!("Error reading pressed optimized profiles: {}", e);
-        std::process::exit(1);
-    });
-    // --bgfile is read with the database's alphabet.
-    let background = args.bgfile.as_ref().and_then(|path| {
-        let abc_type = db.hmms().first()?.abc_type;
-        let abc = Alphabet::new(abc_type).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
-        let mut bg = Bg::new(&abc);
-        if let Err(e) = bg.read_file(&abc, path) {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        }
-        Some(bg)
-    });
     let mut options = NucleotideScanOptions::default();
     options.pipeline = pipeline_options(&args);
     options.strands = match (args.watson, args.crick) {
@@ -312,22 +278,26 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         (false, true) => Strands::Reverse,
         _ => Strands::Both,
     };
-    options.background = background;
-    // `--cpu 0` scores the models on this thread; otherwise on the global
-    // pool built above.
-    options.threads = if args.cpu == 0 { 1 } else { 0 };
-    let scanner = NucleotideScanner::with_options(db, options).unwrap_or_else(|e| {
-        let detail = crate::subcmd::error_detail(&e);
-        match e {
-            HmmerError::MissingCutoff(_) => eprintln!("Error: {detail}"),
-            // nhmmscan.c:360: the MAXL check.
-            HmmerError::Format(_) if detail.starts_with("No MAXL") => {
-                eprintln!("\nError: {detail}")
+    let workers = crate::subcmd::cap_worker_threads(args.cpu);
+    let mut scanner =
+        PressedNucleotideScanner::open(&database, options, workers).unwrap_or_else(|e| {
+            let detail = crate::subcmd::error_detail(&e);
+            match e {
+                HmmerError::MissingCutoff(_) => eprintln!("Error: {detail}"),
+                // nhmmscan.c:360: the MAXL check.
+                HmmerError::Format(_) if detail.starts_with("No MAXL") => {
+                    eprintln!("\nError: {detail}")
+                }
+                _ => eprintln!("Error reading HMM database: {detail}"),
             }
-            _ => eprintln!("Error reading HMM database: {detail}"),
-        }
-        std::process::exit(1);
-    });
+            std::process::exit(1);
+        });
+
+    if let Some(path) = args.bgfile.as_deref() {
+        scanner
+            .read_background(path)
+            .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+    }
 
     // nhmmscan.c: open the query sequence file once the database's alphabet is
     // known, before the output files and the header.
@@ -766,12 +736,11 @@ mod tests {
             Some(ModelCutoff::Gathering)
         );
 
-        assert!(
-            Args::try_parse_from(["nhmmscan", "--domZ", "1", "models.hmm", "queries.fa"]).is_err()
-        );
-        assert!(
-            Args::try_parse_from(["nhmmscan", "--domE", "1", "models.hmm", "queries.fa"]).is_err()
-        );
+        for flag in ["--domZ", "--domE", "--domT", "--incdomE", "--incdomT"] {
+            assert!(
+                Args::try_parse_from(["nhmmscan", flag, "1", "models.hmm", "queries.fa"]).is_ok()
+            );
+        }
     }
 
     #[test]

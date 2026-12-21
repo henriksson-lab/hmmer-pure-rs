@@ -2566,7 +2566,7 @@ fn nhmmscan_no_reported_hits_uses_c_style_no_hit_sentinel() {
 fn nhmmer_and_nhmmscan_bgfile_changes_dna_tblout_scores() {
     let dir = tempfile::tempdir().unwrap();
     let bgfile = dir.path().join("biased.bg");
-    std::fs::write(&bgfile, "DNA\nA 0.7\nC 0.1\nG 0.1\nT 0.1\n").unwrap();
+    std::fs::write(&bgfile, "DNA\nA 0.4\nC 0.2\nG 0.2\nT 0.2\n").unwrap();
 
     let nhmmer_default = dir.path().join("nhmmer-default.tbl");
     let nhmmer_custom = dir.path().join("nhmmer-custom.tbl");
@@ -3593,7 +3593,7 @@ fn hmmsearch_model_specific_cutoffs_accept_annotated_models_and_reject_missing_c
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("GA cutoff not set in model for model test"));
+    assert!(stderr.contains("GA bit thresholds unavailable on model test"));
 }
 
 #[test]
@@ -4102,11 +4102,13 @@ fn nhmmscan_rejects_models_without_maxl_like_bundled_c() {
 }
 
 #[test]
-fn nhmmer_writes_alignment_hmmout_and_aliscoresout_artifacts() {
+fn nhmmer_writes_alignment_artifacts_without_touching_hmmout_for_prebuilt_queries() {
     let dir = tempfile::tempdir().unwrap();
     let ali = dir.path().join("hits.sto");
     let hmmout = dir.path().join("query.hmm");
     let aliscores = dir.path().join("ali.scores");
+    let existing = b"existing output\n";
+    std::fs::write(&hmmout, existing).unwrap();
     let output = Command::new(hmmer())
         .args([
             "nhmmer",
@@ -4151,11 +4153,7 @@ fn nhmmer_writes_alignment_hmmout_and_aliscoresout_artifacts() {
     assert!(msa.contains("humanchr1_frag/"), "{msa}");
     assert!(msa.trim_end().ends_with("//"), "{msa}");
 
-    let hmm = std::fs::read_to_string(hmmout).unwrap();
-    assert!(hmm.starts_with("HMMER3/f "), "{hmm}");
-    assert!(hmm.contains("NAME  MADE1\n"), "{hmm}");
-    assert!(hmm.contains("ACC   DF0000629.2\n"), "{hmm}");
-    assert!(hmm.trim_end().ends_with("//"), "{hmm}");
+    assert_eq!(std::fs::read(hmmout).unwrap(), existing);
 
     let scores = std::fs::read_to_string(aliscores).unwrap();
     assert!(scores.contains("MADE1 humanchr1_frag "), "{scores}");
@@ -4173,9 +4171,34 @@ fn nhmmer_w_beta_recomputes_hmmout_max_length() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("nhmmer.out");
     let hmmout = dir.path().join("query.hmm");
+    let base_hmmout = dir.path().join("base.hmm");
+    let query = dir.path().join("query.fa");
     let beta = 0.5_f64;
-    let input_hmm = "hmmer/tutorial/MADE1.hmm";
-    let original = hmmer_pure_rs::hmmfile::read_hmm_file_auto(std::path::Path::new(input_hmm))
+    std::fs::write(
+        &query,
+        b">query\nGGGTTGGACCACTCAGGTACTCTAGATTCGTTGGCCAGTATAATGTGATTATGTAAAAAACAGTGTCCCTTTGTCATGCG\n",
+    )
+    .unwrap();
+    let query = query.to_str().unwrap();
+    let baseline = Command::new(hmmer())
+        .args([
+            "nhmmer",
+            "--cpu",
+            "0",
+            "--noali",
+            "--hmmout",
+            base_hmmout.to_str().unwrap(),
+            query,
+            query,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        baseline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&baseline.stderr)
+    );
+    let original = hmmer_pure_rs::hmmfile::read_hmm_file_auto(&base_hmmout)
         .unwrap()
         .remove(0);
     let expected_maxl = hmmer_pure_rs::builder::max_length_from_beta(&original, beta);
@@ -4192,8 +4215,8 @@ fn nhmmer_w_beta_recomputes_hmmout_max_length() {
             hmmout.to_str().unwrap(),
             "--w_beta",
             "0.5",
-            input_hmm,
-            "hmmer/tutorial/dna_target.fa",
+            query,
+            query,
         ])
         .output()
         .unwrap();
@@ -4893,6 +4916,112 @@ fn nhmmer_autodetects_makehmmerdb_fmindex_targets() {
     assert!(!stdout.contains("# target format asserted:          fmindex\n"));
     assert!(stdout.contains("Target sequences:                          1"));
     assert!(stdout.contains("humanchr1_frag"), "{stdout}");
+}
+
+const SYNTHETIC_DNA_MOTIF: &str =
+    "GGGTTGGACCACTCAGGTACTCTAGATTCGTTGGCCAGTATAATGTGATTATGTAAAAAACAGTGTCCCTTTGTCATGCG";
+
+#[test]
+fn nhmmer_alignment_output_makes_duplicate_hit_names_unique() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = dir.path().join("query.fa");
+    let target = dir.path().join("target.fa");
+    let c_sto = dir.path().join("c.sto");
+    let rust_sto = dir.path().join("rust.sto");
+    let motif = SYNTHETIC_DNA_MOTIF;
+    std::fs::write(&query, format!(">query\n{motif}\n")).unwrap();
+    std::fs::write(
+        &target,
+        format!(">same first\n{motif}\n>same second\n{motif}\n>unique third\n{motif}\n"),
+    )
+    .unwrap();
+
+    let c_bin = format!("{}/hmmer/src/nhmmer", project_root());
+    for (program, prefix, alignment) in [
+        (c_bin.as_str(), &[][..], &c_sto),
+        (hmmer(), &["nhmmer"][..], &rust_sto),
+    ] {
+        let output = Command::new(program)
+            .args(prefix)
+            .args(["--cpu", "0", "--watson", "--noali", "-A"])
+            .arg(alignment)
+            .arg(&query)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains("\n//\n# Alignment of 3 hits satisfying inclusion thresholds"));
+    }
+
+    let expected = std::fs::read_to_string(c_sto).unwrap();
+    assert!(expected.contains("# WARNING: seq names have been made unique"));
+    assert!(expected.contains("#=GS 0|same/1-80"));
+    assert!(expected.contains("#=GS 1|same/1-80"));
+    assert!(expected.contains("#=GS 2|unique/1-80"));
+    assert_eq!(std::fs::read_to_string(rust_sto).unwrap(), expected);
+}
+
+#[test]
+fn nhmmer_threaded_short_target_batches_match_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let query = dir.path().join("query.fa");
+    let target = dir.path().join("target.fa");
+    let motif = SYNTHETIC_DNA_MOTIF;
+    std::fs::write(&query, format!(">query\n{motif}\n")).unwrap();
+    let mut fasta = Vec::new();
+    for index in 0..2005 {
+        let sequence = if matches!(index, 0 | 999 | 1000 | 1999 | 2000) {
+            motif
+        } else {
+            "A"
+        };
+        writeln!(fasta, ">s{index:04}\n{sequence}").unwrap();
+    }
+    std::fs::write(&target, fasta).unwrap();
+    let c_bin = format!("{}/hmmer/src/nhmmer", project_root());
+    let run = |program: &str, prefix: &[&str], threads: &str| {
+        let table = dir.path().join("hits.tbl");
+        let output = Command::new(program)
+            .args(prefix)
+            .args(["--cpu", threads, "--noali", "--watson", "--tblout"])
+            .arg(&table)
+            .arg(&query)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = String::from_utf8(output.stdout).unwrap();
+        let rows = std::fs::read_to_string(table).unwrap();
+        (
+            report
+                .lines()
+                .filter(|line| {
+                    !line.contains("CPU time")
+                        && !line.contains("Mc/sec")
+                        && !line.starts_with("# number of worker threads")
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            rows.lines()
+                .filter(|line| !line.starts_with('#'))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+    for threads in ["1", "2"] {
+        let c = run(&c_bin, &[], threads);
+        assert_eq!(c.1.lines().count(), 5);
+        assert_eq!(run(hmmer(), &["nhmmer"], threads), c);
+    }
 }
 
 #[test]
@@ -6582,11 +6711,13 @@ fn hmmsim_writes_statistical_output_artifacts() {
     assert_eq!(xbytes.len(), 6 * std::mem::size_of::<f64>());
 
     let atext = std::fs::read_to_string(&afile).unwrap();
-    assert!(atext.starts_with("# fn3\n# alilen bitscore\n"));
-    assert_eq!(
-        atext.lines().filter(|line| !line.starts_with('#')).count(),
-        6
-    );
+    assert_eq!(atext.lines().count(), 6);
+    for row in atext.lines() {
+        let (length, bits) = row.split_once("  ").unwrap();
+        assert!(length.parse::<usize>().is_ok(), "{row}");
+        assert!(bits.parse::<f64>().is_ok(), "{row}");
+        assert_eq!(bits.rsplit_once('.').unwrap().1.len(), 3, "{row}");
+    }
 }
 
 #[test]
@@ -7127,14 +7258,25 @@ fn hmmfetch_accepts_stdin_sources_and_multifetch_output_file() {
     assert!(!stdout.contains("Retrieved 1 HMMs."), "{stdout}");
 }
 
+fn write_fetch_database(path: &std::path::Path) {
+    use hmmer_pure_rs::hmmfile::{read_hmm_file_auto, write_hmms, HmmOutputFormat};
+    let hmms = ["hmmer/testsuite/Caudal_act.hmm", "hmmer/tutorial/fn3.hmm"]
+        .iter()
+        .flat_map(|path| read_hmm_file_auto(std::path::Path::new(path)).unwrap())
+        .collect::<Vec<_>>();
+    write_hmms(
+        &mut std::fs::File::create(path).unwrap(),
+        &hmms,
+        HmmOutputFormat::default(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn hmmfetch_keyfile_uses_file_order_without_index_and_ignores_missing_keys() {
     let dir = tempfile::tempdir().unwrap();
     let multi_hmm = dir.path().join("multi.hmm");
-    let mut hmms = std::fs::read("hmmer/testsuite/Caudal_act.hmm").unwrap();
-    hmms.extend_from_slice(&std::fs::read("hmmer/tutorial/fn3.hmm").unwrap());
-    std::fs::write(&multi_hmm, hmms).unwrap();
-
+    write_fetch_database(&multi_hmm);
     let reverse_keys = dir.path().join("reverse.keys");
     std::fs::write(&reverse_keys, "fn3\nCaudal_act\n").unwrap();
     let output = Command::new(hmmer())
@@ -7301,9 +7443,7 @@ fn hmmfetch_indexes_binary_h3m_and_fetches_by_accession() {
 fn hmmfetch_uses_existing_ssi_for_random_access() {
     let dir = tempfile::tempdir().unwrap();
     let hmm_path = dir.path().join("multi.hmm");
-    let mut hmms = std::fs::read("hmmer/testsuite/Caudal_act.hmm").unwrap();
-    hmms.extend_from_slice(&std::fs::read("hmmer/tutorial/fn3.hmm").unwrap());
-    std::fs::write(&hmm_path, hmms).unwrap();
+    write_fetch_database(&hmm_path);
 
     let index = Command::new(hmmer())
         .args(["fetch", "--index", hmm_path.to_str().unwrap()])
@@ -7504,6 +7644,82 @@ fn hmmstat_20aa_stdout_matches_golden() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let golden = std::fs::read_to_string("tests/golden/hmmstat_20aa.stdout").unwrap();
     assert_eq!(stdout, golden);
+}
+
+#[test]
+fn hmmstat_one_node_prints_c_position_entropy() {
+    let dir = tempfile::tempdir().unwrap();
+    let alignment = dir.path().join("one.sto");
+    let model = dir.path().join("one.hmm");
+    std::fs::write(
+        &alignment,
+        b"# STOCKHOLM 1.0\n#=GF ID one\na ACDEFGHIKLMNPQRSTVWY\nb ACDEFGHIKLMNPQRSTVWY\n#=GC RF x...................\n//\n",
+    )
+    .unwrap();
+    let built = Command::new(c_hmmbuild())
+        .args(["--amino", "--hand", "--cpu", "0"])
+        .args([&model, &alignment])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let c = Command::new(format!("{}/hmmer/src/hmmstat", project_root()))
+        .arg(&model)
+        .output()
+        .unwrap();
+    let rust = Command::new(hmmer())
+        .arg("hmmstat")
+        .arg(&model)
+        .output()
+        .unwrap();
+    assert!(c.status.success(), "{c:?}");
+    assert!(rust.status.success(), "{rust:?}");
+    assert!(String::from_utf8_lossy(&rust.stdout).contains(" -nan "));
+    assert_eq!(rust.stdout, c.stdout);
+}
+
+#[test]
+fn hmmalign_and_hmmemit_project_model_masks_like_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("masked.hmm");
+    let targets = dir.path().join("targets.fa");
+    let mut hmm = hmmer_pure_rs::hmmfile::read_first_hmm_file_auto(std::path::Path::new(
+        "hmmer/testsuite/20aa.hmm",
+    ))
+    .unwrap();
+    let mut mask = vec![b'-'; hmm.m + 1];
+    mask[0] = b' ';
+    mask[2] = b'm';
+    mask[hmm.m] = b'm';
+    hmm.mm = Some(mask);
+    hmm.flags |= P7H_MMASK;
+    hmmer_pure_rs::hmmfile::write_hmm(&mut std::fs::File::create(&model).unwrap(), &hmm).unwrap();
+    std::fs::write(&targets, b">sequence\nACDEFGHIKLMNPQRSTVWY\n").unwrap();
+
+    for (command, args) in [
+        ("hmmalign", vec![model.as_os_str(), targets.as_os_str()]),
+        (
+            "hmmemit",
+            ["-a", "--seed", "23", "-N", "3"]
+                .into_iter()
+                .map(std::ffi::OsStr::new)
+                .chain([model.as_os_str()])
+                .collect(),
+        ),
+    ] {
+        let c = Command::new(format!("{}/hmmer/src/{command}", project_root()))
+            .args(&args)
+            .output()
+            .unwrap();
+        let rust = Command::new(hmmer())
+            .arg(command)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(c.status.success(), "{c:?}");
+        assert!(rust.status.success(), "{rust:?}");
+        assert!(String::from_utf8_lossy(&rust.stdout).contains("#=GC MM"));
+        assert_eq!(rust.stdout, c.stdout, "{command}");
+    }
 }
 
 #[test]
@@ -8045,6 +8261,48 @@ fn hmmbuild_processed_msa_uses_builder_architecture_not_input_rf() {
     assert!(processed.contains("#=GC RF xxxxxxxxxxxx\n"), "{processed}");
     let hmm = std::fs::read_to_string(hmm_out).unwrap();
     assert!(hmm.contains("LENG  12\n"), "{hmm}");
+}
+
+#[test]
+fn hmmbuild_model_mask_matches_c_emissions_and_processed_alignment() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("masked.sto");
+    let rust_hmm = dir.path().join("rust.hmm");
+    let c_hmm = dir.path().join("c.hmm");
+    let rust_msa = dir.path().join("rust.sto");
+    let c_msa = dir.path().join("c.sto");
+    std::fs::write(
+        &input,
+        b"# STOCKHOLM 1.0\n#=GF ID masked\na ACDEFGHIKLMNPQRSTVWY\nb ACDEFGHIKLMNPQRSTVWY\n#=GC MM .m........m........m\n#=GC RF xxxxxxxxxxxxxxxxxxxx\n//\n",
+    )
+    .unwrap();
+    let options = ["--amino", "--hand", "--wnone", "--cpu", "0", "-O"];
+    let rust = Command::new(hmmer())
+        .arg("hmmbuild")
+        .args(options)
+        .args([&rust_msa, &rust_hmm, &input])
+        .output()
+        .unwrap();
+    let c = Command::new(c_hmmbuild())
+        .args(options)
+        .args([&c_msa, &c_hmm, &input])
+        .output()
+        .unwrap();
+    assert!(rust.status.success(), "{rust:?}");
+    assert!(c.status.success(), "{c:?}");
+    let processed = std::fs::read_to_string(rust_msa).unwrap();
+    assert!(processed.contains("AXDEFGHIKLXNPQRSTVWX"), "{processed}");
+    assert_eq!(processed, std::fs::read_to_string(c_msa).unwrap());
+
+    let rust_text = std::fs::read_to_string(rust_hmm).unwrap();
+    let c_text = std::fs::read_to_string(c_hmm).unwrap();
+    assert_eq!(
+        rust_text.lines().collect::<Vec<_>>(),
+        c_text
+            .lines()
+            .filter(|line| !line.starts_with("DATE "))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -9158,6 +9416,50 @@ fn alimask_report_stdout_stderr_and_o_match_c_shape() {
 }
 
 #[test]
+fn alimask_preserves_double_precision_fragment_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let sto = dir.path().join("fragment.sto");
+    let full = "ACDEFGHIKLMNPQRSTVWY".repeat(3);
+    std::fs::write(
+        &sto,
+        format!(
+            "# STOCKHOLM 1.0\nfull {}\nshort {}{}\n//\n",
+            &full[..50],
+            "-".repeat(21),
+            &full[21..50]
+        ),
+    )
+    .unwrap();
+    let options = [
+        "--amino",
+        "--wnone",
+        "--symfrac",
+        "0.75",
+        "--fragthresh",
+        "0.58",
+        "--model2ali",
+        "1..1",
+    ];
+    let rust = Command::new(hmmer())
+        .arg("alimask")
+        .args(options)
+        .arg(&sto)
+        .output()
+        .unwrap();
+    let c = Command::new(c_alimask())
+        .args(options)
+        .arg(&sto)
+        .output()
+        .unwrap();
+    assert!(rust.status.success(), "{rust:?}");
+    assert!(c.status.success(), "{c:?}");
+    let rust = String::from_utf8(rust.stdout).unwrap();
+    let c = String::from_utf8(c.stdout).unwrap();
+    assert!(rust.lines().last().unwrap().contains("22..22"));
+    assert_eq!(rust.lines().last(), c.lines().last());
+}
+
+#[test]
 fn alimask_modelrange_maps_rf_model_columns_to_alignment_columns() {
     let dir = tempfile::tempdir().unwrap();
     let sto = dir.path().join("rf.sto");
@@ -9188,6 +9490,39 @@ fn alimask_modelrange_maps_rf_model_columns_to_alignment_columns() {
     let masked = std::fs::read_to_string(masked).unwrap();
     assert!(masked.contains("#=GC RF xx..xx"));
     assert!(masked.contains("#=GC MM .mmmm."));
+}
+
+#[test]
+fn alimask_hand_maps_missing_rf_and_wnone_resets_given_weights() {
+    let dir = tempfile::tempdir().unwrap();
+    let sto = dir.path().join("rf.sto");
+    let rust_masked = dir.path().join("rust.sto");
+    let c_masked = dir.path().join("c.sto");
+    std::fs::write(
+        &sto,
+        b"# STOCKHOLM 1.0\n#=GS a WT 0.25\n#=GS b WT 1.75\na ACDEF\nb ACDEF\n#=GC RF .~x..\n//\n",
+    )
+    .unwrap();
+    let options = ["--amino", "--hand", "--wnone", "--modelrange", "1..1"];
+    let rust = Command::new(hmmer())
+        .arg("alimask")
+        .args(options)
+        .arg(&sto)
+        .arg(&rust_masked)
+        .output()
+        .unwrap();
+    assert!(rust.status.success(), "{:?}", rust);
+    let c = Command::new(c_alimask())
+        .args(options)
+        .arg(&sto)
+        .arg(&c_masked)
+        .output()
+        .unwrap();
+    assert!(c.status.success(), "{:?}", c);
+    let masked = std::fs::read_to_string(rust_masked).unwrap();
+    assert!(masked.contains("#=GC MM .m..."));
+    assert!(masked.contains("#=GS a WT 1.00"));
+    assert_eq!(masked, std::fs::read_to_string(c_masked).unwrap());
 }
 
 #[test]
@@ -13080,7 +13415,7 @@ fn hmmbuild_hand_uses_rf_architecture() {
     let hmm_out = dir.path().join("hand.hmm");
     std::fs::write(
         &sto,
-        b"# STOCKHOLM 1.0\n#=GF ID handcase\ns1 ACDEFG\ns2 AC-EFG\n#=GC RF xx..xx\n//\n",
+        b"# STOCKHOLM 1.0\n#=GF ID handcase\ns1 ACDEFG\ns2 AC-EFG\n#=GC RF x~._xx\n//\n",
     )
     .unwrap();
 
@@ -13376,6 +13711,12 @@ fn hmmbuild_fixed_gap_params_keep_c_calibration() {
 fn hmmbuild_amino_default_still_matches_c() {
     let (c_body, r_body) = build_c_and_rust(&["--seed", "42"], "hmmer/tutorial/fn3.sto");
     assert_eq!(c_body, r_body, "amino default build regressed vs C");
+}
+
+#[test]
+fn hmmbuild_caudal_composition_matches_c_to_the_last_digit() {
+    let (c_body, r_body) = build_c_and_rust(&["--cpu", "0"], "hmmer/testsuite/Caudal_act.sto");
+    assert_eq!(c_body, r_body);
 }
 
 /// p7_pli_Statistics prints counts in `%15` fields. nhmmer used to print the

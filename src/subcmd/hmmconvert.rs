@@ -1,6 +1,6 @@
 //! hmmconvert — convert HMM files between formats.
 
-use std::io::{BufReader, Write};
+use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 
 use clap::{ArgAction, Parser};
@@ -61,13 +61,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         None => HmmAsciiFormat::Hmmer3f,
     };
 
-    let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
+    let input = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
         eprintln!("Error reading HMM file: {}", e);
         std::process::exit(1);
     });
 
     let stdout = std::io::stdout();
-    let mut out = stdout.lock();
+    let mut out = BufWriter::new(stdout.lock());
 
     let format = if args.hmmer2 {
         HmmOutputFormat::Hmmer2
@@ -76,31 +76,31 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     } else {
         HmmOutputFormat::Ascii(ascii_format)
     };
-    hmmfile::write_hmms(&mut out, &hmms, format).unwrap_or_else(|e| {
-        let what = match format {
-            HmmOutputFormat::Hmmer2 => "HMMER2 HMM",
-            HmmOutputFormat::Binary(_) => "binary HMM",
-            HmmOutputFormat::Ascii(_) => "HMM",
+    for hmm in input {
+        let hmm = match hmm {
+            Ok(hmm) => hmm,
+            Err(e) => {
+                eprintln!("Error reading HMM file: {e}");
+                out.flush()
+                    .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                return std::process::ExitCode::FAILURE;
+            }
         };
-        eprintln!("Error writing {what}: {e}");
-        std::process::exit(1);
-    });
+        if let Err(e) = hmmfile::write_hmms(&mut out, std::slice::from_ref(&hmm), format) {
+            let what = match format {
+                HmmOutputFormat::Hmmer2 => "HMMER2 HMM",
+                HmmOutputFormat::Binary(_) => "binary HMM",
+                HmmOutputFormat::Ascii(_) => "HMM",
+            };
+            eprintln!("Error writing {what}: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    }
     out.flush().unwrap_or_else(|e| {
         eprintln!("Error writing HMM: {}", e);
         std::process::exit(1);
     });
     std::process::ExitCode::SUCCESS
-}
-
-fn read_hmms_maybe_stdin(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
-        hmmfile::read_hmms_auto(BufReader::new(stdin.lock()))
-    } else {
-        hmmfile::read_hmm_file_auto(path)
-    }
 }
 
 #[cfg(test)]

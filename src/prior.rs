@@ -452,16 +452,17 @@ fn apply_default_priors(hmm: &mut crate::hmm::Hmm) {
 /// terminal-state fixups at node M.
 fn apply_none_priors(hmm: &mut crate::hmm::Hmm) {
     use crate::hmm::*;
+    use crate::util::vectorops::f_norm;
     let k = hmm.abc_k;
     let m = hmm.m;
 
     for node in 0..=m {
-        fnorm(&mut hmm.mat[node][..k]);
-        fnorm(&mut hmm.ins[node][..k]);
+        f_norm(&mut hmm.mat[node][..k]);
+        f_norm(&mut hmm.ins[node][..k]);
         // Transition groups: TMAT (MM,MI,MD), TINS (IM,II), TDEL (DM,DD).
-        fnorm_t(&mut hmm.t[node], MM, 3);
-        fnorm_t(&mut hmm.t[node], IM, 2);
-        fnorm_t(&mut hmm.t[node], DM, 2);
+        f_norm(&mut hmm.t[node][MM..=MD]);
+        f_norm(&mut hmm.t[node][IM..=II]);
+        f_norm(&mut hmm.t[node][DM..=DD]);
     }
 
     // If t[M][TD*] was all zeros, FNorm made TDD nonzero (0.5/0.5). Re-enforce.
@@ -475,28 +476,6 @@ fn apply_none_priors(hmm: &mut crate::hmm::Hmm) {
         hmm.t[m][MM] = 0.5;
         hmm.t[m][MI] = 0.5;
     }
-}
-
-/// `esl_vec_FNorm`: normalise a non-negative vector to sum to 1; if the sum is
-/// zero, set the uniform distribution.
-fn fnorm(values: &mut [f32]) {
-    let sum: f32 = values.iter().sum();
-    if sum != 0.0 {
-        for v in values.iter_mut() {
-            *v /= sum;
-        }
-    } else if !values.is_empty() {
-        let uniform = 1.0 / values.len() as f32;
-        for v in values.iter_mut() {
-            *v = uniform;
-        }
-    }
-}
-
-/// FNorm a contiguous transition group `t[start..start+n]` (indices follow the
-/// p7H_* layout: MM..MD, IM..II, DM..DD).
-fn fnorm_t(t: &mut [f32], start: usize, n: usize) {
-    fnorm(&mut t[start..start + n]);
 }
 
 fn apply_laplace_priors(hmm: &mut crate::hmm::Hmm) {

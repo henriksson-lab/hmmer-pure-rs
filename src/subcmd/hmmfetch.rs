@@ -3,8 +3,8 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use clap::{ArgAction, Parser};
 
@@ -40,8 +40,7 @@ struct Args {
 /// accession, or a file of names with `-f`.
 ///
 /// `--index` writes a C/Easel-compatible SSI index (`<hmmfile>.ssi`). Normal
-/// lookup builds an SSI-style in-memory lookup table, then re-scans the file to
-/// locate the matching HMM by name or accession before writing it.
+/// lookup seeks through a sidecar when present, or scans the HMM file directly.
 ///
 /// `args` follows command-line conventions: include the program name as the
 /// first element, followed by options and positional arguments. This is a CLI
@@ -62,6 +61,10 @@ where
         args.into_iter().map(Into::into).collect(),
     );
     let args = Args::parse_from(args);
+    let model_path = crate::subcmd::resolve_hmm_cli_path(&args.hmmfile).unwrap_or_else(|error| {
+        eprintln!("Error reading HMM file: {error}");
+        std::process::exit(1);
+    });
 
     if args.index {
         if args.key.is_some() {
@@ -72,34 +75,7 @@ where
             eprintln!("Can't use - with --index, can't index <stdin>.");
             std::process::exit(1);
         }
-        // C's create_ssi_index (hmmfetch.c:182-187) reads every HMM through one
-        // shared ESL_ALPHABET; a differing alphabet yields eslEINCOMPAT and
-        // p7_Fail with "HMM file <f> contains different alphabets" (exit 1).
-        // C opens the new SSI file (esl_newssi_Open -> fopen "w", esl_ssi.c:670)
-        // *before* the read loop, so the failed index leaves a 0-byte <f>.ssi
-        // on disk. Reproduce both: detect the mixed alphabet up front, leave a
-        // 0-byte stub, and fail. (Detected by re-using the uniform-alphabet
-        // whole-file reader purely as a validator.)
-        if !ssi::path_with_appended_suffix(&args.hmmfile, ".ssi").exists() {
-            if let Err(hmmer_pure_rs::errors::HmmerError::Format(ref msg)) =
-                hmmfile::read_hmm_file_auto(&args.hmmfile)
-            {
-                if msg.contains("mixed alphabets") {
-                    // Match C: create the empty .ssi stub esl_newssi_Open
-                    // would have left behind, then fail.
-                    let ssi_path = ssi::path_with_appended_suffix(&args.hmmfile, ".ssi");
-                    let _ = std::fs::File::create(&ssi_path);
-                    crate::subcmd::outp!("Working...    ");
-                    let _ = std::io::stdout().flush();
-                    eprintln!(
-                        "\nError: HMM file {} contains different alphabets",
-                        args.hmmfile.display()
-                    );
-                    std::process::exit(1);
-                }
-            }
-        }
-        match ssi::write_hmm_ssi(&args.hmmfile) {
+        match ssi::write_hmm_ssi_for_cli(&model_path) {
             Ok((ssi_path, names, accessions)) => {
                 crate::subcmd::outln!("Working...    done.");
                 if accessions > 0 {
@@ -113,6 +89,21 @@ where
                     crate::subcmd::outln!("Indexed {} HMMs ({} names).", names, names);
                 }
                 crate::subcmd::outln!("SSI index written to file {}", ssi_path.display());
+            }
+            Err(hmmer_pure_rs::errors::HmmerError::Alphabet(message))
+                if message == "HMM file contains different alphabets" =>
+            {
+                // C opens the SSI before checking the shared alphabet. Leave
+                // the same empty sidecar without clobbering a concurrent writer.
+                let ssi_path = ssi::path_with_appended_suffix(&model_path, ".ssi");
+                let _ = std::fs::File::create_new(ssi_path);
+                crate::subcmd::outp!("Working...    ");
+                let _ = std::io::stdout().flush();
+                eprintln!(
+                    "\nError: HMM file {} contains different alphabets",
+                    args.hmmfile.display()
+                );
+                std::process::exit(1);
             }
             Err(e) => {
                 eprintln!("Error creating SSI index: {}", e);
@@ -128,58 +119,40 @@ where
             eprintln!("Either <hmmfile> or <keyfile> can be - but not both.");
             std::process::exit(1);
         }
-        // Open the output file up front (F5: 0-byte file left on failure),
-        // before parsing the keyfile — matching C main() ordering.
-        precreate_output(output_target(&args, None).as_ref());
-        let keys = read_keys(keyfile);
-        if args.hmmfile != std::path::Path::new("-") {
-            match ssi::read_hmm_ssi(&args.hmmfile) {
-                Ok(Some(index)) => {
-                    let mut out = open_output(args.output.as_ref());
-                    let mut fetched = 0usize;
-                    for key in &keys {
-                        let Some(offset) = index.lookup(key) else {
-                            eprintln!(
-                                "Error: HMM '{}' not found in {}",
-                                key,
-                                args.hmmfile.display()
-                            );
-                            std::process::exit(1);
-                        };
-                        let hmm = read_indexed_hmm(&args.hmmfile, key, offset);
-                        hmmfile::write_hmm(&mut out, &hmm)
-                            .unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
-                        fetched += 1;
-                    }
-                    if args.output.is_some() {
-                        crate::subcmd::outln!("\nRetrieved {} HMMs.", fetched);
-                    }
-                    return std::process::ExitCode::SUCCESS;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("Error reading SSI index: {}", e);
-                    std::process::exit(1);
+        let mut out = BufWriter::new(open_output(args.output.as_ref()));
+        let mut fetched = 0usize;
+        if let Some((index_path, expected_path)) = sparse_index_path(&args.hmmfile, &model_path) {
+            let mut index = open_index(&index_path, expected_path);
+            let mut models = BufReader::new(
+                std::fs::File::open(&model_path)
+                    .unwrap_or_else(|e| fetch_read_error(e.into(), &args.hmmfile)),
+            );
+            read_keys(keyfile, |key| {
+                let offset = find_offset(&mut index, &model_path, key);
+                let hmm = check_indexed_hmm(
+                    hmmfile::read_hmm_record_at(&mut models, offset),
+                    &model_path,
+                    key,
+                );
+                write_model(&mut out, &hmm);
+                fetched += 1;
+            });
+        } else {
+            let requested = read_keys(keyfile, |_| {});
+            // Without the index the output follows model order, including
+            // duplicate model names if present.
+            for record in open_fetch_models(&args.hmmfile) {
+                let hmm = record.unwrap_or_else(|error| fetch_read_error(error, &args.hmmfile));
+                if requested.contains(hmm.name.as_str())
+                    || hmm
+                        .acc
+                        .as_deref()
+                        .is_some_and(|acc| requested.contains(acc))
+                {
+                    write_model(&mut out, &hmm);
+                    fetched += 1;
                 }
             }
-        }
-        let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
-            eprintln!("Error reading HMM file: {}", e);
-            std::process::exit(1);
-        });
-        // read_keys already rejected repeated keys.
-        let found = hmmer_pure_rs::hmmdb::find_hmms(&hmms, &keys).unwrap_or_else(|e| {
-            eprintln!("Error: {}", crate::subcmd::error_detail(&e));
-            std::process::exit(1);
-        });
-        let mut out = open_output(args.output.as_ref());
-        let mut fetched = 0usize;
-        for hmm in found {
-            hmmfile::write_hmm(&mut out, hmm).unwrap_or_else(|e| {
-                eprintln!("Error writing HMM: {e}");
-                std::process::exit(1);
-            });
-            fetched += 1;
         }
         if args.output.is_some() {
             crate::subcmd::outln!("\nRetrieved {} HMMs.", fetched);
@@ -187,58 +160,25 @@ where
     } else if let Some(ref key) = args.key {
         // Open the output file up front (F5: 0-byte file left on failure).
         precreate_output(output_target(&args, Some(key)).as_ref());
-        if args.hmmfile == std::path::Path::new("-") {
-            let hmms = read_hmms_maybe_stdin(&args.hmmfile).unwrap_or_else(|e| {
-                eprintln!("Error reading HMM file: {}", e);
-                std::process::exit(1);
-            });
-            fetch_one(&args, key, &hmms);
-        } else {
-            match ssi::read_hmm_ssi(&args.hmmfile) {
-                Ok(Some(index)) => {
-                    let Some(offset) = index.lookup(key) else {
-                        eprintln!(
-                            "Error: HMM '{}' not found in {}",
-                            key,
-                            args.hmmfile.display()
-                        );
-                        std::process::exit(1);
-                    };
-                    let hmm = read_indexed_hmm(&args.hmmfile, key, offset);
-                    write_one(&args, key, &hmm);
-                    return std::process::ExitCode::SUCCESS;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("Error reading SSI index: {}", e);
-                    std::process::exit(1);
-                }
-            }
-            // No SSI index. C's onefetch (hmmfetch.c:309-326) scans the file
-            // record-by-record with p7_hmmfile_Read and breaks on the first
-            // name/accession match, so it never reads past the matched record.
-            // Fetching the first (e.g. amino) model from a mixed amino+DNA file
-            // therefore succeeds in C, while fetching a later model (or a
-            // missing key) fails with "contains different alphabets" once the
-            // scan threads the differing record. `fetch_one_sequential`
-            // reproduces that alphabet-stateful, break-on-match behavior,
-            // instead of loading the whole file under a single-alphabet gate
-            // (which rejected the mixed file outright — the old F1 bug).
-            match hmmfile::fetch_one_sequential(&args.hmmfile, key).unwrap_or_else(|e| {
-                eprintln!("Error reading HMM file: {}", e);
-                std::process::exit(1);
-            }) {
-                hmmfile::FetchOutcome::Found(hmm) => write_one(&args, key, &hmm),
-                hmmfile::FetchOutcome::NotFound => {
-                    eprintln!(
-                        "Error: HMM '{}' not found in {}",
-                        key,
-                        args.hmmfile.display()
-                    );
-                    std::process::exit(1);
-                }
+        if let Some((index_path, expected_path)) = sparse_index_path(&args.hmmfile, &model_path) {
+            let mut index = open_index(&index_path, expected_path);
+            let offset = find_offset(&mut index, &model_path, key);
+            let hmm = check_indexed_hmm(
+                hmmfile::read_hmm_file_record_at(&model_path, offset),
+                &model_path,
+                key,
+            );
+            write_one(&args, key, &hmm);
+            return std::process::ExitCode::SUCCESS;
+        }
+        for record in open_fetch_models(&args.hmmfile) {
+            let hmm = record.unwrap_or_else(|error| fetch_read_error(error, &args.hmmfile));
+            if hmm.name == *key || hmm.acc.as_deref() == Some(key) {
+                write_one(&args, key, &hmm);
+                return std::process::ExitCode::SUCCESS;
             }
         }
+        missing_model(&args.hmmfile, key);
     } else {
         eprintln!("Usage: hmmfetch <hmmfile> <key>");
         std::process::exit(1);
@@ -246,18 +186,58 @@ where
     std::process::ExitCode::SUCCESS
 }
 
-fn fetch_one(args: &Args, key: &str, hmms: &[hmmer_pure_rs::Hmm]) {
-    match hmmer_pure_rs::hmmdb::find_hmm(hmms, key) {
-        Some(hmm) => write_one(args, key, hmm),
-        None => {
-            eprintln!(
-                "Error: HMM '{}' not found in {}",
-                key,
-                args.hmmfile.display()
-            );
-            std::process::exit(1);
-        }
+fn sparse_index_path<'a>(
+    source: &Path,
+    model_path: &'a Path,
+) -> Option<(PathBuf, Option<&'a Path>)> {
+    if source != model_path {
+        let [_, _, h3i, _] = crate::pressed::pressed_sidecar_paths(source);
+        return Some((h3i, None));
     }
+    if source == Path::new("-") {
+        return None;
+    }
+    let path = ssi::path_with_appended_suffix(model_path, ".ssi");
+    path.exists().then_some((path, Some(model_path)))
+}
+
+fn open_index<'a>(path: &'a Path, expected_path: Option<&Path>) -> ssi::SparseIndex<'a> {
+    ssi::SparseIndex::open(path, expected_path).unwrap_or_else(|error| {
+        eprintln!("Error reading SSI index: {error}");
+        std::process::exit(1);
+    })
+}
+
+fn find_offset(index: &mut ssi::SparseIndex<'_>, path: &Path, key: &str) -> u64 {
+    index
+        .lookup(key)
+        .unwrap_or_else(|error| {
+            eprintln!("Error reading SSI index: {error}");
+            std::process::exit(1);
+        })
+        .unwrap_or_else(|| missing_model(path, key))
+}
+
+fn missing_model(path: &Path, key: &str) -> ! {
+    eprintln!("Error: HMM '{}' not found in {}", key, path.display());
+    std::process::exit(1);
+}
+
+fn open_fetch_models(path: &Path) -> hmmfile::HmmReader<'static> {
+    crate::subcmd::open_hmm_models(path).unwrap_or_else(|error| fetch_read_error(error, path))
+}
+
+fn fetch_read_error(error: crate::errors::HmmerError, path: &Path) -> ! {
+    if matches!(&error, crate::errors::HmmerError::Format(message) if message.contains("mixed alphabets"))
+    {
+        eprintln!(
+            "Error reading HMM file: HMM file {} contains different alphabets",
+            path.display()
+        );
+    } else {
+        eprintln!("Error reading HMM file: {error}");
+    }
+    std::process::exit(1);
 }
 
 fn write_one(args: &Args, key: &str, hmm: &hmmer_pure_rs::Hmm) {
@@ -266,15 +246,26 @@ fn write_one(args: &Args, key: &str, hmm: &hmmer_pure_rs::Hmm) {
     } else {
         args.output.clone()
     };
-    let mut out = open_output(output_name.as_ref());
-    hmmfile::write_hmm(&mut out, hmm).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+    let mut out = BufWriter::new(open_output(output_name.as_ref()));
+    write_model(&mut out, hmm);
     if output_name.is_some() {
         crate::subcmd::outln!("\n\nRetrieved HMM {}.", key);
     }
 }
 
-fn read_indexed_hmm(path: &std::path::Path, key: &str, offset: u64) -> hmmer_pure_rs::Hmm {
-    let hmm = hmmfile::read_hmm_file_record_at(path, offset).unwrap_or_else(|e| {
+fn write_model(out: &mut impl Write, hmm: &hmmer_pure_rs::Hmm) {
+    hmmfile::write_hmm(out, hmm).unwrap_or_else(|e| crate::subcmd::exit_on_error(e));
+    // A later key may fail. Leave every already fetched record in the output.
+    out.flush()
+        .unwrap_or_else(|e| crate::subcmd::exit_on_error(e.into()));
+}
+
+fn check_indexed_hmm(
+    result: crate::errors::HmmerResult<hmmer_pure_rs::Hmm>,
+    path: &Path,
+    key: &str,
+) -> hmmer_pure_rs::Hmm {
+    let hmm = result.unwrap_or_else(|e| {
         eprintln!("Error reading indexed HMM record: {}", e);
         std::process::exit(1);
     });
@@ -290,20 +281,23 @@ fn read_indexed_hmm(path: &std::path::Path, key: &str, offset: u64) -> hmmer_pur
     hmm
 }
 
-fn read_keys(path: &str) -> Vec<String> {
-    fn parse_lines<I>(path: &str, lines: I) -> Vec<String>
-    where
-        I: Iterator<Item = std::io::Result<String>>,
-    {
+fn read_keys(path: &str, mut on_key: impl FnMut(&str)) -> HashSet<String> {
+    fn parse_lines(
+        path: &str,
+        lines: impl Iterator<Item = std::io::Result<String>>,
+        on_key: &mut impl FnMut(&str),
+    ) -> HashSet<String> {
         let mut seen = HashSet::new();
-        let mut keys = Vec::new();
         for line in lines {
             let line = line.unwrap_or_else(|e| {
                 eprintln!("Error reading key file {}: {}", path, e);
                 std::process::exit(1);
             });
-            let line = line.split('#').next().unwrap_or("").trim();
-            let Some(key) = line.split_whitespace().next() else {
+            let Some(key) = line
+                .split_ascii_whitespace()
+                .next()
+                .filter(|key| !key.starts_with('#'))
+            else {
                 continue;
             };
             if !seen.insert(key.to_string()) {
@@ -313,30 +307,19 @@ fn read_keys(path: &str) -> Vec<String> {
                 );
                 std::process::exit(1);
             }
-            keys.push(key.to_string());
+            on_key(key);
         }
-        keys
+        seen
     }
 
     if path == "-" {
-        return parse_lines(path, std::io::stdin().lock().lines());
+        return parse_lines(path, std::io::stdin().lock().lines(), &mut on_key);
     }
     let file = std::fs::File::open(path).unwrap_or_else(|e| {
         eprintln!("Error opening key file {}: {}", path, e);
         std::process::exit(1);
     });
-    parse_lines(path, std::io::BufReader::new(file).lines())
-}
-
-fn read_hmms_maybe_stdin(
-    path: &std::path::Path,
-) -> hmmer_pure_rs::errors::HmmerResult<Vec<hmmer_pure_rs::Hmm>> {
-    if path == std::path::Path::new("-") {
-        let stdin = std::io::stdin();
-        hmmfile::read_hmms_allow_mixed_formats(BufReader::new(stdin.lock()))
-    } else {
-        hmmfile::read_hmm_file_auto_allow_mixed_formats(path)
-    }
+    parse_lines(path, BufReader::new(file).lines(), &mut on_key)
 }
 
 /// Resolve the `-o <file>` / `-O <key>` output destination, if any.
@@ -406,10 +389,10 @@ mod tests {
     fn hmmfetch_keyfile_parsing_matches_c_token_comments_and_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let keys = dir.path().join("keys.txt");
-        std::fs::write(&keys, "  first extra # comment\n# skip\nsecond\n\n").unwrap();
-        assert_eq!(
-            read_keys(keys.to_str().unwrap()),
-            vec!["first".to_string(), "second".to_string()]
-        );
+        std::fs::write(&keys, "  first extra # comment\n# skip\nsecond#variant\n\n").unwrap();
+        let mut order = Vec::new();
+        let unique = read_keys(keys.to_str().unwrap(), |key| order.push(key.to_owned()));
+        assert_eq!(order, ["first", "second#variant"]);
+        assert_eq!(unique, HashSet::from_iter(order));
     }
 }

@@ -58,11 +58,14 @@ memmap2 = "0.9"
 socket2 = { version = "0.5", optional = true }
 tracehash = { package = "tracehash-rs", version = "0.1", optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
+
 [features]
 default = ["cli"]
 # The `hmmer` command-line program and its subcommands. Turn off with
 # `default-features = false` to use only the library.
-cli = ["dep:clap", "dep:socket2"]
+cli = ["dep:clap", "dep:socket2", "dep:libc"]
 tracehash = ["dep:tracehash"]
 
 [[bin]]

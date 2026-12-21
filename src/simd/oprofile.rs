@@ -222,6 +222,10 @@ fn unbiased_byteify(scale_b: f32, sc: f32) -> u8 {
     }
 }
 
+pub(crate) fn msv_length_cost(scale_b: f32, l: i32) -> u8 {
+    unbiased_byteify(scale_b, c_logf_to_f32(3.0_f32 / (l as f32 + 3.0)))
+}
+
 /// Vectorized 4-lane `expf` port of Easel's `esl_sse_expf`, used to lift log
 /// scores into probability space when building the Forward/Backward profile.
 /// Uses the Cephes minimax polynomial; falls back to `f32::INFINITY` / `0.0`
@@ -372,6 +376,15 @@ struct MfConversion {
     bias_b: u8,
 }
 
+fn update_ssv_scores(rbv: &[Vec<[u8; 16]>], sbv: &mut [Vec<[u8; 16]>], bias_b: u8) {
+    let bias = bias_b.wrapping_add(127);
+    for (msv, ssv) in rbv.iter().zip(sbv) {
+        for (q, stripe) in ssv.iter_mut().enumerate() {
+            *stripe = msv[q % msv.len()].map(|score| bias.saturating_sub(score) ^ 127);
+        }
+    }
+}
+
 /// Port of C `mf_conversion()`: build the MSV/SSV byte-score profile.
 fn mf_conversion(gm: &Profile) -> MfConversion {
     let m = gm.m;
@@ -408,18 +421,8 @@ fn mf_conversion(gm: &Profile) -> MfConversion {
         }
     }
 
-    let extra_sb = 17;
-    let mut sbv = vec![vec![[0u8; 16]; nq + extra_sb]; kp];
-    for x in 0..kp {
-        for q in 0..(nq + extra_sb) {
-            let src = rbv[x][q % nq];
-            let mut tmp = [0u8; 16];
-            for z in 0..16 {
-                tmp[z] = (bias_b.wrapping_add(127).saturating_sub(src[z])) ^ 127;
-            }
-            sbv[x][q] = tmp;
-        }
-    }
+    let mut sbv = vec![vec![[0u8; 16]; nq + 17]; kp];
+    update_ssv_scores(&rbv, &mut sbv, bias_b);
 
     let tbm_b = unbiased_byteify(
         scale_b,
@@ -791,7 +794,11 @@ impl OProfile {
     /// the actual target length, or the window length when scoring a window.
     /// This does not update the generic profile or the background model.
     pub fn reconfig_msv_length(&mut self, l: i32) {
-        self.tjb_b = unbiased_byteify(self.scale_b, c_logf_to_f32(3.0_f32 / (l as f32 + 3.0)));
+        self.tjb_b = self.msv_length_cost(l);
+    }
+
+    pub(crate) fn msv_length_cost(&self, l: i32) -> u8 {
+        msv_length_cost(self.scale_b, l)
     }
 
     /// Set the target sequence length of the optimized model.
@@ -970,6 +977,7 @@ impl OProfile {
         bg: &crate::bg::Bg,
         fwd_emissions: &[f32],
         abc: &crate::alphabet::Alphabet,
+        mask: Option<&[u8]>,
     ) {
         let m = self.m;
         let kp = self.abc_kp;
@@ -985,7 +993,11 @@ impl OProfile {
                 for z in 0..4 {
                     let node = q + 1 + z * nq;
                     sc_arr[z * kp + x] = if node <= m {
-                        c_log_to_f32((fwd_emissions[kp * node + x] as f64) / (bg.f[x] as f64))
+                        if mask.and_then(|mask| mask.get(node)) == Some(&b'm') {
+                            0.0
+                        } else {
+                            c_log_to_f32((fwd_emissions[kp * node + x] as f64) / (bg.f[x] as f64))
+                        }
                     } else {
                         f32::NEG_INFINITY
                     };
@@ -1039,6 +1051,72 @@ impl OProfile {
                 self.rfv_a[x][q] = AlignedF32x4::from_array(packed);
             }
         }
+    }
+
+    /// Rebase pressed emission scores as C nhmmscan does for --bgfile.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn rebase_emissions(
+        &mut self,
+        old_bg: &crate::bg::Bg,
+        new_bg: &crate::bg::Bg,
+        abc: &crate::alphabet::Alphabet,
+        mask: Option<&[u8]>,
+    ) {
+        let mut emissions = self.get_fwd_emissions(old_bg, abc);
+        if let Some(mask) = mask {
+            for (node, row) in emissions.chunks_exact_mut(abc.kp).enumerate().skip(1) {
+                if mask.get(node) == Some(&b'm') {
+                    row[..abc.k].copy_from_slice(&new_bg.f);
+                }
+            }
+        }
+        self.update_fwd_emission_scores(new_bg, &emissions, abc, mask);
+        let mut max_score = 0.0_f32;
+        for row in emissions.chunks_exact_mut(abc.kp).skip(1) {
+            for (value, freq) in row[..abc.k].iter_mut().zip(&new_bg.f) {
+                *value = c_log_to_f32(*value as f64 / *freq as f64);
+                max_score = max_score.max(*value);
+            }
+            for x in abc.k..abc.kp {
+                row[x] = if abc.is_residue(x as u8) {
+                    let mut sum = 0.0_f32;
+                    let mut weight = 0.0_f32;
+                    for i in 0..abc.k {
+                        if abc.degen[x][i] {
+                            sum += row[i] * new_bg.f[i];
+                            weight += new_bg.f[i];
+                        }
+                    }
+                    sum / weight
+                } else {
+                    f32::NEG_INFINITY
+                };
+            }
+        }
+        self.scale_b = (3.0 / ESL_CONST_LOG2) as f32;
+        self.base_b = 190;
+        self.bias_b = unbiased_byteify(self.scale_b, -max_score);
+        let m = self.m;
+        let score = |node: usize, residue: usize| {
+            if node <= m {
+                emissions[node * abc.kp + residue]
+            } else {
+                f32::NEG_INFINITY
+            }
+        };
+        let qb = nqb(m);
+        let qw = nqw(m);
+        for x in 0..abc.kp {
+            for (q, stripe) in self.rbv[x].iter_mut().enumerate() {
+                *stripe = std::array::from_fn(|z| {
+                    biased_byteify(self.scale_b, self.bias_b, score(q + 1 + z * qb, x))
+                });
+            }
+            for (q, stripe) in self.rwv[x].iter_mut().enumerate() {
+                *stripe = std::array::from_fn(|z| wordify(self.scale_w, score(q + 1 + z * qw, x)));
+            }
+        }
+        update_ssv_scores(&self.rbv, &mut self.sbv, self.bias_b);
     }
 
     /// Read an already-quantized Viterbi transition word from the SSE-striped

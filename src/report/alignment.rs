@@ -5,7 +5,7 @@
 
 use std::io::Write;
 
-use crate::msa::Msa;
+use crate::msa::{stockholm_name_prefix_width, Msa};
 use crate::output::pad_right;
 
 #[allow(unused_imports)]
@@ -88,16 +88,23 @@ pub(crate) fn write_stockholm_msa_inner(
     fold_inserts_to_match: bool,
     cpl: usize,
 ) -> std::io::Result<()> {
-    let maxname = msa.sqname.iter().map(|name| name.len()).max().unwrap_or(0);
+    let prefix_width = stockholm_name_prefix_width(&msa.sqname);
+    let maxname = msa.sqname.iter().map(|name| name.len()).max().unwrap_or(0) + prefix_width;
+    let write_name = |out: &mut dyn Write, index, name: &str, width| {
+        if prefix_width != 0 {
+            write!(out, "{index:0digits$}|", digits = prefix_width - 1)?;
+        }
+        write!(out, "{}", pad_right(name, width - prefix_width))
+    };
     // maxgf: longest #=GF tag. We only ever emit ID/AC/DE/AU, all 2 chars,
     // and Easel floors maxgf at 2.
     let maxgf = 2usize;
-    // maxgc: PP_cons => 7, RF => 2.
+    // maxgc: PP_cons => 7, RF and MM => 2.
     let mut maxgc = 0usize;
     if msa.pp_cons.is_some() {
         maxgc = maxgc.max(7);
     }
-    if msa.rf.is_some() {
+    if msa.rf.is_some() || msa.mm.is_some() {
         maxgc = maxgc.max(2);
     }
     // maxgr: PP rows => 2.
@@ -115,6 +122,12 @@ pub(crate) fn write_stockholm_msa_inner(
     }
 
     writeln!(out, "# STOCKHOLM 1.0")?;
+    if prefix_width != 0 {
+        writeln!(
+            out,
+            "# WARNING: seq names have been made unique by adding a prefix of \"<seq#>|\""
+        )?;
+    }
     if !msa.name.is_empty() {
         writeln!(out, "#=GF {:<maxgf$} {}", "ID", msa.name)?;
     }
@@ -140,17 +153,21 @@ pub(crate) fn write_stockholm_msa_inner(
     // whenever the msa has an sqacc array, which esl_msa_SetSeqAccession
     // allocates on the first sequence that carries an accession.
     if !msa.sqacc.iter().all(|acc| acc.is_empty()) {
-        for (name, acc) in msa.sqname.iter().zip(msa.sqacc.iter()) {
+        for (index, (name, acc)) in msa.sqname.iter().zip(&msa.sqacc).enumerate() {
             if !acc.is_empty() {
-                writeln!(out, "#=GS {} AC {}", pad_right(name, maxname), acc)?;
+                write!(out, "#=GS ")?;
+                write_name(out, index, name, maxname)?;
+                writeln!(out, " AC {acc}")?;
             }
         }
         writeln!(out)?;
     }
     if !msa.sqdesc.iter().all(|desc| desc.is_empty()) {
-        for (name, desc) in msa.sqname.iter().zip(msa.sqdesc.iter()) {
+        for (index, (name, desc)) in msa.sqname.iter().zip(&msa.sqdesc).enumerate() {
             if !desc.is_empty() {
-                writeln!(out, "#=GS {} DE {}", pad_right(name, maxname), desc)?;
+                write!(out, "#=GS ")?;
+                write_name(out, index, name, maxname)?;
+                writeln!(out, " DE {desc}")?;
             }
         }
         writeln!(out)?;
@@ -161,7 +178,8 @@ pub(crate) fn write_stockholm_msa_inner(
     let mut pos = 0usize;
     while pos < msa.alen {
         let end = (pos + cpl).min(msa.alen);
-        for ((name, row), pp) in msa.sqname.iter().zip(msa.aseq.iter()).zip(msa.pp.iter()) {
+        for (index, ((name, row), pp)) in msa.sqname.iter().zip(&msa.aseq).zip(&msa.pp).enumerate()
+        {
             // The builder (`tophits::included_alignment`) emits Easel's digital-MSA
             // text form, where match-column gaps are '-', insert-column gaps are
             // '.', and inserted residues are lowercase. C's `esl_msafile_Write`
@@ -183,16 +201,14 @@ pub(crate) fn write_stockholm_msa_inner(
                 std::borrow::Cow::Borrowed(columns(row, pos, end))
             };
             // Alignment text is written as bytes: Easel writes it unchanged.
-            write!(out, "{} ", pad_right(name, margin - 1))?;
+            write_name(out, index, name, margin - 1)?;
+            out.write_all(b" ")?;
             out.write_all(&rendered)?;
             out.write_all(b"\n")?;
             if let Some(pp) = pp {
-                write!(
-                    out,
-                    "#=GR {} {:<gr_tag_width$} ",
-                    pad_right(name, maxname),
-                    "PP"
-                )?;
+                write!(out, "#=GR ")?;
+                write_name(out, index, name, maxname)?;
+                write!(out, " {:<gr_tag_width$} ", "PP")?;
                 out.write_all(columns(pp, pos, end))?;
                 out.write_all(b"\n")?;
             }
@@ -205,6 +221,11 @@ pub(crate) fn write_stockholm_msa_inner(
         if let Some(rf) = &msa.rf {
             write!(out, "#=GC {:<width$} ", "RF", width = margin - 6)?;
             out.write_all(columns(rf, pos, end))?;
+            out.write_all(b"\n")?;
+        }
+        if let Some(mm) = &msa.mm {
+            write!(out, "#=GC {:<width$} ", "MM", width = margin - 6)?;
+            out.write_all(columns(mm, pos, end))?;
             out.write_all(b"\n")?;
         }
         pos = end;

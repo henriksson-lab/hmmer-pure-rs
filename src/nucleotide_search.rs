@@ -19,6 +19,7 @@ use std::path::Path;
 
 use rayon::prelude::*;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 use crate::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
 use crate::bg::Bg;
@@ -26,13 +27,14 @@ use crate::errors::{HmmerError, HmmerResult};
 use std::collections::HashMap;
 
 use crate::fm_search::{
-    fm_seed_candidate_windows_with_config, precompute_c_faithful_fm_windows, FmTotals,
+    fm_seed_candidate_windows_with_config, FmTotals, NhmmerCandidateWindow, NhmmerFmIndexRecord,
     NhmmerFmSeedConfig, NhmmerFmSequenceMeta, NhmmerSearchFmContext, NhmmerTargetDb,
+    PreparedFmSearch,
 };
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
 use crate::longtarget::{
     complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig,
-    LongTargetCounters, LongTargetModel, NHMMER_DEFAULT_BLOCK_LENGTH,
+    LongTargetCounters, LongTargetModel, LongTargetScoreData, NHMMER_DEFAULT_BLOCK_LENGTH,
 };
 use crate::msa::Msa;
 use crate::pipeline::{Pipeline, PipelineOptions};
@@ -98,13 +100,13 @@ impl Default for FmSeedOptions {
         let c = NhmmerFmSeedConfig::default();
         Self {
             max_depth: c.max_depth,
-            score_threshold: c.score_threshold_bits,
-            score_density: c.score_density_bits,
+            score_threshold: c.score_threshold_bits as f32,
+            score_density: c.score_density_bits as f32,
             drop_max_len: c.drop_max_len,
-            drop_limit: c.drop_lim_bits,
+            drop_limit: c.drop_lim_bits as f32,
             required_positive: c.consec_pos_req,
             consensus_match: c.consensus_match_req,
-            ssv_length: c.ssv_length,
+            ssv_length: c.ssv_length as usize,
         }
     }
 }
@@ -113,13 +115,13 @@ impl FmSeedOptions {
     fn config(&self) -> NhmmerFmSeedConfig {
         NhmmerFmSeedConfig {
             max_depth: self.max_depth,
-            score_threshold_bits: self.score_threshold,
-            score_density_bits: self.score_density,
+            score_threshold_bits: self.score_threshold as f64,
+            score_density_bits: self.score_density as f64,
             drop_max_len: self.drop_max_len,
-            drop_lim_bits: self.drop_limit,
+            drop_lim_bits: self.drop_limit as f64,
             consec_pos_req: self.required_positive,
             consensus_match_req: self.consensus_match,
-            ssv_length: self.ssv_length,
+            ssv_length: i32::try_from(self.ssv_length).unwrap_or(i32::MAX),
         }
     }
 }
@@ -160,8 +162,8 @@ pub struct NucleotideSearchOptions {
     /// Worker threads; 0 (default) uses rayon's global pool, which has one
     /// thread per core unless `RAYON_NUM_THREADS` says otherwise.
     pub threads: usize,
-    /// Residues buffered before a batch is searched in parallel (default
-    /// 4,000,000). Larger batches use more memory but balance load better.
+    /// Residue limit for a parallel batch (default 4,000,000).
+    /// Batches of short targets are also bounded by record count.
     pub batch_residues: usize,
 }
 
@@ -194,6 +196,10 @@ impl NucleotideSearchOptions {
                 "fm_f1 must be finite and positive".into(),
             ));
         }
+        self.validate_windows()
+    }
+
+    fn validate_windows(&self) -> HmmerResult<()> {
         if self.window_length.is_some_and(|w| w <= 3) {
             return Err(HmmerError::InvalidArg(
                 "window_length must be greater than 3".into(),
@@ -270,16 +276,21 @@ impl FmDatabase {
 
     /// C: none (Rust-only)
     ///
-    /// Number of target sequences.
+    /// Number of target sequences before splitting into index blocks.
     pub fn sequence_count(&self) -> usize {
-        self.db.sequences.len()
+        self.db.fm_totals.map_or(self.db.sequences.len(), |totals| {
+            usize::try_from(totals.targets).unwrap_or(usize::MAX)
+        })
     }
 
     /// C: none (Rust-only)
     ///
-    /// Total residues of all targets (one strand).
+    /// Total residues of all targets (one strand), excluding block overlaps.
     pub fn residues(&self) -> u64 {
-        self.db.sequences.iter().map(|s| s.n as u64).sum()
+        self.db.fm_totals.map_or_else(
+            || self.db.sequences.iter().map(|s| s.n as u64).sum(),
+            |totals| totals.residues,
+        )
     }
 
     pub(crate) fn inner(&self) -> &NhmmerTargetDb {
@@ -292,15 +303,17 @@ impl FmDatabase {
 /// Immutable once built, so one searcher serves all worker threads.
 pub struct NucleotideSearcher {
     /// The query with nhmmer's window length (`max_length`) set.
-    hmm: Hmm,
+    hmm: Arc<Hmm>,
     alphabet: Alphabet,
     background: Bg,
-    profile: Profile,
+    profile: Arc<Profile>,
     optimized: OProfile,
+    score_data: LongTargetScoreData,
     /// Thresholds (cutoffs loaded) for final thresholding.
     pipeline: Pipeline,
     options: NucleotideSearchOptions,
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
+    serial: bool,
 }
 
 impl NucleotideSearcher {
@@ -325,19 +338,30 @@ impl NucleotideSearcher {
     /// support the long-target filters need ([`HmmerError::Unsupported`]).
     pub fn with_options(hmm: &Hmm, options: NucleotideSearchOptions) -> HmmerResult<Self> {
         options.validate()?;
+        Self::from_validated_options(hmm, options, false)
+    }
+
+    fn from_validated_options(
+        hmm: &Hmm,
+        options: NucleotideSearchOptions,
+        cli: bool,
+    ) -> HmmerResult<Self> {
         if !matches!(hmm.abc_type, AlphabetType::Dna | AlphabetType::Rna) {
             return Err(HmmerError::Alphabet(
                 "nucleotide search requires a DNA or RNA model; use Searcher for protein".into(),
             ));
         }
-        if hmm
+        let invalid_stats = hmm
             .evparam
             .iter()
             .any(|v| v.is_nan() || *v == f32::INFINITY || *v == EVPARAM_UNSET)
             || [P7_MLAMBDA, P7_VLAMBDA, P7_FLAMBDA]
                 .iter()
-                .any(|&i| !(hmm.evparam[i].is_finite() && hmm.evparam[i] > 0.0))
-        {
+                .any(|&i| !(hmm.evparam[i].is_finite() && hmm.evparam[i] > 0.0));
+        // C's model reader leaves all six slots unset when STATS is absent.
+        // The CLI runs those models with the original sentinel values.
+        let absent_cli_stats = cli && hmm.evparam.iter().all(|&value| value == EVPARAM_UNSET);
+        if invalid_stats && !absent_cli_stats {
             return Err(HmmerError::NotCalibrated(
                 "search requires a calibrated HMM; calibrate the model before constructing a NucleotideSearcher".into(),
             ));
@@ -362,13 +386,18 @@ impl NucleotideSearcher {
             }
             None => Bg::new(&alphabet),
         };
-        let composition = if hmm.compo[..alphabet.k].iter().all(|v| *v == COMPO_UNSET) {
-            hmm_average_match_composition(hmm)
+        let annotated = &hmm.compo[..alphabet.k];
+        let average;
+        let composition = if cli {
+            crate::pressed::filter_composition(&hmm.compo, alphabet.k)
+        } else if annotated.iter().all(|&value| value == COMPO_UNSET) {
+            average = hmm_average_match_composition(hmm);
+            &average
         } else {
-            hmm.compo[..alphabet.k].to_vec()
+            annotated
         };
         // C nhmmer.c: p7_bg_SetFilter(bg, om->M, om->compo).
-        background.set_filter(hmm.m, &composition);
+        background.set_filter(hmm.m, composition);
 
         // Same setup order as nhmmer.c: profiles come from the model as read,
         // then the search copy gets its window length.
@@ -389,26 +418,28 @@ impl NucleotideSearcher {
         pipeline.f1 = options.pipeline.f1;
 
         let pool = if options.threads > 0 {
-            Some(
+            Some(Arc::new(
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(options.threads)
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
                     .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
-            )
+            ))
         } else {
             None
         };
 
         Ok(Self {
-            hmm: search_hmm,
+            hmm: Arc::new(search_hmm),
             alphabet,
             background,
-            profile,
+            profile: Arc::new(profile),
             optimized,
+            score_data: LongTargetScoreData::default(),
             pipeline,
             options,
             pool,
+            serial: false,
         })
     }
 
@@ -451,13 +482,60 @@ impl NucleotideSearcher {
             gm: &self.profile,
             om: &self.optimized,
             bg: &self.background,
+            score_data: Some(&self.score_data),
         }
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn with_cli_options(
+        hmm: &Hmm,
+        mut options: NucleotideSearchOptions,
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> HmmerResult<Self> {
+        options.pipeline.validate_for_cli()?;
+        options.validate_windows()?;
+        if !options.fm_f1.is_finite() {
+            return Err(HmmerError::InvalidArg("fm_f1 must be finite".into()));
+        }
+        // The CLI pipeline caps F1 at 1 before the method-specific
+        // default is applied when no explicit option was given.
+        options.pipeline.f1 = options.pipeline.f1.min(1.0);
+        options.fm_f1 = options.fm_f1.min(1.0);
+        options.threads = 0;
+        let mut searcher = Self::from_validated_options(hmm, options, true)?;
+        searcher.serial = pool.is_none();
+        searcher.options.pipeline.database_size =
+            searcher.options.pipeline.database_size.map(f64::trunc);
+        searcher.pool = pool;
+        Ok(searcher)
     }
 
     fn install<T: Send>(&self, work: impl FnOnce() -> T + Send) -> T {
         match &self.pool {
             Some(pool) => pool.install(work),
             None => work(),
+        }
+    }
+
+    fn map_ordered<T: Sync, R: Send>(
+        &self,
+        inputs: &[T],
+        f: impl Fn(usize, &T) -> R + Sync + Send,
+    ) -> Vec<R> {
+        if self.serial {
+            inputs
+                .iter()
+                .enumerate()
+                .map(|(i, item)| f(i, item))
+                .collect()
+        } else {
+            self.install(|| {
+                inputs
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, item)| f(i, item))
+                    .collect()
+            })
         }
     }
 
@@ -480,22 +558,33 @@ impl NucleotideSearcher {
     /// Begin a streaming search. Add targets, then call
     /// [`NucleotideSearchSession::finish`].
     pub fn begin_search(&self) -> NucleotideSearchSession<'_> {
+        // The global Rayon pool stays lazy until there is scoring work.
+        let workers = self
+            .pool
+            .as_ref()
+            .map_or(1, |pool| pool.current_num_threads());
         NucleotideSearchSession {
             searcher: self,
             long_target: self.long_target_config(self.options.pipeline.f1),
             pending: Vec::new(),
+            batch_targets: LONG_TARGET_BLOCK_RECORDS.saturating_mul(workers),
             pending_residues: 0,
-            windows: WindowReader {
-                layout: self.options.window_layout,
-                block_length: self
-                    .options
-                    .block_length
-                    .unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH),
-                context: self.hmm.max_length.max(0) as usize,
-                block_used: 0,
-            },
+            windows: self.window_reader(),
             hits: Vec::new(),
             stats: NucleotideSearchStats::default(),
+        }
+    }
+
+    fn window_reader(&self) -> WindowReader {
+        WindowReader {
+            layout: self.options.window_layout,
+            block_length: self
+                .options
+                .block_length
+                .unwrap_or(NHMMER_DEFAULT_BLOCK_LENGTH),
+            context: self.hmm.max_length.max(0) as usize,
+            block_used: 0,
+            block_records: 0,
         }
     }
 
@@ -506,6 +595,14 @@ impl NucleotideSearcher {
     ///
     /// C: the FM-index branch of `serial_master` (hmmer/src/nhmmer.c).
     pub fn search_fm(&self, db: &FmDatabase) -> HmmerResult<NucleotideSearchResults> {
+        self.search_fm_with_seeds(db, self.options.fm_seeds.config())
+    }
+
+    pub(crate) fn search_fm_with_seeds(
+        &self,
+        db: &FmDatabase,
+        seeds: NhmmerFmSeedConfig,
+    ) -> HmmerResult<NucleotideSearchResults> {
         if self.options.pipeline.max_sensitivity {
             return Err(HmmerError::Unsupported(
                 "maximum sensitivity is incompatible with FM-index targets".into(),
@@ -514,109 +611,111 @@ impl NucleotideSearcher {
         let db = db.inner();
         let f1 = self.options.fm_f1;
         let cfg = self.long_target_config(f1);
-        let seeds = self.options.fm_seeds.config();
         let max_length = self.hmm.max_length;
-        let cache = precompute_c_faithful_fm_windows(
+        let strands = self.options.strands;
+        let wanted = [strands.forward(), strands.reverse()];
+        let prepared = PreparedFmSearch::new(
             db,
-            &db.sequences,
             &self.hmm,
+            &self.alphabet,
             &self.background,
             max_length,
             f1,
             seeds,
         );
-        let strands = self.options.strands;
-        let model = self.model();
         let target_lengths = fm_target_lengths(&db.fm_sequence_meta);
-        let outcomes: Vec<HmmerResult<TargetOutcome>> = self.install(|| {
-            db.sequences
-                .par_iter()
-                .enumerate()
-                .map(|(seq_idx, sq)| {
+        let outcomes = if let Some(prepared) = prepared.as_ref().filter(|fm| fm.samples_consensus())
+        {
+            // C uses one RNG for FM seeds and domain tracing. Process the
+            // ambiguous block stream in order so sampling in a block can
+            // affect the following block, regardless of worker scheduling.
+            vec![self.search_sampled_fm(db, prepared, &cfg, wanted, &target_lengths)]
+        } else {
+            let model = self.model();
+            let score_segment =
+                |seq_idx: usize,
+                 windows: [Option<&[NhmmerCandidateWindow]>; 2],
+                 records: [Option<&NhmmerFmIndexRecord>; 2]| {
                     crate::util::simd_env::init();
+                    let sq = &db.sequences[seq_idx];
                     let mut out = TargetOutcome::default();
                     let counters = LongTargetCounters::default();
-                    for (strand, is_rc) in [(0usize, false), (1usize, true)] {
-                        let kind = u32::from(is_rc);
-                        if (is_rc && !strands.reverse()) || (!is_rc && !strands.forward()) {
+                    for (strand, windows) in windows.into_iter().enumerate() {
+                        let Some(windows) = windows else {
                             continue;
-                        }
-                        let windows = match cache.as_ref() {
-                            Some(cache) => cache[seq_idx][strand].clone(),
-                            None => fm_seed_candidate_windows_with_config(
-                                db,
-                                seq_idx,
-                                &self.hmm,
-                                &self.background,
-                                max_length,
-                                f1,
-                                is_rc,
-                                seeds,
-                            ),
                         };
-                        let fm_context = db
-                            .fm_index_records
-                            .iter()
-                            .find(|r| {
-                                r.kind == kind
-                                    && seq_idx >= r.seq_offset
-                                    && seq_idx < r.seq_offset + r.seq_count
-                            })
-                            .map(|record| NhmmerSearchFmContext {
-                                record,
-                                seq_meta: &db.fm_sequence_meta,
-                                ambiguities: &db.fm_ambiguities,
-                                seq_idx,
-                            });
-                        let strand_sq;
-                        let target = if is_rc {
-                            // The FM path reads residues from the index; the
-                            // sequence only carries the length.
-                            strand_sq = Sequence {
-                                dsq: vec![DSQ_SENTINEL, DSQ_SENTINEL],
-                                ..sq.clone()
-                            };
-                            &strand_sq
-                        } else {
-                            sq
-                        };
+                        let is_rc = strand == 1;
+                        let fm_context = records[strand].map(|record| NhmmerSearchFmContext {
+                            record,
+                            seq_meta: &db.fm_sequence_meta,
+                            ambiguities: &db.fm_ambiguities,
+                            seq_idx,
+                        });
                         let mut hits = search_sequence(
-                            target,
+                            sq,
                             &model,
                             &cfg,
                             is_rc,
                             &counters,
-                            Some(windows.as_deref().unwrap_or(&[])),
+                            Some(windows),
                             fm_context,
+                            None,
                         )
                         .map_err(HmmerError::General)?;
                         if is_rc {
-                            complement_hits_to_forward(&mut hits, sq.n, 1);
+                            complement_hits_to_forward(&mut hits, sq.n, 0);
                         }
                         out.hits.extend(hits);
                     }
-                    match db.fm_sequence_meta.get(seq_idx) {
-                        Some(segment) => segment_hits_to_target(
-                            &mut out.hits,
-                            segment,
-                            target_lengths
-                                .get(&segment.target_id)
-                                .copied()
-                                .unwrap_or(segment.length),
-                        ),
-                        None => {
-                            for hit in &mut out.hits {
-                                hit.seqidx = seq_idx as i64;
-                            }
-                        }
-                    }
+                    rebase_fm_segment_hits(&mut out.hits, seq_idx, db, &target_lengths);
                     out.take_counts(&counters);
                     Ok(out)
+                };
+            if let Some(prepared) = prepared {
+                let candidates = self.install(|| prepared.precompute_windows(wanted, !self.serial));
+                self.map_ordered(&candidates, |_, segment| {
+                    score_segment(
+                        segment.index,
+                        segment.windows.each_ref().map(Option::as_deref),
+                        segment.records,
+                    )
                 })
-                .collect()
-        });
+            } else {
+                let mut records_by_sequence = vec![[None; 2]; db.sequences.len()];
+                for record in &db.fm_index_records {
+                    let strand = record.kind as usize;
+                    if strand >= wanted.len() || !wanted[strand] {
+                        continue;
+                    }
+                    let end = (record.seq_offset + record.seq_count).min(records_by_sequence.len());
+                    if let Some(records) = records_by_sequence.get_mut(record.seq_offset..end) {
+                        for records in records {
+                            records[strand].get_or_insert(record);
+                        }
+                    }
+                }
+                self.map_ordered(&records_by_sequence, |seq_idx, records| {
+                    let windows = std::array::from_fn(|strand| {
+                        if !wanted[strand] {
+                            return None;
+                        }
+                        fm_seed_candidate_windows_with_config(
+                            db,
+                            seq_idx,
+                            &self.hmm,
+                            &self.background,
+                            max_length,
+                            f1,
+                            strand == 1,
+                            seeds,
+                        )
+                    });
+                    score_segment(seq_idx, windows.each_ref().map(Option::as_deref), *records)
+                })
+            }
+        };
         let mut hits = Vec::new();
-        let totals = db.fm_totals.unwrap_or(FmTotals {
+        let totals = db.fm_totals.unwrap_or_else(|| FmTotals {
             targets: db.sequences.len() as u64,
             residues: db.sequences.iter().map(|s| s.n as u64).sum(),
         });
@@ -641,35 +740,85 @@ impl NucleotideSearcher {
         Ok(self.finish_results(hits, stats, size_strands, f1))
     }
 
+    fn search_sampled_fm(
+        &self,
+        db: &NhmmerTargetDb,
+        prepared: &PreparedFmSearch<'_>,
+        cfg: &LongTargetConfig,
+        wanted: [bool; 2],
+        target_lengths: &HashMap<u32, usize>,
+    ) -> HmmerResult<TargetOutcome> {
+        crate::util::simd_env::init();
+        let model = self.model();
+        let counters = LongTargetCounters::default();
+        let mut outcome = TargetOutcome::default();
+        let mut rng = crate::util::random::MersenneTwister::new(self.options.pipeline.seed);
+        for block_idx in 0..prepared.block_count() {
+            for (record, segments) in prepared.sampled_block(block_idx, wanted, &mut rng) {
+                let is_rc = record.kind == 1;
+                for (seq_idx, windows) in segments {
+                    let sq = &db.sequences[seq_idx];
+                    let context = NhmmerSearchFmContext {
+                        record,
+                        seq_meta: &db.fm_sequence_meta,
+                        ambiguities: &db.fm_ambiguities,
+                        seq_idx,
+                    };
+                    let mut hits = search_sequence(
+                        sq,
+                        &model,
+                        cfg,
+                        is_rc,
+                        &counters,
+                        Some(&windows),
+                        Some(context),
+                        Some(&mut rng),
+                    )
+                    .map_err(HmmerError::General)?;
+                    if is_rc {
+                        complement_hits_to_forward(&mut hits, sq.n, 0);
+                    }
+                    rebase_fm_segment_hits(&mut hits, seq_idx, db, target_lengths);
+                    outcome.hits.extend(hits);
+                }
+            }
+        }
+        outcome.take_counts(&counters);
+        Ok(outcome)
+    }
+
     /// Search the requested strands of one sequence target; thread safe.
     fn search_target(
         &self,
         seqidx: i64,
-        sq: &Sequence,
+        sq: &mut Sequence,
         windows: &[(usize, usize)],
         cfg: &LongTargetConfig,
     ) -> HmmerResult<TargetOutcome> {
-        // FTZ/DAZ is per thread; this is a cheap register write.
-        crate::util::simd_env::init();
-        let mut out = TargetOutcome::default();
-        if sq.n == 0 {
-            return Ok(out);
-        }
-        // Windows are independent; search them in parallel and keep C's
-        // order (each window's top strand, then its bottom strand).
-        let per_window: Vec<HmmerResult<(Vec<Hit>, LongTargetCounters)>> = windows
-            .par_iter()
-            .map(|&(start, len)| self.search_window(sq, start, len, cfg))
-            .collect();
-        let counters = LongTargetCounters::default();
-        for result in per_window {
-            let (hits, window_counters) = result?;
-            counters.merge(&window_counters);
-            out.hits.extend(hits);
-        }
-        for hit in &mut out.hits {
+        let (mut hits, counters) = if windows == [(1, sq.n)] {
+            // The session owns this copy. Score the complete window in place.
+            self.score_window(sq, 0, sq.n, cfg)?
+        } else {
+            // Independent windows of a split target stay in input order.
+            let per_window = self.map_ordered(windows, |_, &(start, len)| {
+                self.search_window(sq, start, len, cfg)
+            });
+            let counters = LongTargetCounters::default();
+            let mut hits = Vec::new();
+            for result in per_window {
+                let (window_hits, window_counters) = result?;
+                counters.merge(&window_counters);
+                hits.extend(window_hits);
+            }
+            (hits, counters)
+        };
+        for hit in &mut hits {
             hit.seqidx = seqidx;
         }
+        let mut out = TargetOutcome {
+            hits,
+            ..TargetOutcome::default()
+        };
         out.take_counts(&counters);
         Ok(out)
     }
@@ -686,9 +835,6 @@ impl NucleotideSearcher {
         len: usize,
         cfg: &LongTargetConfig,
     ) -> HmmerResult<(Vec<Hit>, LongTargetCounters)> {
-        crate::util::simd_env::init();
-        let counters = LongTargetCounters::default();
-        let model = self.model();
         let mut dsq = Vec::with_capacity(len + 2);
         dsq.push(DSQ_SENTINEL);
         dsq.extend_from_slice(
@@ -706,25 +852,181 @@ impl NucleotideSearcher {
             l: len,
             taxid: sq.taxid,
         };
-        let offset = (start - 1) as i64;
+        self.score_window(&mut window, (start - 1) as i64, sq.n, cfg)
+    }
+
+    fn score_window(
+        &self,
+        window: &mut Sequence,
+        offset: i64,
+        target_len: usize,
+        cfg: &LongTargetConfig,
+    ) -> HmmerResult<(Vec<Hit>, LongTargetCounters)> {
+        crate::util::simd_env::init();
+        let counters = LongTargetCounters::default();
+        let model = self.model();
         let mut hits = Vec::new();
         if self.options.strands.forward() {
-            let mut fwd = search_sequence(&window, &model, cfg, false, &counters, None, None)
+            let mut fwd = search_sequence(window, &model, cfg, false, &counters, None, None, None)
                 .map_err(HmmerError::General)?;
-            shift_hits(&mut fwd, offset, sq.n);
+            shift_hits(&mut fwd, offset, target_len);
             hits.extend(fwd);
         }
         if self.options.strands.reverse() {
             self.alphabet.revcomp(&mut window.dsq, window.n)?;
-            let mut rev = search_sequence(&window, &model, cfg, true, &counters, None, None)
+            let mut rev = search_sequence(window, &model, cfg, true, &counters, None, None, None)
                 .map_err(HmmerError::General)?;
             // Back to the window's forward coordinates, then the sequence's;
             // bottom-strand hits keep start > end, as in nhmmer output.
-            complement_hits_to_forward(&mut rev, len, 0);
-            shift_hits(&mut rev, offset, sq.n);
+            complement_hits_to_forward(&mut rev, window.n, 0);
+            shift_hits(&mut rev, offset, target_len);
             hits.extend(rev);
         }
         Ok((hits, counters))
+    }
+
+    /// CLI unaligned sequence path. The parser advances by worker-sized
+    /// windows, so buffering stays bounded even for a single large record.
+    #[cfg(feature = "cli")]
+    pub(crate) fn search_sequence_file(
+        &self,
+        file: &mut crate::sequence::SeqFile<impl std::io::Read>,
+        limit: Option<usize>,
+    ) -> HmmerResult<NucleotideSearchResults> {
+        let cfg = self.long_target_config(self.options.pipeline.f1);
+        let mut windows = self.window_reader();
+        let workers = self
+            .pool
+            .as_ref()
+            .map_or(1, |pool| pool.current_num_threads());
+        let batch_limit = self
+            .options
+            .batch_residues
+            .min(windows.block_length.saturating_mul(workers));
+        let batch_windows = LONG_TARGET_BLOCK_RECORDS.saturating_mul(workers);
+        let mut stats = NucleotideSearchStats::default();
+        let mut lengths = Vec::new();
+        let mut hits = Vec::new();
+        let mut pending = Vec::new();
+        let mut pending_count = 0;
+        let mut pending_residues = 0;
+        let mut window = Sequence::new();
+        let mut sequence_residues = 0;
+        let mut continuation = false;
+
+        while limit.is_none_or(|limit| lengths.len() < limit) {
+            let Some((new, complete)) = file.read_search_window(
+                &mut window,
+                continuation,
+                windows.context,
+                windows.request(continuation),
+            )?
+            else {
+                break;
+            };
+            let carry = window.n - new;
+            let start = sequence_residues - carry;
+            sequence_residues += new;
+            windows.accept(new);
+            if window.n != 0 {
+                if self.serial {
+                    // Scoring reverses the buffer in place. Keep the
+                    // original only when the parser still needs its tail.
+                    let mut copy;
+                    let scoring_window = if !complete && self.options.strands.reverse() {
+                        copy = window.clone();
+                        &mut copy
+                    } else {
+                        &mut window
+                    };
+                    let outcome =
+                        self.score_file_window(lengths.len(), start, scoring_window, &cfg)?;
+                    stats.add(&outcome);
+                    hits.extend(outcome.hits);
+                } else {
+                    pending_residues += window.n;
+                    if pending_count == pending.len() {
+                        pending.push((0, 0, Sequence::new()));
+                    }
+                    let (target, offset, queued) = &mut pending[pending_count];
+                    *target = lengths.len();
+                    *offset = start;
+                    if complete {
+                        // Transfer the parsed record and reuse this worker
+                        // slot's storage for a later record.
+                        std::mem::swap(&mut window, queued);
+                    } else {
+                        *queued = window.clone();
+                    }
+                    pending_count += 1;
+                    if pending_count >= batch_windows || pending_residues >= batch_limit {
+                        self.flush_file_windows(
+                            &mut pending[..pending_count],
+                            &cfg,
+                            &mut stats,
+                            &mut hits,
+                        )?;
+                        pending_count = 0;
+                        pending_residues = 0;
+                    }
+                }
+            }
+            if complete {
+                lengths.push(sequence_residues);
+                stats.targets += 1;
+                stats.residues += sequence_residues as u64;
+                sequence_residues = 0;
+            }
+            continuation = !complete;
+        }
+        self.flush_file_windows(&mut pending[..pending_count], &cfg, &mut stats, &mut hits)?;
+        for hit in &mut hits {
+            hit.n = lengths[hit.seqidx as usize - 1];
+        }
+        Ok(self.finish_results(hits, stats, self.options.strands.count(), cfg.f1))
+    }
+
+    #[cfg(feature = "cli")]
+    fn score_file_window(
+        &self,
+        target: usize,
+        offset: usize,
+        window: &mut Sequence,
+        cfg: &LongTargetConfig,
+    ) -> HmmerResult<TargetOutcome> {
+        let (mut hits, counters) = self.score_window(window, offset as i64, 0, cfg)?;
+        for hit in &mut hits {
+            hit.seqidx = target as i64 + 1;
+        }
+        let mut outcome = TargetOutcome {
+            hits,
+            ..TargetOutcome::default()
+        };
+        outcome.take_counts(&counters);
+        Ok(outcome)
+    }
+
+    #[cfg(feature = "cli")]
+    fn flush_file_windows(
+        &self,
+        pending: &mut [(usize, usize, Sequence)],
+        cfg: &LongTargetConfig,
+        stats: &mut NucleotideSearchStats,
+        hits: &mut Vec<Hit>,
+    ) -> HmmerResult<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let score = |(target, offset, window): &mut (usize, usize, Sequence)| {
+            self.score_file_window(*target, *offset, window, cfg)
+        };
+        let outcomes: Vec<_> = self.install(|| pending.par_iter_mut().map(score).collect());
+        for outcome in outcomes {
+            let outcome = outcome?;
+            stats.add(&outcome);
+            hits.extend(outcome.hits);
+        }
+        Ok(())
     }
 
     /// E-values, duplicate removal, thresholds and sorting.
@@ -739,7 +1041,9 @@ impl NucleotideSearcher {
         strands: u64,
         f1: f64,
     ) -> NucleotideSearchResults {
-        let searched = (stats.residues * strands.max(1)) as f64;
+        // Convert before accounting for both strands so a large FM header
+        // residue count cannot overflow the integer counter.
+        let searched = stats.residues as f64 * strands.max(1) as f64;
         let evalue_residues = self
             .options
             .pipeline
@@ -762,15 +1066,15 @@ impl NucleotideSearcher {
         th.sort_by_seqidx_and_alipos();
         th.remove_duplicates();
         th.sort_by_sortkey();
-        th.threshold(&self.pipeline, 1.0, 1.0);
+        th.threshold_ranked_by_evalue(&self.pipeline);
 
         NucleotideSearchResults {
             hits: th,
             residues_searched: searched,
             stats,
             filters: [f1, self.pipeline.f2, self.pipeline.f3],
-            query: self.hmm.clone(),
-            profile: self.profile.clone(),
+            query: Arc::clone(&self.hmm),
+            profile: Arc::clone(&self.profile),
         }
     }
 }
@@ -779,7 +1083,35 @@ impl NucleotideSearcher {
 ///
 /// C: the `id_length_list` that nhmmer's serial_master fills from
 /// `seq_data[i].target_start + seq_data[i].length - 1` (nhmmer.c).
+fn rebase_fm_segment_hits(
+    hits: &mut [Hit],
+    seq_idx: usize,
+    db: &NhmmerTargetDb,
+    target_lengths: &HashMap<u32, usize>,
+) {
+    if let Some(segment) = db.fm_sequence_meta.get(seq_idx) {
+        let target_length = target_lengths
+            .get(&segment.target_id)
+            .copied()
+            .unwrap_or(segment.length);
+        segment_hits_to_target(hits, segment, target_length);
+    } else {
+        for hit in hits {
+            hit.seqidx = seq_idx as i64;
+        }
+    }
+}
+
 fn fm_target_lengths(segments: &[NhmmerFmSequenceMeta]) -> HashMap<u32, usize> {
+    // Targets present once and starting at one already carry their full
+    // lengths. Keep the table for split or otherwise reordered metadata.
+    if segments.iter().all(|segment| segment.target_start == 1)
+        && segments
+            .windows(2)
+            .all(|pair| pair[0].target_id < pair[1].target_id)
+    {
+        return HashMap::new();
+    }
     let mut lengths = HashMap::new();
     for seg in segments {
         let end = (seg.target_start + seg.length).saturating_sub(1);
@@ -845,6 +1177,7 @@ pub struct NucleotideSearchSession<'s> {
     searcher: &'s NucleotideSearcher,
     long_target: LongTargetConfig,
     pending: Vec<PendingTarget>,
+    batch_targets: usize,
     pending_residues: usize,
     windows: WindowReader,
     hits: Vec<Hit>,
@@ -870,11 +1203,19 @@ impl NucleotideSearchSession<'_> {
         crate::search::validate_target(target, self.alphabet())?;
         self.stats.targets += 1;
         self.stats.residues += target.n as u64;
+        if target.n == 0 {
+            // Empty records consume a position in the input block, but
+            // have no scoring work to queue.
+            self.windows.accept(0);
+            return Ok(());
+        }
         let windows = self.windows.next_sequence(target.n);
         self.pending
             .push((self.stats.targets as i64, target.clone(), windows));
         self.pending_residues += target.n;
-        if self.pending_residues >= self.searcher.options.batch_residues {
+        if self.pending.len() >= self.batch_targets
+            || self.pending_residues >= self.searcher.options.batch_residues
+        {
             self.flush()?;
         }
         Ok(())
@@ -886,15 +1227,17 @@ impl NucleotideSearchSession<'_> {
         }
         let s = self.searcher;
         let cfg = &self.long_target;
-        let batch = std::mem::take(&mut self.pending);
+        let pending = &mut self.pending;
+        let score =
+            |(idx, sq, windows): &mut PendingTarget| s.search_target(*idx, sq, windows, cfg);
+        // Both iterator paths keep input order.
+        let outcomes: Vec<_> = if s.serial {
+            pending.iter_mut().map(score).collect()
+        } else {
+            s.install(|| pending.par_iter_mut().map(score).collect())
+        };
+        pending.clear();
         self.pending_residues = 0;
-        // `collect` keeps input order, so results match a serial search.
-        let outcomes: Vec<HmmerResult<TargetOutcome>> = s.install(|| {
-            batch
-                .par_iter()
-                .map(|(idx, sq, windows)| s.search_target(*idx, sq, windows, cfg))
-                .collect()
-        });
         for outcome in outcomes {
             let o = outcome?;
             self.stats.add(&o);
@@ -951,9 +1294,9 @@ pub struct NucleotideSearchResults {
     /// F1 (as used for this target type), F2, F3, for the statistics.
     filters: [f64; 3],
     /// The query, with its window length.
-    query: Hmm,
+    query: Arc<Hmm>,
     /// The configured profile, for `--aliscoresout`.
-    profile: Profile,
+    profile: Arc<Profile>,
 }
 
 impl std::fmt::Debug for NucleotideSearchResults {
@@ -1251,6 +1594,8 @@ impl<'a> NucleotideHit<'a> {
     }
 }
 
+const LONG_TARGET_BLOCK_RECORDS: usize = 1000;
+
 /// The windows nhmmer reads long targets in, one sequence after another.
 struct WindowReader {
     layout: WindowLayout,
@@ -1259,6 +1604,7 @@ struct WindowReader {
     context: usize,
     /// New residues already in the current block ([`WindowLayout::Blocked`]).
     block_used: usize,
+    block_records: usize,
 }
 
 impl WindowReader {
@@ -1271,59 +1617,56 @@ impl WindowReader {
         }
     }
 
-    /// C: sqascii_ReadBlock with long_target (hmmer/easel/esl_sqio_ascii.c)
-    /// as nhmmer's pipeline_thread reader calls it (hmmer/src/nhmmer.c)
-    ///
-    /// A block takes windows of successive sequences until it holds
-    /// `block_length` new residues; each sequence's first window in a block
-    /// asks for what is left, but at least 5% of a block. A sequence that
-    /// continues into the next block starts there with `context` residues of
-    /// overlap; if its last window was shorter than that, the window is not
-    /// searched in the old block and becomes the new window's overlap.
-    fn read_block_windows(&mut self, n: usize) -> Vec<(usize, usize)> {
+    /// C requests a full block for a continuation, or at least 5% of
+    /// a block for the first window of a new sequence.
+    fn request(&self, continuation: bool) -> usize {
         let block = self.block_length.max(1);
-        // C: ESL_MAX(max_residues - size, max_residues * .05), truncated to int.
-        let min_request = (block as f64 * 0.05) as usize;
+        if self.layout == WindowLayout::PerSequence || continuation {
+            return block;
+        }
+        let min_request = ((block as f64 * 0.05) as usize).max(1);
+        (block - self.block_used).max(min_request)
+    }
+
+    /// Each window, including a continuation or empty sequence, takes
+    /// one of C's 1,000 sequence slots in a threaded input block.
+    fn accept(&mut self, residues: usize) -> bool {
+        if self.layout == WindowLayout::PerSequence {
+            return false;
+        }
+        self.block_used += residues;
+        self.block_records += 1;
+        let block_full =
+            self.block_used >= self.block_length || self.block_records == LONG_TARGET_BLOCK_RECORDS;
+        if block_full {
+            self.block_used = 0;
+            self.block_records = 0;
+        }
+        block_full
+    }
+
+    /// Simulate Easel's threaded reader for a complete in-memory sequence.
+    fn read_block_windows(&mut self, n: usize) -> Vec<(usize, usize)> {
         let mut windows = Vec::new();
         let mut consumed = 0usize;
-        // The previous window when the sequence continues into a new block:
-        // (start, len, overlap to keep).
-        let mut carry: Option<(usize, usize, usize)> = None;
-        while consumed < n {
-            let continuation = carry.is_some();
-            let (start, len, new) = match carry.take() {
-                None => {
-                    let request = block.saturating_sub(self.block_used).max(min_request);
-                    let w = request.min(n - consumed);
-                    (consumed + 1, w, w)
-                }
-                Some((prev_start, prev_len, keep)) => {
-                    let w = block.min(n - consumed);
-                    (prev_start + prev_len - keep, keep + w, w)
-                }
-            };
+        let mut carry = 0usize;
+        loop {
+            let new = self.request(consumed != 0).min(n - consumed);
+            let start = consumed + 1 - carry;
+            let len = carry + new;
             consumed += new;
-            self.block_used = if continuation {
-                new
-            } else {
-                self.block_used + new
-            };
-            let block_full = if continuation {
-                new == block
-            } else {
-                self.block_used >= block
-            };
-            if block_full {
-                self.block_used = 0;
-            }
-            if block_full && consumed < n {
-                if len < self.context {
-                    carry = Some((start, len, len));
-                    continue;
+            let block_full = self.accept(new);
+            if consumed == n {
+                if len > 0 {
+                    windows.push((start, len));
                 }
-                carry = Some((start, len, self.context));
+                break;
             }
+            debug_assert!(block_full);
+            // C scores the queued short window even when the continuation
+            // retains all its residues as context.
             windows.push((start, len));
+            carry = self.context.min(len);
         }
         windows
     }
@@ -1375,6 +1718,7 @@ mod tests {
             block_length: 100,
             context: 10,
             block_used: 0,
+            block_records: 0,
         }
     }
 
@@ -1402,12 +1746,25 @@ mod tests {
     }
 
     #[test]
+    fn continuation_and_empty_sequences_consume_threaded_record_slots() {
+        let mut r = reader(WindowLayout::Blocked);
+        assert_eq!(r.next_sequence(105), vec![(1, 100), (91, 15)]);
+        // The continuation occupied the first slot of this block. Consume
+        // another 998, even though these empty records add no residues.
+        for _ in 0..998 {
+            assert!(r.next_sequence(0).is_empty());
+        }
+        assert_eq!(r.next_sequence(20), vec![(1, 20)]);
+        // The 1000th record closed the block, before it used 100 residues.
+        assert_eq!(r.next_sequence(100), vec![(1, 100)]);
+    }
+
+    #[test]
     fn blocked_short_tail_window_becomes_overlap_of_the_next() {
         let mut r = reader(WindowLayout::Blocked);
         assert_eq!(r.next_sequence(97), vec![(1, 97)]);
         // 3 left in the block, but each request is at least 5 residues; the
-        // 5-residue window is shorter than the context, so it is not
-        // searched there and opens the next window.
-        assert_eq!(r.next_sequence(50), vec![(1, 50)]);
+        // 5-residue window is searched before it opens the next window.
+        assert_eq!(r.next_sequence(50), vec![(1, 5), (1, 50)]);
     }
 }
