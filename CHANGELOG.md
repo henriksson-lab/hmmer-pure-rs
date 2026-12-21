@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- **nhmmer on an FM-index database with more than one block** now reports
+  what C reports. A sequence split across blocks was counted once per block,
+  which inflated "Target sequences", the residues searched and every E-value.
+  Hits in the second part of a split sequence had coordinates relative to the
+  block and the block's length as the target length. The database size now
+  comes from the index metadata (`char_count` and the last `target_id`), and
+  hits get the sequence's own coordinates, id and length, as in C's
+  `p7_Pipeline_LongTarget` and `assign_Lengths`. With `-Z`, the residues
+  searched line shows the `-Z` size, as C's does for FM-index targets.
+  Test: `tests/fmindex_parity.rs`.
+
+### Documentation
+
+- README: removed out-of-date gaps (makehmmerdb has written C's FM-index
+  format for a while, and hmmalign, hmmsim, hmmpress and fresh model
+  calibration match C); benchmarks moved to `BENCHMARKS.md`.
+
 ## 0.10.0 (2026-11-29)
 
 Every `hmmer` command is now a library call that works on data in memory.

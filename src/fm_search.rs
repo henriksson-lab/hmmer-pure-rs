@@ -87,6 +87,9 @@ impl Default for NhmmerFmSeedConfig {
 
 pub(crate) struct NhmmerTargetDb {
     pub(crate) sequences: Vec<Sequence>,
+    /// The database totals C reports for an FM-index target, from its
+    /// metadata; `None` for databases assembled in tests.
+    pub(crate) fm_totals: Option<FmTotals>,
     pub(crate) fm_sequence_meta: Vec<NhmmerFmSequenceMeta>,
     pub(crate) fm_ambiguities: Vec<(usize, usize)>,
     pub(crate) fm_index_records: Vec<NhmmerFmIndexRecord>,
@@ -141,8 +144,34 @@ pub(crate) fn read_makehmmerdb_target_database(
     parse_makehmmerdb_target_database(mmap.as_slice(), abc, Some(Arc::clone(&mmap)))
 }
 
+/// Database size of an FM-index target as nhmmer reports it.
+///
+/// C: `fm_meta->seq_data[seq_count-1].target_id + 1` and `fm_meta->char_count`
+/// (serial_master, nhmmer.c). A sequence split across blocks has one
+/// metadata entry per block, so these differ from counting entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FmTotals {
+    pub(crate) targets: u64,
+    pub(crate) residues: u64,
+}
+
+/// The `FM_METADATA` fields nhmmer uses (C: fm_readFMmeta, fm_general.c).
+#[derive(Debug)]
+pub(crate) struct MakehmmerdbCMetadata {
+    pub(crate) fwd_only: bool,
+    pub(crate) freq_sa: usize,
+    pub(crate) freq_cnt_b: usize,
+    pub(crate) block_count: usize,
+    pub(crate) totals: FmTotals,
+    pub(crate) sequences: Vec<NhmmerFmSequenceMeta>,
+    pub(crate) ambiguities: Vec<(usize, usize)>,
+}
+
 #[derive(Debug)]
 pub(crate) struct NhmmerFmSequenceMeta {
+    /// Index of the original sequence; a sequence split across blocks has
+    /// one entry per block, all with the same id.
+    pub(crate) target_id: u32,
     pub(crate) name: String,
     pub(crate) acc: String,
     pub(crate) desc: String,
@@ -186,8 +215,15 @@ pub(crate) fn parse_makehmmerdb_target_database(
     };
     let mut payload = Cursor::new(payload_bytes);
 
-    let (fwd_only, freq_sa, freq_cnt_b, block_count, sequences, ambiguities) =
-        read_makehmmerdb_c_metadata_payload(&mut payload)?;
+    let MakehmmerdbCMetadata {
+        fwd_only,
+        freq_sa,
+        freq_cnt_b,
+        block_count,
+        totals,
+        sequences,
+        ambiguities,
+    } = read_makehmmerdb_c_metadata_payload(&mut payload)?;
     // Each FM record has a fixed header of at least 32 bytes; bound the
     // preallocation by what the payload can hold.
     let block_capacity = block_count.min(makehmmerdb_remaining(&payload) / 32);
@@ -357,6 +393,7 @@ pub(crate) fn parse_makehmmerdb_target_database(
     }
     Ok(NhmmerTargetDb {
         sequences: out,
+        fm_totals: Some(totals),
         fm_sequence_meta: sequences,
         fm_ambiguities: ambiguities,
         fm_index_records,
@@ -3519,20 +3556,9 @@ pub(crate) struct NhmmerFmRecord {
     pub(crate) text: Vec<u8>,
 }
 
-#[allow(clippy::type_complexity)]
 pub(crate) fn read_makehmmerdb_c_metadata_payload(
     cursor: &mut Cursor<&[u8]>,
-) -> Result<
-    (
-        bool,
-        usize,
-        usize,
-        usize,
-        Vec<NhmmerFmSequenceMeta>,
-        Vec<(usize, usize)>,
-    ),
-    String,
-> {
+) -> Result<MakehmmerdbCMetadata, String> {
     let fwd_only = read_u8(cursor)? != 0;
     let alph_type = read_u8(cursor)?;
     let alph_size = read_u8(cursor)?;
@@ -3552,7 +3578,7 @@ pub(crate) fn read_makehmmerdb_c_metadata_payload(
     let block_count = read_u16(cursor)? as usize;
     let seq_count = read_u32(cursor)? as usize;
     let ambig_count = read_u32(cursor)? as usize;
-    let _char_count = u64_to_usize(read_u64(cursor)?, "makehmmerdb metadata character count")?;
+    let char_count = read_u64(cursor)?;
 
     let sequence_bytes = checked_count_bytes(
         seq_count,
@@ -3572,8 +3598,10 @@ pub(crate) fn read_makehmmerdb_c_metadata_payload(
     }
 
     let mut sequences = Vec::with_capacity(seq_count);
+    let mut last_target_id = None;
     for _ in 0..seq_count {
-        let _target_id = read_u32(cursor)?;
+        let target_id = read_u32(cursor)?;
+        last_target_id = Some(target_id);
         let target_start = u64_to_usize(read_u64(cursor)?, "makehmmerdb sequence target_start")?;
         let fm_start = read_u32(cursor)? as usize;
         let length = read_u32(cursor)? as usize;
@@ -3586,6 +3614,7 @@ pub(crate) fn read_makehmmerdb_c_metadata_payload(
         let _source = read_nul_string(cursor, source_len)?;
         let desc = read_nul_string(cursor, desc_len)?;
         sequences.push(NhmmerFmSequenceMeta {
+            target_id,
             name,
             acc,
             desc,
@@ -3609,14 +3638,18 @@ pub(crate) fn read_makehmmerdb_c_metadata_payload(
         }
         ambiguities.push((lower as usize, upper as usize));
     }
-    Ok((
+    Ok(MakehmmerdbCMetadata {
         fwd_only,
         freq_sa,
         freq_cnt_b,
         block_count,
+        totals: FmTotals {
+            targets: last_target_id.map_or(0, |id| u64::from(id) + 1),
+            residues: char_count,
+        },
         sequences,
         ambiguities,
-    ))
+    })
 }
 
 pub(crate) fn read_makehmmerdb_c_fm_record(
@@ -3975,6 +4008,7 @@ mod tests {
             name: String::new(),
             acc: String::new(),
             desc: String::new(),
+            target_id: 0,
             target_start: 0,
             fm_start,
             length,

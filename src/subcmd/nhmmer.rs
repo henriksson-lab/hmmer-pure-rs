@@ -2289,8 +2289,8 @@ mod tests {
         bytes.extend_from_slice(b"desc\0");
         let mut cursor = Cursor::new(bytes.as_slice());
 
-        let (_, _, _, _, seq_meta, ambiguities) =
-            read_makehmmerdb_c_metadata_payload(&mut cursor).unwrap();
+        let meta = read_makehmmerdb_c_metadata_payload(&mut cursor).unwrap();
+        let (seq_meta, ambiguities) = (meta.sequences, meta.ambiguities);
 
         assert!(ambiguities.is_empty());
         assert_eq!(seq_meta.len(), 1);
@@ -2417,11 +2417,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'C', b'G', b'T', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -2480,6 +2482,7 @@ mod tests {
                 name: "s0".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: 8,
@@ -2488,6 +2491,7 @@ mod tests {
                 name: "s1".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 1,
                 target_start: 1,
                 fm_start: 8,
                 length: 8,
@@ -2540,6 +2544,7 @@ mod tests {
                 name: "s0".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: 8,
@@ -2548,6 +2553,7 @@ mod tests {
                 name: "s1".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 1,
                 target_start: 1,
                 fm_start: 8,
                 length: 8,
@@ -2606,11 +2612,13 @@ mod tests {
         }
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -2694,11 +2702,13 @@ mod tests {
         ]);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -2768,11 +2778,13 @@ mod tests {
         }
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -2838,11 +2850,13 @@ mod tests {
         }
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -3021,6 +3035,7 @@ mod tests {
             name: "target".to_string(),
             acc: String::new(),
             desc: String::new(),
+            target_id: 0,
             target_start: 1,
             fm_start: 0,
             length: text.len(),
@@ -3207,11 +3222,13 @@ mod tests {
         }
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -3275,11 +3292,13 @@ mod tests {
         }
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -3359,11 +3378,13 @@ mod tests {
         }
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -3970,11 +3991,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'C', b'G', b'T', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -4017,11 +4040,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'C', b'G', b'T', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -4074,11 +4099,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'C', b'G', b'T', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: block_text.len(),
@@ -4120,11 +4147,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'C', b'G', b'T', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -4166,11 +4195,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'C', b'G', b'T', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -4221,11 +4252,13 @@ mod tests {
         hmm.consensus = Some(vec![b' ', b'A', b'A', b'G', b' ']);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -4297,11 +4330,13 @@ mod tests {
         assert_eq!(fm_index_records[1].kind, 1);
 
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),
@@ -4354,11 +4389,13 @@ mod tests {
         )
         .unwrap();
         let target_db = NhmmerTargetDb {
+            fm_totals: None,
             sequences: vec![seq],
             fm_sequence_meta: vec![NhmmerFmSequenceMeta {
                 name: "target".to_string(),
                 acc: String::new(),
                 desc: String::new(),
+                target_id: 0,
                 target_start: 1,
                 fm_start: 0,
                 length: text.len(),

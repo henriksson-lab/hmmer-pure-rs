@@ -23,9 +23,11 @@ use std::sync::atomic::Ordering;
 use crate::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
 use crate::bg::Bg;
 use crate::errors::{HmmerError, HmmerResult};
+use std::collections::HashMap;
+
 use crate::fm_search::{
-    fm_seed_candidate_windows_with_config, precompute_c_faithful_fm_windows, NhmmerFmSeedConfig,
-    NhmmerSearchFmContext, NhmmerTargetDb,
+    fm_seed_candidate_windows_with_config, precompute_c_faithful_fm_windows, FmTotals,
+    NhmmerFmSeedConfig, NhmmerFmSequenceMeta, NhmmerSearchFmContext, NhmmerTargetDb,
 };
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
 use crate::longtarget::{
@@ -525,6 +527,7 @@ impl NucleotideSearcher {
         );
         let strands = self.options.strands;
         let model = self.model();
+        let target_lengths = fm_target_lengths(&db.fm_sequence_meta);
         let outcomes: Vec<HmmerResult<TargetOutcome>> = self.install(|| {
             db.sequences
                 .par_iter()
@@ -592,8 +595,20 @@ impl NucleotideSearcher {
                         }
                         out.hits.extend(hits);
                     }
-                    for hit in &mut out.hits {
-                        hit.seqidx = seq_idx as i64;
+                    match db.fm_sequence_meta.get(seq_idx) {
+                        Some(segment) => segment_hits_to_target(
+                            &mut out.hits,
+                            segment,
+                            target_lengths
+                                .get(&segment.target_id)
+                                .copied()
+                                .unwrap_or(segment.length),
+                        ),
+                        None => {
+                            for hit in &mut out.hits {
+                                hit.seqidx = seq_idx as i64;
+                            }
+                        }
                     }
                     out.take_counts(&counters);
                     Ok(out)
@@ -601,9 +616,21 @@ impl NucleotideSearcher {
                 .collect()
         });
         let mut hits = Vec::new();
-        let mut stats = NucleotideSearchStats {
+        let totals = db.fm_totals.unwrap_or(FmTotals {
             targets: db.sequences.len() as u64,
             residues: db.sequences.iter().map(|s| s.n as u64).sum(),
+        });
+        // C reports the E-value database size as the residues searched:
+        // with -Z, 1e6*Z per strand searched (doubled only for both
+        // strands); otherwise both strands of the index, even for
+        // --watson/--crick-only searches.
+        let (residues, size_strands) = match self.options.pipeline.database_size {
+            Some(z) => (z as u64, strands.count()),
+            None => (totals.residues, 2),
+        };
+        let mut stats = NucleotideSearchStats {
+            targets: totals.targets,
+            residues,
             ..NucleotideSearchStats::default()
         };
         for outcome in outcomes {
@@ -611,9 +638,7 @@ impl NucleotideSearcher {
             stats.add(&o);
             hits.extend(o.hits);
         }
-        // C's FM-index path keeps the two-strand database size even for
-        // --watson/--crick-only searches.
-        Ok(self.finish_results(hits, stats, 2, f1))
+        Ok(self.finish_results(hits, stats, size_strands, f1))
     }
 
     /// Search the requested strands of one sequence target; thread safe.
@@ -746,6 +771,45 @@ impl NucleotideSearcher {
             filters: [f1, self.pipeline.f2, self.pipeline.f3],
             query: self.hmm.clone(),
             profile: self.profile.clone(),
+        }
+    }
+}
+
+/// Length of each original sequence of an FM-index database, by target id.
+///
+/// C: the `id_length_list` that nhmmer's serial_master fills from
+/// `seq_data[i].target_start + seq_data[i].length - 1` (nhmmer.c).
+fn fm_target_lengths(segments: &[NhmmerFmSequenceMeta]) -> HashMap<u32, usize> {
+    let mut lengths = HashMap::new();
+    for seg in segments {
+        let end = (seg.target_start + seg.length).saturating_sub(1);
+        let len = lengths.entry(seg.target_id).or_insert(0);
+        *len = end.max(*len);
+    }
+    lengths
+}
+
+/// Put hits found in one block's segment of a sequence into the coordinates
+/// of the whole sequence, with its id and length, as C reports them.
+///
+/// C: p7_Pipeline_LongTarget's FM branch passes `seq_data.target_start` and
+/// `seq_data.target_id` to p7_pli_postSSV_LongTarget (p7_pipeline.c), and
+/// assign_Lengths sets the full length (nhmmer.c).
+fn segment_hits_to_target(hits: &mut [Hit], segment: &NhmmerFmSequenceMeta, target_len: usize) {
+    let offset = segment.target_start.saturating_sub(1);
+    let offset_i = offset as i64;
+    for hit in hits {
+        hit.seqidx = i64::from(segment.target_id);
+        hit.n = target_len;
+        for dom in &mut hit.dcl {
+            dom.iali += offset_i;
+            dom.jali += offset_i;
+            dom.ienv += offset_i;
+            dom.jenv += offset_i;
+            if let Some(ad) = dom.ad.as_mut() {
+                ad.sqfrom += offset;
+                ad.sqto += offset;
+            }
         }
     }
 }

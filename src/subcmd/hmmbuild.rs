@@ -409,7 +409,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 // p7_builder_SetScoreSystem (p7_builder.c:307). C's hmmbuild
                 // opens the alignment file before reaching this check, so it
                 // reports a missing alignment first; this port validates the
-                // score system up front. See TODO.md.
+                // score system up front. See BUGS.md.
                 eprintln!(
                     "\nError: Failed to set single query seq score system:\nFailed to find or open matrix file {}\n",
                     path.display()
