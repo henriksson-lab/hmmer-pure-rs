@@ -7,7 +7,6 @@ snapshots, tracehash notes and rejected optimization experiments are in git:
 
 ## Parity with C
 
-- **Command-line options** (REFACTOR_PLAN 4b): some C options are still unported.
 - **All-X sequence queries**: the score-system lambda differs from C in the
   4th decimal (ill-conditioned Newton/Raphson solve).
 - **hmmpgmd on non-Unix**: CPU times in search replies are zero. Unix

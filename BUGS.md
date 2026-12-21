@@ -6,6 +6,13 @@ reproduce the behaviour of the tracked upstream commit
 port does, and why the difference is kept. Unintended divergences belong in
 `TODO.md`, not here.
 
+## An option given twice is an error
+
+C's esl_getopts lets a repeated option override the earlier one
+(`--cpu 1 --cpu 4` uses 4 threads). The Rust command line, parsed with clap,
+rejects the second occurrence with an error. A repeated option is more likely
+a mistake than an intent, and failing loudly is preferred.
+
 ## Sequence database lookup with `BLASTDB`
 
 Easel documents `BLASTDB` as a search path for sequence databases. The bundled
