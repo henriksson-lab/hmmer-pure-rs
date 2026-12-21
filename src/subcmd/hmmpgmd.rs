@@ -1139,7 +1139,8 @@ fn process_cpu_ticks() -> Option<[i128; 2]> {
     let mut ticks = std::mem::MaybeUninit::<libc::tms>::uninit();
     // SAFETY: on success, POSIX times initializes the supplied tms structure.
     unsafe {
-        if libc::times(ticks.as_mut_ptr()) == -1 {
+        // clock_t is signed on Linux and unsigned on macOS; `!0` is (clock_t)-1 on both.
+        if libc::times(ticks.as_mut_ptr()) == !0 {
             return None;
         }
         let ticks = ticks.assume_init();

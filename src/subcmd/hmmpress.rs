@@ -403,7 +403,7 @@ mod tests {
     fn hmmpress_failed_forced_rebuild_preserves_existing_database() {
         let dir = tempfile::tempdir().unwrap();
         let model = dir.path().join("model.hmm");
-        let text = include_str!("../../hmmer/tutorial/fn3.hmm");
+        let text = include_str!("../../test_data/fn3.hmm");
         fs::write(&model, text).unwrap();
         let mut args = Args {
             force: false,
@@ -470,7 +470,7 @@ mod tests {
             flate2::Compression::fast(),
         );
         encoded
-            .write_all(include_bytes!("../../hmmer/tutorial/fn3.hmm"))
+            .write_all(include_bytes!("../../test_data/fn3.hmm"))
             .unwrap();
         encoded.finish().unwrap();
         let summary = press_database(&Args {

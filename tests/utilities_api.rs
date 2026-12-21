@@ -171,7 +171,8 @@ fn legacy_hmmer3_conversion_restores_consensus() {
 #[test]
 fn convert_and_index_legacy_hmmer2_models() {
     let dir = tempfile::tempdir().unwrap();
-    let fixtures = include_str!("../hmmer/testsuite/i15-hmmconvert.pl");
+    let fixtures =
+        std::fs::read_to_string(root().join("hmmer/testsuite/i15-hmmconvert.pl")).unwrap();
     let mut count = 0;
     for (record, name) in fixtures.split("\nHMMER2.0").skip(1).zip(["ecori", "test"]) {
         let (record, _) = record.split_once("\nEOF\n").unwrap();
