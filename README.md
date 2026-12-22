@@ -353,8 +353,7 @@ Deviations from upstream that are kept on purpose are listed in `BUGS.md`;
 open work is in `TODO.md` and `REFACTOR_PLAN.md`.
 
 - Every C command-line option is ported (`--mpi` only exists in MPI builds of
-  C). An option given twice is an error rather than C's last-one-wins, and
-  usage and help use clap's formatting.
+  C). Usage and help text use clap's formatting.
 - Rust-only additions: an `hmmpgmd` master with no workers searches by
   itself, and it answers a bare sequence line with a plain-text hit list.
 
