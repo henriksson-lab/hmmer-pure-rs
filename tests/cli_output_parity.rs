@@ -458,7 +458,8 @@ fn hmmsearch_tblout_has_c_style_header_options_and_footer() {
     assert!(tbl.contains("# Pipeline mode:   SEARCH\n"));
     assert!(tbl.contains("# Query file:      hmmer/tutorial/fn3.hmm\n"));
     assert!(tbl.contains("# Target file:     hmmer/tutorial/7LESS_DROME\n"));
-    assert!(tbl.contains("# Option settings: hmmsearch --noali --tblout "));
+    // Option-table order, as C's esl_opt_SpoofCmdline: --tblout before --noali.
+    assert!(tbl.contains("# Option settings: hmmsearch --tblout "));
     assert!(tbl.ends_with("# [ok]\n"));
 }
 
@@ -2291,8 +2292,14 @@ fn hmmscan_search_space_overrides_are_reported_in_stdout_and_table_footers() {
         assert!(text.contains("# Program:         hmmscan\n"));
         // Audit F4: the `hmmer` wrapper token is stripped and the subcommand
         // alias is normalized to the canonical `hmmscan`, matching phmmer/jackhmmer.
+        // C (esl_opt_SpoofCmdline) lists options in option-table order.
+        let expected = format!(
+            "# Option settings: hmmscan --tblout {} --domtblout {} --noali -Z 123 --domZ 5 ",
+            tblout.display(),
+            domtblout.display()
+        );
         assert!(
-            text.contains("# Option settings: hmmscan --noali -Z 123 --domZ 5 "),
+            text.contains(&expected),
             "footer must strip wrapper and normalize to hmmscan: {text}"
         );
         assert!(text.ends_with("# [ok]\n"));
@@ -3671,9 +3678,9 @@ fn hmmscan_model_specific_cutoffs_accept_annotated_models_and_reject_missing_cut
     );
 
     for (cutoff, message) in [
-        ("--cut_ga", "GA cutoff not set in model for model test"),
-        ("--cut_tc", "TC cutoff not set in model for model test"),
-        ("--cut_nc", "NC cutoff not set in model for model test"),
+        ("--cut_ga", "GA bit thresholds unavailable on model test"),
+        ("--cut_tc", "TC bit thresholds unavailable on model test"),
+        ("--cut_nc", "NC bit thresholds unavailable on model test"),
     ] {
         let output = Command::new(hmmer())
             .args([
@@ -3707,9 +3714,9 @@ fn nhmmscan_model_specific_cutoffs_reject_missing_cutoffs() {
     );
 
     for (cutoff, message) in [
-        ("--cut_ga", "GA cutoff not set in model for model MADE1"),
-        ("--cut_tc", "TC cutoff not set in model for model MADE1"),
-        ("--cut_nc", "NC cutoff not set in model for model MADE1"),
+        ("--cut_ga", "GA bit thresholds unavailable on model MADE1"),
+        ("--cut_tc", "TC bit thresholds unavailable on model MADE1"),
+        ("--cut_nc", "NC bit thresholds unavailable on model MADE1"),
     ] {
         let output = Command::new(hmmer())
             .args([
@@ -5072,9 +5079,12 @@ fn nhmmer_tblout_footer_uses_normalized_option_settings() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let text = std::fs::read_to_string(tbl).unwrap();
+    let text = std::fs::read_to_string(&tbl).unwrap();
     assert!(
-        text.contains("# Option settings: nhmmer --dna --tblout "),
+        text.contains(&format!(
+            "# Option settings: nhmmer --tblout {} --dna ",
+            tbl.display()
+        )),
         "{text}"
     );
     assert!(!text.contains("# Option settings: target/"), "{text}");
@@ -10104,6 +10114,26 @@ fn upstream_command_aliases_smoke_test() {
         .contains("Scores for complete sequences"));
 }
 
+/// C: process_ServerCmd and workerside_loop (hmmer/src/hmmdmstr.c): the
+/// master answers `!shutdown` with nothing and exits, closing the
+/// connection. Everything read until then (a reset connection ends it too).
+fn read_hmmpgmd_shutdown_reply(stream: &mut std::net::TcpStream) -> Vec<u8> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let mut reply = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => reply.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("reading after !shutdown: {e}"),
+        }
+    }
+    reply
+}
+
 fn hmmpgmd_stats_u64(payload: &[u8], field_offset: usize) -> u64 {
     u64::from_be_bytes(payload[field_offset..field_offset + 8].try_into().unwrap())
 }
@@ -10700,11 +10730,7 @@ fn hmmpgmd_master_applies_listener_backlog_sizing_options() {
         }
     };
     stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut status = [0u8; 12];
-    stream.read_exact(&mut status).unwrap();
-    let msg_size = u64::from_be_bytes(status[4..12].try_into().unwrap());
-    let mut payload = vec![0u8; msg_size as usize];
-    stream.read_exact(&mut payload).unwrap();
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut stream);
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let output = master.wait_with_output().unwrap();
@@ -10715,8 +10741,10 @@ fn hmmpgmd_master_applies_listener_backlog_sizing_options() {
             .unwrap_or(false),
         "{stderr}"
     );
-    assert_eq!(u32::from_be_bytes(status[0..4].try_into().unwrap()), 0);
-    assert_eq!(payload.len(), 122);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
     assert!(
         stderr.contains(&format!(
             "Listening for client connections on 0.0.0.0:{cport} (backlog 7)"
@@ -10997,12 +11025,7 @@ fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
-    let shutdown_code = u32::from_be_bytes(shutdown_status[0..4].try_into().unwrap());
-    let shutdown_msg_size = u64::from_be_bytes(shutdown_status[4..12].try_into().unwrap());
-    let mut shutdown_payload = vec![0u8; shutdown_msg_size as usize];
-    shutdown_stream.read_exact(&mut shutdown_payload).unwrap();
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let master_output = master.wait_with_output().unwrap();
@@ -11024,9 +11047,10 @@ fn hmmpgmd_master_schedules_c_framed_search_to_worker() {
         String::from_utf8_lossy(&worker_output.stderr),
         String::from_utf8_lossy(&master_output.stderr)
     );
-    assert_eq!(shutdown_code, 0);
-    assert_eq!(shutdown_msg_size as usize, 122);
-    assert_eq!(shutdown_payload.len(), 122);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
     assert_eq!(
         code,
         0,
@@ -11204,9 +11228,7 @@ fn hmmpgmd_master_assigns_seqdb_shards_to_workers() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
-    let shutdown_code = u32::from_be_bytes(shutdown_status[0..4].try_into().unwrap());
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
 
     for worker in fake_workers {
         worker.join().unwrap();
@@ -11222,7 +11244,10 @@ fn hmmpgmd_master_assigns_seqdb_shards_to_workers() {
         String::from_utf8_lossy(&master_output.stderr)
     );
     assert_eq!(code, 0);
-    assert_eq!(shutdown_code, 0);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
     assert_eq!(ranges, ["0,1".to_string(), "1,1".to_string()]);
     assert_eq!(u64::from_be_bytes(payload[42..50].try_into().unwrap()), 1);
     assert_eq!(u64::from_be_bytes(payload[50..58].try_into().unwrap()), 2);
@@ -11301,9 +11326,7 @@ fn hmmpgmd_master_splits_requested_seqdb_range_across_workers() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
-    let shutdown_code = u32::from_be_bytes(shutdown_status[0..4].try_into().unwrap());
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let master_output = master.wait_with_output().unwrap();
@@ -11330,7 +11353,10 @@ fn hmmpgmd_master_splits_requested_seqdb_range_across_workers() {
         );
     }
     assert_eq!(code, 0);
-    assert_eq!(shutdown_code, 0);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
     assert_eq!(hmmpgmd_first_hit_name(&payload), "000000002");
 }
@@ -11417,9 +11443,7 @@ fn hmmpgmd_master_falls_back_after_partial_worker_search_failure() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
-    let shutdown_code = u32::from_be_bytes(shutdown_status[0..4].try_into().unwrap());
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let master_output = master.wait_with_output().unwrap();
@@ -11432,7 +11456,10 @@ fn hmmpgmd_master_falls_back_after_partial_worker_search_failure() {
         "{stderr}"
     );
     assert_eq!(code, 0);
-    assert_eq!(shutdown_code, 0);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
     assert_eq!(hmmpgmd_stats_u64(&payload, 90), 1);
     assert_eq!(hmmpgmd_first_hit_name(&payload), "000000001");
     assert!(
@@ -11582,9 +11609,7 @@ fn hmmpgmd_master_assigns_hmmdb_shards_with_binary_search_cmd() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
-    let shutdown_code = u32::from_be_bytes(shutdown_status[0..4].try_into().unwrap());
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
 
     for worker in fake_workers {
         worker.join().unwrap();
@@ -11600,7 +11625,10 @@ fn hmmpgmd_master_assigns_hmmdb_shards_with_binary_search_cmd() {
         String::from_utf8_lossy(&master_output.stderr)
     );
     assert_eq!(code, 0);
-    assert_eq!(shutdown_code, 0);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
     assert_eq!(slices, [(0, 1), (1, 1)]);
     assert_eq!(u64::from_be_bytes(payload[42..50].try_into().unwrap()), 2);
     assert_eq!(u64::from_be_bytes(payload[50..58].try_into().unwrap()), 1);
@@ -11779,35 +11807,22 @@ fn hmmpgmd_seqdb_hmm_worker_request_tail_matches_c_daemon_bytes() {
 #[test]
 fn hmmpgmd_seqdb_hmm_worker_request_preserves_threshold_options() {
     let _guard = hmmpgmd_test_guard();
-    let option_suffix =
-        " -E 7 --domE 8 -T 9 --domT 10 --incE 11 --incdomE 12 --incT 13 --incdomT 14";
-    let rust_body = hmmpgmd_capture_seqdb_hmm_worker_request(true, option_suffix);
+    // E-value and score thresholds are separate requests: like C's
+    // searchOpts, the master rejects -E with -T (and so on).
+    for option_suffix in [
+        " -E 7 --domE 8 --incE 11 --incdomE 12",
+        " -T 9 --domT 10 --incT 13 --incdomT 14",
+    ] {
+        let rust_body = hmmpgmd_capture_seqdb_hmm_worker_request(true, option_suffix);
 
-    let rust_opts_len = u32::from_ne_bytes(rust_body[24..28].try_into().unwrap()) as usize;
-    let expected = vec![
-        "--seqdb".to_string(),
-        "1".to_string(),
-        "-E".to_string(),
-        "7".to_string(),
-        "--domE".to_string(),
-        "8".to_string(),
-        "-T".to_string(),
-        "9".to_string(),
-        "--domT".to_string(),
-        "10".to_string(),
-        "--incE".to_string(),
-        "11".to_string(),
-        "--incdomE".to_string(),
-        "12".to_string(),
-        "--incT".to_string(),
-        "13".to_string(),
-        "--incdomT".to_string(),
-        "14".to_string(),
-    ];
-    assert_eq!(
-        normalized_hmmpgmd_worker_options(&rust_body[28..28 + rust_opts_len]),
-        expected
-    );
+        let rust_opts_len = u32::from_ne_bytes(rust_body[24..28].try_into().unwrap()) as usize;
+        let mut expected = vec!["--seqdb".to_string(), "1".to_string()];
+        expected.extend(option_suffix.split_whitespace().map(str::to_string));
+        assert_eq!(
+            normalized_hmmpgmd_worker_options(&rust_body[28..28 + rust_opts_len]),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -11920,35 +11935,22 @@ fn hmmpgmd_hmmdb_sequence_worker_request_preserves_threshold_options() {
         String::from_utf8_lossy(&press.stderr)
     );
 
-    let option_suffix =
-        " -E 7 --domE 8 -T 9 --domT 10 --incE 11 --incdomE 12 --incT 13 --incdomT 14";
-    let rust_body = hmmpgmd_capture_hmmdb_sequence_worker_request(true, &hmmdb, option_suffix);
+    // E-value and score thresholds are separate requests: like C's
+    // searchOpts, the master rejects -E with -T (and so on).
+    for option_suffix in [
+        " -E 7 --domE 8 --incE 11 --incdomE 12",
+        " -T 9 --domT 10 --incT 13 --incdomT 14",
+    ] {
+        let rust_body = hmmpgmd_capture_hmmdb_sequence_worker_request(true, &hmmdb, option_suffix);
 
-    let rust_opts_len = u32::from_ne_bytes(rust_body[24..28].try_into().unwrap()) as usize;
-    let expected = vec![
-        "--hmmdb".to_string(),
-        "1".to_string(),
-        "-E".to_string(),
-        "7".to_string(),
-        "--domE".to_string(),
-        "8".to_string(),
-        "-T".to_string(),
-        "9".to_string(),
-        "--domT".to_string(),
-        "10".to_string(),
-        "--incE".to_string(),
-        "11".to_string(),
-        "--incdomE".to_string(),
-        "12".to_string(),
-        "--incT".to_string(),
-        "13".to_string(),
-        "--incdomT".to_string(),
-        "14".to_string(),
-    ];
-    assert_eq!(
-        normalized_hmmpgmd_worker_options(&rust_body[28..28 + rust_opts_len]),
-        expected
-    );
+        let rust_opts_len = u32::from_ne_bytes(rust_body[24..28].try_into().unwrap()) as usize;
+        let mut expected = vec!["--hmmdb".to_string(), "1".to_string()];
+        expected.extend(option_suffix.split_whitespace().map(str::to_string));
+        assert_eq!(
+            normalized_hmmpgmd_worker_options(&rust_body[28..28 + rust_opts_len]),
+            expected
+        );
+    }
 }
 
 #[test]
@@ -12603,8 +12605,11 @@ fn hmmpgmd_master_drops_malformed_worker_payload_and_falls_back() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let master_output = master.wait_with_output().unwrap();
@@ -12712,8 +12717,11 @@ fn hmmpgmd_master_drops_worker_payload_with_malformed_alignment() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let master_output = master.wait_with_output().unwrap();
@@ -12788,12 +12796,7 @@ fn hmmpgmd_master_recovers_from_unknown_control_before_shutdown() {
     let mut error_payload = vec![0u8; error_size as usize];
     stream.read_exact(&mut error_payload).unwrap();
 
-    let mut shutdown_status = [0u8; 12];
-    stream.read_exact(&mut shutdown_status).unwrap();
-    let shutdown_code = u32::from_be_bytes(shutdown_status[0..4].try_into().unwrap());
-    let shutdown_size = u64::from_be_bytes(shutdown_status[4..12].try_into().unwrap());
-    let mut shutdown_payload = vec![0u8; shutdown_size as usize];
-    stream.read_exact(&mut shutdown_payload).unwrap();
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut stream);
 
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
     let master_output = master.wait_with_output().unwrap();
@@ -12811,9 +12814,10 @@ fn hmmpgmd_master_recovers_from_unknown_control_before_shutdown() {
         String::from_utf8_lossy(&error_payload),
         "Unknown command not-a-command\n\0"
     );
-    assert_eq!(shutdown_code, 0);
-    assert_eq!(shutdown_size as usize, 122);
-    assert_eq!(shutdown_payload.len(), 122);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
 }
 
 #[test]
@@ -12944,8 +12948,11 @@ fn hmmpgmd_master_uses_reconnected_worker_after_failed_search() {
 
     let mut shutdown_stream = connect_with_deadline(cport, Duration::from_secs(5)).unwrap();
     shutdown_stream.write_all(b"!shutdown\n//\n").unwrap();
-    let mut shutdown_status = [0u8; 12];
-    shutdown_stream.read_exact(&mut shutdown_status).unwrap();
+    let shutdown_reply = read_hmmpgmd_shutdown_reply(&mut shutdown_stream);
+    assert!(
+        shutdown_reply.is_empty(),
+        "C answers !shutdown with nothing"
+    );
 
     replacement_worker.join().unwrap();
     let master_status = wait_for_child(&mut master, Duration::from_secs(5));
@@ -13145,7 +13152,7 @@ fn hmmpgmd_worker_executes_hmmdb_binary_scan_shard() {
     stream.read_exact(&mut init_reply).unwrap();
     assert_eq!(init_reply, init_body);
 
-    let opts = b"@--hmmdb 1 --max";
+    let opts = b"hmmpgmd --hmmdb 1 --max\n";
     let query = [
         b"query\0\0".as_slice(),
         &[
@@ -13194,19 +13201,18 @@ fn hmmpgmd_worker_executes_hmmdb_binary_scan_shard() {
 }
 
 #[test]
-fn hmmpgmd_worker_hmmdb_binary_scan_model_cutoffs_error_when_absent_and_succeed_when_present() {
+fn hmmpgmd_worker_hmmdb_binary_scan_model_cutoffs_skip_models_without_them() {
     let _guard = hmmpgmd_test_guard();
     let dir = tempfile::tempdir().unwrap();
 
+    // C: scan_thread ignores p7_Pipeline's failure for a model without the
+    // cutoff (p7_pli_NewModelThresholds), so the scan succeeds and that
+    // model gives no hit.
     let missing_hmmdb = dir.path().join("missing-cutoffs.hmm");
     std::fs::copy("hmmer/testsuite/20aa.hmm", &missing_hmmdb).unwrap();
-    hmmpgmd_assert_hmmdb_binary_cutoff_scan_errors(
+    hmmpgmd_assert_hmmdb_binary_cutoff_scan_has_no_hits(
         &missing_hmmdb,
-        [
-            ("--cut_ga", "GA cutoff not set in model"),
-            ("--cut_tc", "TC cutoff not set in model"),
-            ("--cut_nc", "NC cutoff not set in model"),
-        ],
+        ["--cut_ga", "--cut_tc", "--cut_nc"],
     );
 
     let annotated_hmmdb = dir.path().join("annotated-cutoffs.hmm");
@@ -13217,23 +13223,24 @@ fn hmmpgmd_worker_hmmdb_binary_scan_model_cutoffs_error_when_absent_and_succeed_
     );
 }
 
-fn hmmpgmd_assert_hmmdb_binary_cutoff_scan_errors(
+fn hmmpgmd_assert_hmmdb_binary_cutoff_scan_has_no_hits(
     hmmdb: &std::path::Path,
-    cutoffs: [(&str, &str); 3],
+    cutoffs: [&str; 3],
 ) {
     let (worker, mut stream) = hmmpgmd_start_hmmdb_worker(hmmdb, 1);
-    for (cutoff, message) in cutoffs {
+    for cutoff in cutoffs {
         let request = hmmpgmd_hmmdb_sequence_scan_request(&format!(" {cutoff}"));
         write_hmmd_header(&mut stream, request.len() as u32, 10002, 0).unwrap();
         stream.write_all(&request).unwrap();
         stream.flush().unwrap();
         let (code, payload) = hmmpgmd_read_c_status_payload(&mut stream);
-        assert_eq!(code, 1, "{cutoff} unexpectedly succeeded");
-        assert!(
-            String::from_utf8_lossy(&payload).contains(message),
-            "{}",
+        assert_eq!(
+            code,
+            0,
+            "{cutoff} returned error payload: {}",
             String::from_utf8_lossy(&payload)
         );
+        assert_eq!(hmmpgmd_stats_u64(&payload, 90), 0, "{cutoff} gave hits");
     }
     hmmpgmd_shutdown_worker(worker, stream);
 }
@@ -13304,7 +13311,9 @@ fn hmmpgmd_start_hmmdb_worker(
 }
 
 fn hmmpgmd_hmmdb_sequence_scan_request(option_suffix: &str) -> Vec<u8> {
-    let opts = format!("@--hmmdb 1{option_suffix}");
+    // The options line as C's master builds it: a spoofed command line,
+    // program name first (hmmdmstr.c clientside_loop).
+    let opts = format!("hmmpgmd --hmmdb 1{option_suffix}\n");
     let query = [
         b"query\0\0".as_slice(),
         &[
@@ -14306,9 +14315,8 @@ impl ConcurrentHmmpgmdMaster {
     fn shutdown(mut self) {
         let mut stream = self.connect();
         stream.write_all(b"!shutdown\n//\n").unwrap();
-        let (code, payload) = read_hmmpgmd_framed_reply(&mut stream).unwrap();
-        assert_eq!(code, 0);
-        assert_eq!(payload.len(), 122);
+        let reply = read_hmmpgmd_shutdown_reply(&mut stream);
+        assert!(reply.is_empty(), "C answers !shutdown with nothing");
         let status = wait_for_child(&mut self.child, Duration::from_secs(10));
         let mut stderr = String::new();
         if let Some(mut pipe) = self.child.stderr.take() {
@@ -15010,4 +15018,340 @@ fn hmmpgmd_mixes_match_c_for_a_scan() {
     let mut names = hmmpgmd_hit_names(&reply[12..]);
     names.sort();
     assert_eq!(names, ["000000002".to_string(), "000000003".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// HMM file opening and CLI-wide behaviour, checked against the C programs.
+// ---------------------------------------------------------------------------
+
+fn c_program(name: &str) -> String {
+    format!("{}/hmmer/src/{name}", project_root())
+}
+
+fn tutorial(name: &str) -> String {
+    format!("{}/hmmer/tutorial/{name}", project_root())
+}
+
+/// Run the C program `prog` and `hmmer prog` with `args` in `dir`; return
+/// `(status, stdout, stderr)` for each.
+fn run_c_and_rust(
+    dir: &std::path::Path,
+    prog: &str,
+    args: &[&str],
+) -> (
+    (Option<i32>, Vec<u8>, Vec<u8>),
+    (Option<i32>, Vec<u8>, Vec<u8>),
+) {
+    let c = Command::new(c_program(prog))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let r = Command::new(hmmer())
+        .arg(prog)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    (
+        (c.status.code(), c.stdout, c.stderr),
+        (r.status.code(), r.stdout, r.stderr),
+    )
+}
+
+fn assert_same_failure(dir: &std::path::Path, prog: &str, args: &[&str]) {
+    let (c, r) = run_c_and_rust(dir, prog, args);
+    assert_eq!(c.0, Some(1), "C {prog} {args:?}");
+    assert_eq!(r.0, Some(1), "{prog} {args:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&r.2),
+        String::from_utf8_lossy(&c.2),
+        "stderr of {prog} {args:?}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&r.1),
+        String::from_utf8_lossy(&c.1),
+        "stdout of {prog} {args:?}"
+    );
+}
+
+#[test]
+fn empty_hmm_files_fail_to_open_like_c() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("empty.hmm"), b"").unwrap();
+    std::fs::copy(tutorial("globins45.fa"), dir.path().join("seqs.fa")).unwrap();
+    for (prog, args) in [
+        ("hmmsearch", &["empty.hmm", "seqs.fa"][..]),
+        ("hmmstat", &["empty.hmm"]),
+        ("hmmconvert", &["empty.hmm"]),
+        ("hmmpress", &["empty.hmm"]),
+        ("hmmfetch", &["empty.hmm", "x"]),
+        ("hmmemit", &["empty.hmm"]),
+        ("hmmalign", &["empty.hmm", "seqs.fa"]),
+        ("hmmlogo", &["empty.hmm"]),
+        ("hmmsim", &["empty.hmm"]),
+        ("hmmscan", &["empty.hmm", "seqs.fa"]),
+    ] {
+        assert_same_failure(dir.path(), prog, args);
+    }
+    assert!(!dir.path().join("empty.hmm.h3m").exists());
+
+    // Whitespace-only and gzipped-empty input: C's message is an internal
+    // parser error for the former; Rust reports the file as empty.
+    std::fs::write(dir.path().join("blank.hmm"), b"  \n\n# comment\n").unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(b"").unwrap();
+    std::fs::write(dir.path().join("empty.hmm.gz"), gz.finish().unwrap()).unwrap();
+    for file in ["blank.hmm", "empty.hmm.gz"] {
+        for prog in ["hmmstat", "hmmconvert", "hmmpress"] {
+            let out = Command::new(hmmer())
+                .args([prog, file])
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{prog} {file}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("appears to be empty?"),
+                "{prog} {file}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    assert!(!dir.path().join("blank.hmm.h3m").exists());
+}
+
+#[test]
+fn hmm_open_and_read_errors_match_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let globins = std::fs::read_to_string(tutorial("globins4.hmm")).unwrap();
+    std::fs::write(d.join("g4.hmm"), &globins).unwrap();
+    std::fs::write(d.join("badtag.hmm"), "hello world\nfoo\n").unwrap();
+    let malformed: Vec<&str> = globins.lines().collect();
+    let malformed = [&malformed[..19], &malformed[25..]].concat().join("\n") + "\n";
+    std::fs::write(d.join("malformed.hmm"), malformed).unwrap();
+    let mixed = globins.clone() + &std::fs::read_to_string(tutorial("MADE1.hmm")).unwrap();
+    std::fs::write(d.join("mixed.hmm"), mixed).unwrap();
+    std::fs::copy(tutorial("globins45.fa"), d.join("seqs.fa")).unwrap();
+
+    for file in ["nonexist.hmm", "badtag.hmm", "malformed.hmm"] {
+        assert_same_failure(d, "hmmsearch", &[file, "seqs.fa"]);
+        assert_same_failure(d, "hmmstat", &[file]);
+        assert_same_failure(d, "hmmconvert", &[file]);
+        assert_same_failure(d, "hmmfetch", &[file, "globins4"]);
+        assert_same_failure(d, "hmmsim", &[file]);
+        // hmmalign also shows the parser's own message, which is worded
+        // differently from C's; compare the rest.
+        let (c, r) = run_c_and_rust(d, "hmmalign", &[file, "seqs.fa"]);
+        assert_eq!((c.0, r.0), (Some(1), Some(1)), "hmmalign {file}");
+        let head = |e: &[u8]| {
+            String::from_utf8_lossy(e)
+                .lines()
+                .take(2)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(head(&r.2), head(&c.2), "hmmalign {file}");
+    }
+    for prog in ["hmmstat", "hmmconvert", "hmmsim"] {
+        let (c, r) = run_c_and_rust(d, prog, &["mixed.hmm"]);
+        assert_eq!((c.0, r.0), (Some(1), Some(1)), "{prog}");
+        assert_eq!(r.2, c.2, "{prog}: {}", String::from_utf8_lossy(&r.2));
+    }
+    assert_same_failure(d, "hmmscan", &["nonexist.hmm", "seqs.fa"]);
+    assert_same_failure(d, "nhmmscan", &["nonexist.hmm", "seqs.fa"]);
+    assert_same_failure(d, "hmmscan", &["g4.hmm", "seqs.fa"]);
+
+    // Fetching a missing key, sequentially and through an SSI index.
+    assert_same_failure(d, "hmmfetch", &["g4.hmm", "bogus"]);
+    let out = Command::new(c_program("hmmfetch"))
+        .args(["--index", "g4.hmm"])
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_same_failure(d, "hmmfetch", &["g4.hmm", "bogus"]);
+    assert_same_failure(d, "hmmfetch", &["--index", "g4.hmm"]);
+    std::fs::write(d.join("g4.hmm.ssi"), b"").unwrap();
+    assert_same_failure(d, "hmmfetch", &["g4.hmm", "globins4"]);
+    std::fs::remove_file(d.join("g4.hmm.ssi")).unwrap();
+
+    // Pressed databases with a missing or unreadable part.
+    let out = Command::new(c_program("hmmpress"))
+        .arg("g4.hmm")
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    std::fs::rename(d.join("g4.hmm.h3f"), d.join("saved.h3f")).unwrap();
+    assert_same_failure(d, "hmmstat", &["g4.hmm"]);
+    assert_same_failure(d, "hmmscan", &["g4.hmm", "seqs.fa"]);
+    std::fs::rename(d.join("saved.h3f"), d.join("g4.hmm.h3f")).unwrap();
+    std::fs::write(d.join("g4.hmm.h3i"), b"").unwrap();
+    assert_same_failure(d, "hmmsearch", &["g4.hmm", "seqs.fa"]);
+}
+
+#[test]
+fn non_utf8_text_in_hmm_files_is_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = std::fs::read(tutorial("globins4.hmm")).unwrap();
+    let at = text.windows(5).position(|w| w == b"LENG ").unwrap();
+    text.splice(at..at, b"DESC  caf\xe9 globin\n".iter().copied());
+    std::fs::write(dir.path().join("latin1.hmm"), text).unwrap();
+    for prog in ["hmmstat", "hmmconvert"] {
+        let (c, r) = run_c_and_rust(dir.path(), prog, &["latin1.hmm"]);
+        assert_eq!(c.0, Some(0), "C {prog}");
+        assert_eq!(r.0, Some(0), "{prog}: {}", String::from_utf8_lossy(&r.2));
+    }
+    let out = Command::new(hmmer())
+        .args(["hmmconvert", "latin1.hmm"])
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("DESC  caf\u{fffd} globin\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_output_pipe_kills_silently_with_sigpipe() {
+    let script = format!(
+        "'{}' hmmemit -N 200000 '{}' | head -1 >/dev/null; echo ${{PIPESTATUS[0]}} >&2",
+        hmmer(),
+        tutorial("globins4.hmm")
+    );
+    let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "141\n");
+}
+
+#[test]
+fn command_line_errors_exit_1_and_help_exits_0() {
+    for args in [
+        &["hmmstat", "--bogus", "x.hmm"][..],
+        &["hmmstat"],
+        &["hmmsearch", "-E", "abc", "x.hmm", "y.fa"],
+        &["hmmsearch", "-E", "0", "x.hmm", "y.fa"],
+        &["hmmemit", "-a", "-c", "x.hmm"],
+        &["hmmpress"],
+        &["hmmfetch", "--bogus"],
+    ] {
+        let out = Command::new(hmmer()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+    }
+    for args in [
+        &["hmmstat", "-h"][..],
+        &["hmmsearch", "--help"],
+        &["hmmpress", "-h"],
+    ] {
+        let out = Command::new(hmmer()).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}");
+        assert!(!out.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[test]
+fn tabular_option_settings_follow_c_option_table_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::copy(tutorial("globins4.hmm"), d.join("g4.hmm")).unwrap();
+    std::fs::copy(tutorial("globins45.fa"), d.join("seqs.fa")).unwrap();
+    let settings = |path: std::path::PathBuf| -> String {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("# Option settings:"))
+            .unwrap()
+            .to_string()
+    };
+    let c_args = [
+        "--tblout", "c.tbl", "--noali", "-E", "1", "--domtbl", "c.dtbl", "--cpu=1", "g4.hmm",
+        "seqs.fa",
+    ];
+    let out = Command::new(c_program("hmmsearch"))
+        .args(c_args)
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let r_args = c_args.map(|a| a.replacen("c.", "r.", 1));
+    let out = Command::new(hmmer())
+        .arg("hmmsearch")
+        .args(&r_args)
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let expected = settings(d.join("c.tbl"))
+        .replace(&c_program("hmmsearch"), "hmmsearch")
+        .replace("c.tbl", "r.tbl")
+        .replace("c.dtbl", "r.dtbl");
+    assert_eq!(settings(d.join("r.tbl")), expected);
+    assert_eq!(settings(d.join("r.dtbl")), expected);
+    assert_eq!(
+        expected,
+        "# Option settings: hmmsearch --tblout r.tbl --domtblout r.dtbl --noali -E 1 --cpu 1 g4.hmm seqs.fa "
+    );
+}
+
+#[test]
+fn huge_search_space_sizes_print_every_digit() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::copy(tutorial("globins4.hmm"), d.join("g4.hmm")).unwrap();
+    std::fs::copy(tutorial("globins45.fa"), d.join("seqs.fa")).unwrap();
+    let args = [
+        "--noali", "-Z", "1e70", "--domZ", "1e65", "g4.hmm", "seqs.fa",
+    ];
+    let (c, r) = run_c_and_rust(d, "hmmsearch", &args);
+    let lines = |out: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(out)
+            .lines()
+            .filter(|l| l.contains("search space"))
+            .map(str::to_string)
+            .collect()
+    };
+    assert_eq!(c.0, Some(0));
+    assert_eq!(r.0, Some(0));
+    assert_eq!(lines(&r.1), lines(&c.1));
+    assert!(!lines(&r.1).is_empty());
+}
+
+#[test]
+fn missing_cutoffs_are_reported_like_c() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::copy(tutorial("globins4.hmm"), d.join("g4.hmm")).unwrap();
+    std::fs::copy(tutorial("globins45.fa"), d.join("seqs.fa")).unwrap();
+    std::fs::copy(tutorial("dna_target.fa"), d.join("dna.fa")).unwrap();
+    let made1: String = std::fs::read_to_string(tutorial("MADE1.hmm"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("GA ") && !l.starts_with("TC ") && !l.starts_with("NC "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(d.join("made1.hmm"), made1).unwrap();
+    let out = Command::new(c_program("hmmpress"))
+        .arg("g4.hmm")
+        .current_dir(d)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    for (prog, args) in [
+        ("hmmsearch", &["--cut_ga", "g4.hmm", "seqs.fa"][..]),
+        ("hmmscan", &["--cut_ga", "g4.hmm", "seqs.fa"]),
+        ("nhmmer", &["--cut_tc", "made1.hmm", "dna.fa"]),
+    ] {
+        let (c, r) = run_c_and_rust(d, prog, args);
+        assert_eq!((c.0, r.0), (Some(1), Some(1)), "{prog}");
+        assert_eq!(
+            String::from_utf8_lossy(&r.2),
+            String::from_utf8_lossy(&c.2),
+            "{prog}"
+        );
+        let tail = |out: &[u8]| -> String {
+            let text = String::from_utf8_lossy(out).into_owned();
+            text.rsplit_once("\nQuery:")
+                .map_or(String::new(), |(_, t)| t.to_string())
+        };
+        assert_eq!(tail(&r.1), tail(&c.1), "{prog} query block");
+    }
 }

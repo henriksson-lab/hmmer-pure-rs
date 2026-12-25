@@ -263,7 +263,7 @@ fn cli_fetch_and_index_reject_mixed_save_versions() {
             .output()
             .unwrap();
         assert!(!cli.status.success());
-        assert!(String::from_utf8_lossy(&cli.stderr).contains("mixed format versions"));
+        assert!(String::from_utf8_lossy(&cli.stderr).contains("bad file format in HMM file"));
         let early = run_cli("hmmfetch", &[path.as_os_str(), models[0].name.as_ref()]);
         assert!(early.contains("NAME  Globin"));
         let late = Command::new(env!("CARGO_BIN_EXE_hmmer"))

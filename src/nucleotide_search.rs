@@ -27,14 +27,14 @@ use crate::errors::{HmmerError, HmmerResult};
 use std::collections::HashMap;
 
 use crate::fm_search::{
-    fm_seed_candidate_windows_with_config, FmTotals, NhmmerCandidateWindow, NhmmerFmIndexRecord,
-    NhmmerFmSeedConfig, NhmmerFmSequenceMeta, NhmmerSearchFmContext, NhmmerTargetDb,
+    FmTotals, NhmmerFmSeedConfig, NhmmerFmSequenceMeta, NhmmerSearchFmContext, NhmmerTargetDb,
     PreparedFmSearch,
 };
 use crate::hmm::{Hmm, COMPO_UNSET, EVPARAM_UNSET, P7_FLAMBDA, P7_MLAMBDA, P7_VLAMBDA};
 use crate::longtarget::{
-    complement_hits_to_forward, nhmmer_max_length, search_sequence, LongTargetConfig,
-    LongTargetCounters, LongTargetModel, LongTargetScoreData, NHMMER_DEFAULT_BLOCK_LENGTH,
+    complement_hits_to_forward, fm_block_window_runs, nhmmer_max_length, search_fm_window_run,
+    search_sequence, FmWindowRun, LongTargetConfig, LongTargetCounters, LongTargetModel,
+    LongTargetScoreData, NHMMER_DEFAULT_BLOCK_LENGTH,
 };
 use crate::msa::Msa;
 use crate::pipeline::{Pipeline, PipelineOptions};
@@ -160,7 +160,8 @@ pub struct NucleotideSearchOptions {
     /// FM-index seeding (`--seed_*`).
     pub fm_seeds: FmSeedOptions,
     /// Worker threads; 0 (default) uses rayon's global pool, which has one
-    /// thread per core unless `RAYON_NUM_THREADS` says otherwise.
+    /// thread per core unless `RAYON_NUM_THREADS` says otherwise. Counts
+    /// above four threads per available CPU are capped to that.
     pub threads: usize,
     /// Residue limit for a parallel batch (default 4,000,000).
     /// Batches of short targets are also bounded by record count.
@@ -243,6 +244,14 @@ pub enum WindowLayout {
 /// An FM-index target database built by `makehmmerdb`.
 pub struct FmDatabase {
     db: NhmmerTargetDb,
+}
+
+/// Whether a database read from makehmmerdb bytes lacks the complement-strand
+/// indexes (`makehmmerdb --fwd_only`).
+fn fm_forward_only(db: &NhmmerTargetDb) -> bool {
+    db.fm_totals.is_some()
+        && !db.fm_index_records.is_empty()
+        && db.fm_index_records.iter().all(|record| record.kind == 0)
 }
 
 impl FmDatabase {
@@ -372,7 +381,7 @@ impl NucleotideSearcher {
             ));
         }
 
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
 
         let alphabet = Alphabet::new(hmm.abc_type)?;
         let mut background = match &options.background {
@@ -380,6 +389,17 @@ impl NucleotideSearcher {
                 if bg.f.len() < alphabet.k {
                     return Err(HmmerError::Alphabet(
                         "background does not match the model alphabet".into(),
+                    ));
+                }
+                if bg.f[..alphabet.k]
+                    .iter()
+                    .any(|f| !f.is_finite() || *f < 0.0)
+                    || !bg.p1.is_finite()
+                    || !bg.omega.is_finite()
+                {
+                    return Err(HmmerError::InvalidArg(
+                        "background frequencies and parameters must be finite and non-negative"
+                            .into(),
                     ));
                 }
                 bg.clone()
@@ -409,9 +429,12 @@ impl NucleotideSearcher {
         let mut search_hmm = hmm.clone();
         search_hmm.max_length = max_length;
 
-        // C nhmmer.c creates the pipeline in long-target mode; this one only
-        // carries thresholds (the per-window pipelines are long-target).
-        let mut pipeline = Pipeline::from_options(&options.pipeline, false);
+        // C nhmmer.c creates the pipeline in long-target mode; this one
+        // carries thresholds (the per-window pipelines are long-target). It
+        // must be long-target too: p7_tophits_Threshold copies each hit's
+        // reported/included flags to its single domain for long targets
+        // (p7_tophits.c:944-947, 973) instead of applying domE/incdomE.
+        let mut pipeline = Pipeline::from_options(&options.pipeline, true);
         pipeline.new_model(&profile);
         pipeline.new_model_thresholds(&hmm.cutoff)?;
         // nhmmer.c:1020-1029: F1 is the method default even under --max.
@@ -420,7 +443,7 @@ impl NucleotideSearcher {
         let pool = if options.threads > 0 {
             Some(Arc::new(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(options.threads)
+                    .num_threads(crate::search::cap_pool_threads(options.threads))
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
                     .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
@@ -609,6 +632,13 @@ impl NucleotideSearcher {
             ));
         }
         let db = db.inner();
+        // C nhmmer needs both strands' indexes and crashes on a --fwd_only
+        // database; refuse it instead of returning no hits.
+        if fm_forward_only(db) {
+            return Err(HmmerError::Unsupported(
+                "FM-index database was built with makehmmerdb --fwd_only; nhmmer needs both strands indexed".into(),
+            ));
+        }
         let f1 = self.options.fm_f1;
         let cfg = self.long_target_config(f1);
         let max_length = self.hmm.max_length;
@@ -624,94 +654,44 @@ impl NucleotideSearcher {
             seeds,
         );
         let target_lengths = fm_target_lengths(&db.fm_sequence_meta);
-        let outcomes = if let Some(prepared) = prepared.as_ref().filter(|fm| fm.samples_consensus())
-        {
+        let outcomes = match prepared.as_ref() {
             // C uses one RNG for FM seeds and domain tracing. Process the
             // ambiguous block stream in order so sampling in a block can
             // affect the following block, regardless of worker scheduling.
-            vec![self.search_sampled_fm(db, prepared, &cfg, wanted, &target_lengths)]
-        } else {
-            let model = self.model();
-            let score_segment =
-                |seq_idx: usize,
-                 windows: [Option<&[NhmmerCandidateWindow]>; 2],
-                 records: [Option<&NhmmerFmIndexRecord>; 2]| {
-                    crate::util::simd_env::init();
-                    let sq = &db.sequences[seq_idx];
-                    let mut out = TargetOutcome::default();
+            Some(prepared) if prepared.samples_consensus() => {
+                vec![self.search_sampled_fm(db, prepared, &cfg, wanted, &target_lengths)]
+            }
+            Some(prepared) => {
+                let model = self.model();
+                let blocks = self.install(|| prepared.precompute_windows(wanted, !self.serial));
+                // Each block's windows are extended and merged as one list,
+                // as C does, then searched run by run in C's order.
+                let runs: Vec<FmWindowRun<'_>> = blocks
+                    .iter()
+                    .flat_map(|block| {
+                        fm_block_window_runs(block, &model, &cfg, &db.fm_sequence_meta)
+                    })
+                    .collect();
+                self.map_ordered(&runs, |_, run| {
+                    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
                     let counters = LongTargetCounters::default();
-                    for (strand, windows) in windows.into_iter().enumerate() {
-                        let Some(windows) = windows else {
-                            continue;
-                        };
-                        let is_rc = strand == 1;
-                        let fm_context = records[strand].map(|record| NhmmerSearchFmContext {
-                            record,
-                            seq_meta: &db.fm_sequence_meta,
-                            ambiguities: &db.fm_ambiguities,
-                            seq_idx,
-                        });
-                        let mut hits = search_sequence(
-                            sq,
-                            &model,
-                            &cfg,
-                            is_rc,
-                            &counters,
-                            Some(windows),
-                            fm_context,
-                            None,
-                        )
-                        .map_err(HmmerError::General)?;
-                        if is_rc {
-                            complement_hits_to_forward(&mut hits, sq.n, 0);
-                        }
-                        out.hits.extend(hits);
-                    }
-                    rebase_fm_segment_hits(&mut out.hits, seq_idx, db, &target_lengths);
+                    let mut out = TargetOutcome {
+                        hits: self.search_fm_run(db, &model, &cfg, &counters, run, None)?,
+                        ..TargetOutcome::default()
+                    };
+                    rebase_fm_segment_hits(&mut out.hits, run.seq_idx, db, &target_lengths);
                     out.take_counts(&counters);
                     Ok(out)
-                };
-            if let Some(prepared) = prepared {
-                let candidates = self.install(|| prepared.precompute_windows(wanted, !self.serial));
-                self.map_ordered(&candidates, |_, segment| {
-                    score_segment(
-                        segment.index,
-                        segment.windows.each_ref().map(Option::as_deref),
-                        segment.records,
-                    )
                 })
-            } else {
-                let mut records_by_sequence = vec![[None; 2]; db.sequences.len()];
-                for record in &db.fm_index_records {
-                    let strand = record.kind as usize;
-                    if strand >= wanted.len() || !wanted[strand] {
-                        continue;
-                    }
-                    let end = (record.seq_offset + record.seq_count).min(records_by_sequence.len());
-                    if let Some(records) = records_by_sequence.get_mut(record.seq_offset..end) {
-                        for records in records {
-                            records[strand].get_or_insert(record);
-                        }
-                    }
-                }
-                self.map_ordered(&records_by_sequence, |seq_idx, records| {
-                    let windows = std::array::from_fn(|strand| {
-                        if !wanted[strand] {
-                            return None;
-                        }
-                        fm_seed_candidate_windows_with_config(
-                            db,
-                            seq_idx,
-                            &self.hmm,
-                            &self.background,
-                            max_length,
-                            f1,
-                            strand == 1,
-                            seeds,
-                        )
-                    });
-                    score_segment(seq_idx, windows.each_ref().map(Option::as_deref), *records)
-                })
+            }
+            // Every database read from makehmmerdb bytes carries the text
+            // the C-faithful seeding needs; without records there is nothing
+            // to search.
+            None if db.fm_index_records.is_empty() => Vec::new(),
+            None => {
+                return Err(HmmerError::Format(
+                    "FM-index database records lack the sequence text needed for seeding".into(),
+                ))
             }
         };
         let mut hits = Vec::new();
@@ -740,6 +720,44 @@ impl NucleotideSearcher {
         Ok(self.finish_results(hits, stats, size_strands, f1))
     }
 
+    /// C: the per-window loop of p7_Pipeline_LongTarget for one run of an
+    /// FM block's windows; hits come back in forward-strand coordinates of
+    /// the run's segment.
+    fn search_fm_run(
+        &self,
+        db: &NhmmerTargetDb,
+        model: &LongTargetModel<'_>,
+        cfg: &LongTargetConfig,
+        counters: &LongTargetCounters,
+        run: &FmWindowRun<'_>,
+        rng: Option<&mut crate::util::random::MersenneTwister>,
+    ) -> HmmerResult<Vec<Hit>> {
+        let Some(sq) = db.sequences.get(run.seq_idx) else {
+            return Ok(Vec::new());
+        };
+        let context = NhmmerSearchFmContext {
+            record: run.record,
+            seq_meta: &db.fm_sequence_meta,
+            ambiguities: &db.fm_ambiguities,
+            seq_idx: run.seq_idx,
+        };
+        let mut hits = search_fm_window_run(
+            sq,
+            model,
+            cfg,
+            run.is_complement,
+            counters,
+            &run.windows,
+            context,
+            rng,
+        )
+        .map_err(HmmerError::General)?;
+        if run.is_complement {
+            complement_hits_to_forward(&mut hits, sq.n, 0);
+        }
+        Ok(hits)
+    }
+
     fn search_sampled_fm(
         &self,
         db: &NhmmerTargetDb,
@@ -748,39 +766,18 @@ impl NucleotideSearcher {
         wanted: [bool; 2],
         target_lengths: &HashMap<u32, usize>,
     ) -> HmmerResult<TargetOutcome> {
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let model = self.model();
         let counters = LongTargetCounters::default();
         let mut outcome = TargetOutcome::default();
         let mut rng = crate::util::random::MersenneTwister::new(self.options.pipeline.seed);
         for block_idx in 0..prepared.block_count() {
-            for (record, segments) in prepared.sampled_block(block_idx, wanted, &mut rng) {
-                let is_rc = record.kind == 1;
-                for (seq_idx, windows) in segments {
-                    let sq = &db.sequences[seq_idx];
-                    let context = NhmmerSearchFmContext {
-                        record,
-                        seq_meta: &db.fm_sequence_meta,
-                        ambiguities: &db.fm_ambiguities,
-                        seq_idx,
-                    };
-                    let mut hits = search_sequence(
-                        sq,
-                        &model,
-                        cfg,
-                        is_rc,
-                        &counters,
-                        Some(&windows),
-                        Some(context),
-                        Some(&mut rng),
-                    )
-                    .map_err(HmmerError::General)?;
-                    if is_rc {
-                        complement_hits_to_forward(&mut hits, sq.n, 0);
-                    }
-                    rebase_fm_segment_hits(&mut hits, seq_idx, db, target_lengths);
-                    outcome.hits.extend(hits);
-                }
+            let block = prepared.sampled_block(block_idx, wanted, &mut rng);
+            for run in fm_block_window_runs(&block, &model, cfg, &db.fm_sequence_meta) {
+                let mut hits =
+                    self.search_fm_run(db, &model, cfg, &counters, &run, Some(&mut rng))?;
+                rebase_fm_segment_hits(&mut hits, run.seq_idx, db, target_lengths);
+                outcome.hits.extend(hits);
             }
         }
         outcome.take_counts(&counters);
@@ -862,7 +859,7 @@ impl NucleotideSearcher {
         target_len: usize,
         cfg: &LongTargetConfig,
     ) -> HmmerResult<(Vec<Hit>, LongTargetCounters)> {
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let counters = LongTargetCounters::default();
         let model = self.model();
         let mut hits = Vec::new();
@@ -1380,10 +1377,15 @@ impl NucleotideSearchResults {
         out: &mut W,
         options: &ReportOptions,
     ) -> io::Result<()> {
+        // p7_alidisplay.c:1176: --acc shows the model accession when it has one.
+        let model_name = match self.query.acc.as_deref() {
+            Some(acc) if options.show_accessions && !acc.is_empty() => acc,
+            _ => self.query.name.as_str(),
+        };
         report::write_nhmmer_hits_report(
             out,
             &self.hits,
-            &self.query.name,
+            model_name,
             self.query.m,
             self.query.cs.as_deref(),
             options.textw(),

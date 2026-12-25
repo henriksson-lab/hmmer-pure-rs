@@ -204,7 +204,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
     let args_raw = args.clone();
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
     let _stall_compat = args.stall;
 
     if args.n == 0 {
@@ -308,7 +308,16 @@ pub fn run(args: Vec<String>) -> ExitCode {
 }
 
 fn run_models(args: &Args, options: &SimulateOptions) -> HmmerResult<()> {
-    let mut models = crate::subcmd::open_hmm_models(&args.hmmfile)?;
+    // hmmsim.c:300-303 (init_master_cfg) and 373-374.
+    let name = args.hmmfile.display();
+    let mut models = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| match e {
+        crate::subcmd::HmmOpenError::NotFound(_) => {
+            crate::subcmd::p7_fail(format!("Failed to open HMM file {name} for reading.\n"))
+        }
+        crate::subcmd::HmmOpenError::Format(_) => crate::subcmd::p7_fail(format!(
+            "File {name} does not appear to be in a recognized HMM format.\n"
+        )),
+    });
     let mut out: Box<dyn Write> = match &args.outfile {
         Some(path) => Box::new(BufWriter::new(File::create(path)?)),
         None => Box::new(std::io::stdout()),
@@ -322,7 +331,10 @@ fn run_models(args: &Args, options: &SimulateOptions) -> HmmerResult<()> {
     };
 
     let mut any_model = false;
-    while let Some(hmm) = models.read()? {
+    while let Some(hmm) = models.read().unwrap_or_else(|e| {
+        let _ = out.flush();
+        crate::subcmd::fail_hmm_read(&e, &args.hmmfile)
+    }) {
         any_model = true;
         // C resets the RNG for each HMM, including its calibration samples.
         // A negative seed is interpreted as its wrapping uint32_t value.

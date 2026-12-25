@@ -29,12 +29,7 @@ struct Args {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
-
-    let hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM file: {}", e);
-        std::process::exit(1);
-    });
+    let args: Args = crate::subcmd::parse_cli(&args);
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
@@ -58,6 +53,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         "# - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -"
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    // hmmstat.c prints its banner before opening the HMM file.
+    let hmms =
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile));
     writeln!(out, "#").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
     writeln!(
@@ -74,10 +72,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     for (idx, h) in hmms.enumerate() {
         let h = match h {
             Ok(h) => h,
-            Err(error) => {
-                eprintln!("Error reading HMM file: {error}");
-                return std::process::ExitCode::FAILURE;
-            }
+            Err(error) => crate::subcmd::fatal_hmm_read(&error, &args.hmmfile),
         };
         let (st, position_relative_entropy) = hmm_stats_for_cli(&h).unwrap_or_else(|e| {
             eprintln!("Error: {}", crate::subcmd::error_detail(&e));

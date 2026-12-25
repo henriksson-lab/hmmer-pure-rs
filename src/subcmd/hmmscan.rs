@@ -18,6 +18,44 @@ use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::{scan::PressedScanner, ScanOptions};
 
+/// C's option table order (hmmscan.c `options[]`), for the spoofed command
+/// line of the tabular output's "# Option settings:" line.
+const C_OPTION_ORDER: &[&str] = &[
+    "-h",
+    "-o",
+    "--tblout",
+    "--domtblout",
+    "--pfamtblout",
+    "--acc",
+    "--noali",
+    "--notextw",
+    "--textw",
+    "-E",
+    "-T",
+    "--domE",
+    "--domT",
+    "--incE",
+    "--incT",
+    "--incdomE",
+    "--incdomT",
+    "--cut_ga",
+    "--cut_nc",
+    "--cut_tc",
+    "--max",
+    "--F1",
+    "--F2",
+    "--F3",
+    "--nobias",
+    "--nonull2",
+    "-Z",
+    "--domZ",
+    "--seed",
+    "--qformat",
+    "--cpu",
+    "--stall",
+    "--mpi",
+];
+
 #[derive(Parser)]
 #[command(
     name = "hmmscan",
@@ -254,12 +292,11 @@ fn parse_positive_f64(s: &str) -> Result<f64, String> {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
-    let cmdline = args.join(" ");
-    let table_cmdline = normalize_hmmscan_table_cmdline(&cmdline);
     let raw_args =
         crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&raw_args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
+    let table_cmdline = given.spoof_cmdline("hmmscan", C_OPTION_ORDER);
 
     // hmmscan.c: decode --qformat.
     let qformat = args.qformat.as_deref().map(|f| {
@@ -284,6 +321,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     // C hmmscan requires a pressed HMM database and refuses plain ASCII HMMs.
     let database = crate::subcmd::resolve_scan_database_path(&args.hmmdb);
+    crate::subcmd::check_scan_database_cli(&args.hmmdb, &database);
     let pressed_available = pressed::pressed_db_sidecars_complete(&database).unwrap_or_else(|e| {
         eprintln!("Error opening pressed HMM database: {}", e);
         std::process::exit(1);
@@ -303,6 +341,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         ..ScanOptions::default()
     };
     let mut scanner = PressedScanner::open(&database, options).unwrap_or_else(|e| {
+        if let (Some(model), Some(cutoff)) = (
+            crate::subcmd::missing_cutoff_model(&e),
+            crate::subcmd::cutoff_name(args.cut_ga, args.cut_tc, args.cut_nc),
+        ) {
+            crate::subcmd::fail_missing_cutoff(cutoff, &model);
+        }
         match e {
             HmmerError::MissingCutoff(_) => {
                 eprintln!("Error: {}", crate::subcmd::error_detail(&e))
@@ -406,6 +450,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
 
         let results = scanner.scan(&sq).unwrap_or_else(|e| {
+            if let (Some(model), Some(cutoff)) = (
+                crate::subcmd::missing_cutoff_model(&e),
+                crate::subcmd::cutoff_name(args.cut_ga, args.cut_tc, args.cut_nc),
+            ) {
+                let _ = out.flush();
+                crate::subcmd::fail_missing_cutoff(cutoff, &model);
+            }
             eprintln!("Error: {}", crate::subcmd::error_detail(&e));
             std::process::exit(1);
         });
@@ -478,27 +529,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     writeln!(out, "[ok]").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
-}
-
-/// Strip the leading `hmmer` wrapper token so the tabular footer's
-/// "Option settings" reads `hmmscan ...` instead of `hmmer hmmscan ...`,
-/// mirroring the phmmer/jackhmmer `normalize_*_table_cmdline` helpers.
-fn normalize_hmmscan_table_cmdline(cmdline: &str) -> String {
-    let mut tokens = cmdline.split_whitespace();
-    match (tokens.next(), tokens.next()) {
-        // The single-binary dispatch records the wrapper token (`hmmer`) plus the
-        // subcommand the user typed (`hmmscan` or its `scan` alias). Strip the
-        // wrapper and normalize to the canonical `hmmscan` program name.
-        (Some(_wrapper), Some("hmmscan" | "scan")) => {
-            let rest = tokens.collect::<Vec<_>>();
-            if rest.is_empty() {
-                "hmmscan".to_string()
-            } else {
-                format!("hmmscan {}", rest.join(" "))
-            }
-        }
-        _ => cmdline.to_string(),
-    }
 }
 
 /// C: output_header (hmmscan.c), after the banner: one line per option that

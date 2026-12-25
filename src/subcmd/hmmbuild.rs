@@ -333,49 +333,16 @@ fn parse_pextend(s: &str) -> Result<f64, String> {
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let command = <Args as clap::CommandFactory>::command();
-    let args = crate::subcmd::prepare_cpu_args(&command, args);
-    let seed_was_requested = args
-        .iter()
-        .any(|arg| arg == "--seed" || arg.starts_with("--seed="));
-    let cpu_was_requested =
-        crate::subcmd::GivenOptions::new(&command, &args).is_used("--cpu", Some("2"));
-    let wid_was_requested = args
-        .iter()
-        .any(|arg| arg == "--wid" || arg.starts_with("--wid="));
-    let eid_was_requested = args
-        .iter()
-        .any(|arg| arg == "--eid" || arg.starts_with("--eid="));
-    let em_l_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EmL" || arg.starts_with("--EmL="));
-    let em_n_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EmN" || arg.starts_with("--EmN="));
-    let ev_l_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EvL" || arg.starts_with("--EvL="));
-    let ev_n_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EvN" || arg.starts_with("--EvN="));
-    let ef_l_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EfL" || arg.starts_with("--EfL="));
-    let ef_n_was_requested = args
-        .iter()
-        .any(|arg| arg == "--EfN" || arg.starts_with("--EfN="));
-    let eft_was_requested = args
-        .iter()
-        .any(|arg| arg == "--Eft" || arg.starts_with("--Eft="));
-    let popen_was_requested = args
-        .iter()
-        .any(|arg| arg == "--popen" || arg.starts_with("--popen="));
-    let pextend_was_requested = args
-        .iter()
-        .any(|arg| arg == "--pextend" || arg.starts_with("--pextend="));
-    let mx_was_requested = args
-        .iter()
-        .any(|arg| arg == "--mx" || arg.starts_with("--mx="));
-    let args = Args::parse_from(&args);
+    let raw_args = crate::subcmd::prepare_cpu_args(&command, args);
+    let given = crate::subcmd::GivenOptions::new(&command, &raw_args);
+    let wid_was_requested = given.is_used("--wid", None);
+    let eid_was_requested = given.is_used("--eid", None);
+    let popen_was_requested = given.is_used("--popen", None);
+    let pextend_was_requested = given.is_used("--pextend", None);
+    // C tests esl_opt_IsUsed(go, "--mx") (hmmbuild.c:592), so `--mx BLOSUM62`
+    // counts as not given.
+    let mx_was_requested = given.is_used("--mx", Some("BLOSUM62"));
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&raw_args);
     let _stall_compat = args.stall;
 
     // Alphabet (--amino/--dna/--rna) and construction (--fast/--hand) mutual
@@ -397,10 +364,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     }
     if args.hmmfile == std::path::Path::new("-") {
         eprintln!("Error: hmmbuild cannot write <hmmfile_out> to stdout; use a file path");
-        std::process::exit(1);
-    }
-    if !args.singlemx && (mx_was_requested || args.mxfile.is_some()) {
-        eprintln!("Error: hmmbuild --mx and --mxfile currently require --singlemx");
         std::process::exit(1);
     }
     if args.singlemx {
@@ -457,15 +420,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let bg = Bg::new(&abc);
     let nucleotide_singlemx =
         args.singlemx && matches!(abc.abc_type, AlphabetType::Dna | AlphabetType::Rna);
-    // The label hmmbuild echoes for --singlemx. C prints the --mxfile path
-    // (hmmbuild.c, "# subst score matrix (file)") when one is given, otherwise
-    // the --mx value, with DNA1 substituted for nucleotide input
-    // (hmmbuild.c:592).
-    let singlemx_matrix_label: String = match args.mxfile.as_ref() {
-        Some(path) => path.display().to_string(),
-        None if nucleotide_singlemx && !mx_was_requested => "DNA1".to_string(),
-        None => args.matrix.clone(),
-    };
     let score_matrix = if args.singlemx {
         Some(if let Some(path) = args.mxfile.as_ref() {
             seqmodel::ScoreMatrix::from_file_for_alphabet(path, &abc).unwrap_or_else(|e| {
@@ -541,241 +495,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         args.hmmfile.display()
     )
     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    if let Some(ref name) = args.name {
-        writeln!(summary, "# name (the single) HMM:            {name}")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ref path) = args.summary_out {
-        writeln!(
-            summary,
-            "# output directed to file:          {}",
-            path.display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ref path) = args.msa_out {
-        writeln!(
-            summary,
-            "# processed alignment resaved to:   {}",
-            path.display()
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.amino {
-        writeln!(summary, "# input alignment is asserted as:   protein")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.dna {
-        writeln!(summary, "# input alignment is asserted as:   DNA")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.rna {
-        writeln!(summary, "# input alignment is asserted as:   RNA")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.hand {
-        writeln!(
-            summary,
-            "# model architecture construction:  hand-specified by RF annotation"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.symfrac != 0.5 {
-        writeln!(
-            summary,
-            "# sym fraction for model structure: {}",
-            fmt_fixed3(args.symfrac as f64)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.fragthresh != 0.5 {
-        writeln!(
-            summary,
-            "# seq called frag if L <= x*alen:  {}",
-            fmt_fixed3(args.fragthresh as f64)
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.singlemx {
-        writeln!(
-            summary,
-            "# single sequence builder:          substitution matrix"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(summary, "# use score matrix for 1-seq MSAs:  on")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        writeln!(
-            summary,
-            "# substitution score matrix:        {}",
-            singlemx_matrix_label
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if popen_was_requested {
-        writeln!(
-            summary,
-            "# gap open probability:             {:.6}",
-            args.popen
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if pextend_was_requested {
-        writeln!(
-            summary,
-            "# gap extend probability:           {:.6}",
-            args.pextend
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wnone {
-        writeln!(summary, "# relative weighting scheme:        none")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wgsc {
-        writeln!(summary, "# relative weighting scheme:        G/S/C")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wblosum {
-        writeln!(summary, "# relative weighting scheme:        BLOSUM filter")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wgiven {
-        writeln!(summary, "# relative weighting scheme:        given")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.wblosum {
-        writeln!(
-            summary,
-            "# frac id cutoff for BLOSUM wgts:   {:.6}",
-            args.wid
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.enone {
-        writeln!(summary, "# effective seq number scheme:      none")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.eentexp {
-        writeln!(
-            summary,
-            "# effective seq number scheme:      entropy weighting using exponent-based scaling"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.eclust {
-        writeln!(
-            summary,
-            "# effective seq number scheme:      single linkage clusters"
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(eset) = args.eset {
-        writeln!(
-            summary,
-            "# effective seq number:             set to {:.6}",
-            eset
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.eclust {
-        writeln!(
-            summary,
-            "# frac id cutoff for --eclust:      {:.6}",
-            args.eid
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.pnone {
-        writeln!(summary, "# prior scheme:                     none")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.plaplace {
-        writeln!(summary, "# prior scheme:                     Laplace")
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(ere) = args.ere {
-        writeln!(
-            summary,
-            "# minimum rel entropy target:       {:.6} bits",
-            ere
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if args.esigma != 45.0 {
-        writeln!(
-            summary,
-            "# entropy target sigma parameter:   {:.6} bits",
-            args.esigma
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if seed_was_requested {
-        if args.seed == 0 {
-            writeln!(
-                summary,
-                "# random number seed:               one-time arbitrary"
-            )
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        } else {
-            writeln!(summary, "# random number seed set to:        {}", args.seed)
-                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-        }
-    }
-    if cpu_was_requested {
-        writeln!(summary, "# number of worker threads:         {}", args.cpu)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if em_l_was_requested {
-        writeln!(summary, "# seq length for MSV Gumbel mu fit: {}", args.em_l)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if em_n_was_requested {
-        writeln!(summary, "# seq number for MSV Gumbel mu fit: {}", args.em_n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ev_l_was_requested {
-        writeln!(summary, "# seq length for Vit Gumbel mu fit: {}", args.ev_l)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ev_n_was_requested {
-        writeln!(summary, "# seq number for Vit Gumbel mu fit: {}", args.ev_n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ef_l_was_requested {
-        writeln!(summary, "# seq length for Fwd exp tau fit:   {}", args.ef_l)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if ef_n_was_requested {
-        writeln!(summary, "# seq number for Fwd exp tau fit:   {}", args.ef_n)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if eft_was_requested {
-        writeln!(
-            summary,
-            "# tail mass for Fwd exp tau fit:    {:.6}",
-            args.eft
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(max_insert_len) = args.max_insert_len {
-        writeln!(
-            summary,
-            "# max insert length:                {}",
-            max_insert_len
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(w_beta) = args.w_beta {
-        writeln!(
-            summary,
-            "# window length tail mass:          {} bits",
-            w_beta
-        )
-        .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-    }
-    if let Some(w_length) = args.w_length {
-        writeln!(summary, "# window length :                   {}", w_length)
-            .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+    // C: output_header() (hmmbuild.c:291-356). Each line is printed only when
+    // esl_opt_IsUsed() is true for its option: given on the command line with
+    // a value whose text differs from the default's text. Options whose
+    // default is "default" (--fast, --wpb, --eent, --eentexp) never print.
+    for line in header_option_lines(&given) {
+        writeln!(summary, "{line}").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     }
     writeln!(
         summary,
@@ -1160,6 +885,222 @@ fn is_phylip_msa_format(format: &str) -> bool {
 
 fn is_phylips_msa_format(format: &str) -> bool {
     format.eq_ignore_ascii_case("phylips")
+}
+
+/// C: the option lines of output_header() (hmmbuild.c:291-356), in C's
+/// order, for the options `given` on the command line. A line appears when
+/// esl_opt_IsUsed() would be true: the option was given and its value's text
+/// differs from the default's text (so `--esigma 45` prints against the
+/// default "45.0"). Values are formatted from the given text, as C formats
+/// esl_opt_GetReal()/GetInteger()/GetString().
+fn header_option_lines(given: &crate::subcmd::GivenOptions<'_>) -> Vec<String> {
+    use hmmer_pure_rs::output::{fmt_fixed6, fmt_g};
+    let mut lines = Vec::new();
+    let real6 = |name: &str| fmt_fixed6(given.real(name));
+    let flag = |lines: &mut Vec<String>, name: &str, text: &str| {
+        if given.is_used(name, None) {
+            lines.push(text.to_string());
+        }
+    };
+    if given.is_used("-n", None) {
+        lines.push(format!(
+            "# name (the single) HMM:            {}",
+            given.string("-n")
+        ));
+    }
+    if given.is_used("-o", None) {
+        lines.push(format!(
+            "# output directed to file:          {}",
+            given.string("-o")
+        ));
+    }
+    if given.is_used("-O", None) {
+        lines.push(format!(
+            "# processed alignment resaved to:   {}",
+            given.string("-O")
+        ));
+    }
+    flag(
+        &mut lines,
+        "--amino",
+        "# input alignment is asserted as:   protein",
+    );
+    flag(
+        &mut lines,
+        "--dna",
+        "# input alignment is asserted as:   DNA",
+    );
+    flag(
+        &mut lines,
+        "--rna",
+        "# input alignment is asserted as:   RNA",
+    );
+    // --fast: default "default", never IsUsed.
+    flag(
+        &mut lines,
+        "--hand",
+        "# model architecture construction:  hand-specified by RF annotation",
+    );
+    if given.is_used("--symfrac", Some("0.5")) {
+        lines.push(format!(
+            "# sym fraction for model structure: {}",
+            fmt_fixed3(given.real("--symfrac"))
+        ));
+    }
+    if given.is_used("--fragthresh", Some("0.5")) {
+        lines.push(format!(
+            "# seq called frag if L <= x*alen:   {}",
+            fmt_fixed3(given.real("--fragthresh"))
+        ));
+    }
+    // --wpb: default "default", never IsUsed. --wgiven has no line in C.
+    flag(
+        &mut lines,
+        "--wgsc",
+        "# relative weighting scheme:        G/S/C",
+    );
+    flag(
+        &mut lines,
+        "--wblosum",
+        "# relative weighting scheme:        BLOSUM filter",
+    );
+    flag(
+        &mut lines,
+        "--wnone",
+        "# relative weighting scheme:        none",
+    );
+    if given.is_used("--wid", Some("0.62")) {
+        lines.push(format!(
+            "# frac id cutoff for BLOSUM wgts:   {}",
+            real6("--wid")
+        ));
+    }
+    // --eent and --eentexp: default "default", never IsUsed.
+    flag(
+        &mut lines,
+        "--eclust",
+        "# effective seq number scheme:      single linkage clusters",
+    );
+    flag(
+        &mut lines,
+        "--enone",
+        "# effective seq number scheme:      none",
+    );
+    if given.is_used("--eset", None) {
+        lines.push(format!(
+            "# effective seq number:             set to {}",
+            real6("--eset")
+        ));
+    }
+    if given.is_used("--ere", None) {
+        lines.push(format!(
+            "# minimum rel entropy target:       {} bits",
+            real6("--ere")
+        ));
+    }
+    if given.is_used("--esigma", Some("45.0")) {
+        lines.push(format!(
+            "# entropy target sigma parameter:   {} bits",
+            real6("--esigma")
+        ));
+    }
+    if given.is_used("--eid", Some("0.62")) {
+        lines.push(format!(
+            "# frac id cutoff for --eclust:      {}",
+            real6("--eid")
+        ));
+    }
+    flag(
+        &mut lines,
+        "--pnone",
+        "# prior scheme:                     none",
+    );
+    flag(
+        &mut lines,
+        "--plaplace",
+        "# prior scheme:                     Laplace +1",
+    );
+    for (name, default, label) in [
+        ("--EmL", "200", "# seq length for MSV Gumbel mu fit: "),
+        ("--EmN", "200", "# seq number for MSV Gumbel mu fit: "),
+        ("--EvL", "200", "# seq length for Vit Gumbel mu fit: "),
+        ("--EvN", "200", "# seq number for Vit Gumbel mu fit: "),
+        ("--EfL", "100", "# seq length for Fwd exp tau fit:   "),
+        ("--EfN", "200", "# seq number for Fwd exp tau fit:   "),
+    ] {
+        if given.is_used(name, Some(default)) {
+            lines.push(format!("{label}{}", given.integer(name)));
+        }
+    }
+    if given.is_used("--Eft", Some("0.04")) {
+        lines.push(format!(
+            "# tail mass for Fwd exp tau fit:    {}",
+            real6("--Eft")
+        ));
+    }
+    flag(
+        &mut lines,
+        "--singlemx",
+        "# use score matrix for 1-seq MSAs:  on",
+    );
+    if given.is_used("--popen", None) {
+        lines.push(format!(
+            "# gap open probability:             {}",
+            real6("--popen")
+        ));
+    }
+    if given.is_used("--pextend", None) {
+        lines.push(format!(
+            "# gap extend probability:           {}",
+            real6("--pextend")
+        ));
+    }
+    if given.is_used("--mx", Some("BLOSUM62")) {
+        lines.push(format!(
+            "# subst score matrix (built-in):    {}",
+            given.string("--mx")
+        ));
+    }
+    if given.is_used("--mxfile", None) {
+        lines.push(format!(
+            "# subst score matrix (file):        {}",
+            given.string("--mxfile")
+        ));
+    }
+    if given.is_used("--maxinsertlen", None) {
+        lines.push(format!(
+            "# max insert length:                {}",
+            given.integer("--maxinsertlen")
+        ));
+    }
+    if given.is_used("--cpu", Some("2")) {
+        lines.push(format!(
+            "# number of worker threads:         {}",
+            given.integer("--cpu")
+        ));
+    }
+    if given.is_used("--seed", Some("42")) {
+        // C: `if (seed == 0 && fprintf(..) < 0) ...; else if (fprintf(..) < 0)`:
+        // the first fprintf succeeds, so seed 0 prints both lines.
+        let seed = given.integer("--seed");
+        if seed == 0 {
+            lines.push("# random number seed:               one-time arbitrary".to_string());
+        }
+        lines.push(format!("# random number seed set to:        {seed}"));
+    }
+    if given.is_used("--w_beta", None) {
+        lines.push(format!(
+            "# window length tail mass:          {} bits",
+            fmt_g(given.real("--w_beta"))
+        ));
+    }
+    if given.is_used("--w_length", None) {
+        lines.push(format!(
+            "# window length :                   {}",
+            given.integer("--w_length")
+        ));
+    }
+    lines
 }
 
 #[cfg(test)]

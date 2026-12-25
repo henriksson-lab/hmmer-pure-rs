@@ -13,7 +13,7 @@
 //! searches of long targets use [`crate::NucleotideSearcher`].
 
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
@@ -47,8 +47,9 @@ pub struct SearchOptions {
     /// Worker threads. 0 (default) uses rayon's global pool, which has one
     /// thread per core unless `RAYON_NUM_THREADS` says otherwise; 1 scores
     /// each target on the calling thread as it is added, without buffering;
-    /// more than 1 gives the searcher its own pool of that size. The thread
-    /// count never changes results.
+    /// more than 1 gives the searcher its own pool of that size, capped at
+    /// four threads per available CPU. The thread count never changes
+    /// results.
     pub threads: usize,
     /// Targets buffered before a batch is scored in parallel (default 4096,
     /// as in the CLI). Ignored when `threads == 1`.
@@ -154,8 +155,11 @@ impl QueryInfo {
 /// Construction converts the model into scoring profiles, which is the
 /// expensive part of setup; reuse a searcher for several target sets. It
 /// keeps its own copy of the model.
-/// Construction and scoring set HMMER's floating-point mode (flush subnormal
-/// numbers to zero) on the calling and worker threads, as the CLI does.
+/// Construction and scoring run in HMMER's floating-point mode (flush
+/// subnormal numbers to zero), as the CLI does. The mode is entered with a
+/// [`crate::util::simd_env::FlushToZeroGuard`] and the previous mode restored
+/// afterwards on the calling thread and on rayon's global pool; only a
+/// searcher's own pool (`threads > 1`) keeps it set on its threads.
 pub struct Searcher {
     hmm: Hmm,
     query: QueryInfo,
@@ -169,7 +173,28 @@ pub struct Searcher {
     options: SearchOptions,
     pool: Option<rayon::ThreadPool>,
     workers: Vec<SearchWorker>,
+    /// Identifies this searcher in the results its sessions produce, so a
+    /// jackhmmer round can reject results from another model.
+    id: u64,
 }
+
+/// Oversubscription factor for [`cap_pool_threads`].
+const MAX_THREADS_PER_CPU: usize = 4;
+
+/// C: none (Rust-only); the library counterpart of the CLI's `--cpu` cap
+/// (`MIN(--cpu, CPU count)`)
+///
+/// The size of a pool the library builds for `requested` worker threads:
+/// at most [`MAX_THREADS_PER_CPU`] threads per available CPU, so an absurd
+/// request cannot exhaust the process's threads. The thread count never
+/// changes results.
+pub(crate) fn cap_pool_threads(requested: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    requested.min(cpus.saturating_mul(MAX_THREADS_PER_CPU))
+}
+
+/// Source of [`Searcher`] identities (0 is never assigned).
+static NEXT_SEARCHER_ID: AtomicU64 = AtomicU64::new(1);
 
 struct SearchWorker {
     background: Bg,
@@ -184,7 +209,7 @@ impl SearchWorker {
         hmm: &Hmm,
         batch: &[(u64, &Sequence)],
     ) -> HmmerResult<(Vec<Hit>, [u64; 4])> {
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         self.pipeline.reset_counts();
         let mut hits = TopHits::new();
         for &(index, target) in batch {
@@ -371,7 +396,7 @@ impl Searcher {
             }
             background.set_filter(hmm.m, composition);
         }
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let optimized = OProfile::convert(&profile)?;
         let mut pipeline = Pipeline::from_options(&options.pipeline, false);
         pipeline.new_model(&profile);
@@ -381,7 +406,7 @@ impl Searcher {
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(options.threads)
+                    .num_threads(crate::search::cap_pool_threads(options.threads))
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
                     .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
@@ -400,6 +425,7 @@ impl Searcher {
             options,
             pool,
             workers: Vec::new(),
+            id: NEXT_SEARCHER_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -419,6 +445,11 @@ impl Searcher {
     /// The query model (for a sequence query, the model built from it).
     pub fn hmm(&self) -> &Hmm {
         &self.hmm
+    }
+
+    /// Identity of this searcher, as recorded in its results.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn into_hmm(self) -> Hmm {
@@ -648,7 +679,7 @@ impl SearchSession<'_> {
         let index = self.record_target(target)?;
         if self.searcher.options.threads == 1 {
             let s = &mut *self.searcher;
-            crate::util::simd_env::init();
+            let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
             // Pipeline::run increments n_targets for nonempty targets; as in
             // the CLI, the running count (used for E-values during domain
             // definition) includes empty targets.
@@ -753,6 +784,9 @@ impl SearchSession<'_> {
     /// both counts.
     pub fn finish(mut self) -> HmmerResult<SearchResults> {
         self.flush()?;
+        // After the flush: a first use of rayon's global pool must not spawn
+        // its threads in this mode, since new threads inherit it.
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let mut pipeline = self.pipeline;
         pipeline.n_targets = self.targets;
         let z = match pipeline.z_setby {
@@ -783,6 +817,7 @@ impl SearchSession<'_> {
             query: self.searcher.query.clone(),
             pipeline,
             hit_status: false,
+            origin: self.searcher.id,
         })
     }
 }
@@ -867,6 +902,8 @@ pub struct SearchResults {
     pipeline: Pipeline,
     /// Mark new and dropped hits in the hit list (jackhmmer rounds).
     hit_status: bool,
+    /// Identity of the [`Searcher`] whose session produced these results.
+    origin: u64,
 }
 
 impl std::fmt::Debug for SearchResults {
@@ -910,6 +947,11 @@ impl SearchResults {
     }
 
     /// Hits, for an iterative search to flag new ones.
+    /// Identity of the searcher that produced these results.
+    pub(crate) fn origin(&self) -> u64 {
+        self.origin
+    }
+
     pub(crate) fn hits_mut(&mut self) -> &mut TopHits {
         &mut self.hits
     }

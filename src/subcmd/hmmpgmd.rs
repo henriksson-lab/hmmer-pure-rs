@@ -14,7 +14,9 @@ use clap::Parser;
 use socket2::{Domain as SocketDomain, Protocol, SockAddr, Socket, Type};
 
 use hmmer_pure_rs::alphabet::{Alphabet, AlphabetType};
-use hmmer_pure_rs::hmm::{Hmm, P7H_CA, P7H_CONS, P7H_CS, P7H_MAP, P7H_MMASK, P7H_RF};
+use hmmer_pure_rs::hmm::{
+    Hmm, CUTOFF_UNSET, P7H_CA, P7H_CONS, P7H_CS, P7H_MAP, P7H_MMASK, P7H_RF, P7_GA1, P7_NC1, P7_TC1,
+};
 use hmmer_pure_rs::hmmfile;
 use hmmer_pure_rs::logsum;
 use hmmer_pure_rs::pipeline::{BitCutoff, ModelCutoff, PipelineOptions, Threshold};
@@ -403,7 +405,7 @@ fn worker_ncpus(cpu: usize) -> usize {
 pub fn run(args: Vec<String>) -> ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
 
     if let Some(pid) = &args.pid {
         if let Err(e) = std::fs::write(pid, format!("{}\n", std::process::id())) {
@@ -844,8 +846,8 @@ fn accept_clients(
     }
 }
 
-/// C: clientside_thread (hmmer/src/hmmdmstr.c): serve one client connection,
-/// then close it. A `!shutdown` that completes stops the server.
+/// C: clientside_thread (hmmer/src/hmmdmstr.c): serve one client connection
+/// until the client closes it. A `!shutdown` that completes stops the server.
 fn clientside_thread(
     mut stream: TcpStream,
     state: &ServerState,
@@ -881,69 +883,136 @@ impl ClientError {
 /// Easel's status codes that the daemon sends to clients (easel/easel.h).
 const ESL_FAIL: u32 = 1;
 const ESL_EFORMAT: u32 = 7;
+const ESL_EINCOMPAT: u32 = 10;
 const ESL_EINVAL: u32 = 11;
 const ESL_ESYNTAX: u32 = 15;
 
-/// C: clientside_loop (hmmer/src/hmmdmstr.c): read one request and answer
-/// it. A `!` line is a server command; an `@` block is a search, run by the
-/// dispatcher. A bare sequence line is the Rust-only legacy protocol.
+/// C: clientside_thread and clientside_loop (hmmer/src/hmmdmstr.c): read
+/// requests from one connection and answer each in turn until the client
+/// closes it (`while (!eof) eof = clientside_loop(data)`). A `!` line is a
+/// server command; an `@` block is a search, run by the dispatcher. A bare
+/// sequence line is the Rust-only legacy protocol. Returns `false` when a
+/// `!shutdown` has completed.
 fn handle_client(
     state: &ServerState,
     jobs: &mpsc::Sender<DispatchJob>,
     stream: &mut TcpStream,
 ) -> std::io::Result<bool> {
     let mut reader = BufReader::new(stream.try_clone()?);
-    let request = match read_client_request_from_reader(&mut reader) {
-        Ok(request) => request,
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-            write_c_error(stream, ESL_FAIL, &e.to_string())?;
+    loop {
+        // C: clientside_loop returns 1 (end of connection) when read()
+        // returns 0 before a request.
+        if reader.fill_buf()?.is_empty() {
+            return Ok(true);
+        }
+        let request = match read_client_request_from_reader(&mut reader) {
+            Ok(request) => request,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                write_c_error(stream, ESL_FAIL, &e.to_string())?;
+                stream.flush()?;
+                discard_client_input(stream, &mut reader);
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
+        if request.trim().is_empty() || request.trim() == "QUIT" {
+            writeln!(stream, "BYE")?;
             stream.flush()?;
             return Ok(true);
         }
-        Err(e) => return Err(e),
-    };
-    if request.trim().is_empty() || request.trim() == "QUIT" {
-        writeln!(stream, "BYE")?;
+
+        if request.trim_start_matches(c_isspace).starts_with('!') {
+            match server_command_word(&request) {
+                // C: process_ServerCmd queues the shutdown; workerside_loop
+                // shuts the workers down and the master exits without
+                // answering the client.
+                "shutdown" => {
+                    dispatch(jobs, |_, worker_pool| shutdown_worker_pool(worker_pool))??;
+                    return Ok(false);
+                }
+                word => {
+                    write_c_error(stream, ESL_EINVAL, &format!("Unknown command {word}\n"))?;
+                    stream.flush()?;
+                }
+            }
+            continue;
+        }
+
+        let legacy = !request.trim_start().starts_with('@');
+        let command = if legacy {
+            legacy_command(state, &request)
+        } else {
+            parse_c_client_command(&request)
+        };
+        let command = match command {
+            Ok(command) => command,
+            Err(e) => {
+                write_c_error(stream, e.status, &e.message)?;
+                stream.flush()?;
+                continue;
+            }
+        };
+        let client = stream.try_clone()?;
+        let search = dispatch(jobs, move |state, worker_pool| {
+            // A legacy client may close its write side after its line.
+            if !legacy && client_has_hung_up(&client) {
+                eprintln!("Dropping queued search: client hung up");
+                return None;
+            }
+            Some(run_client_search(state, worker_pool, &command))
+        })?;
+        match search {
+            // The client is gone; close the connection quietly.
+            None => return Ok(true),
+            Some(Ok(reply)) if legacy => write_legacy_hits(stream, &reply)?,
+            Some(Ok(reply)) => stream.write_all(&reply)?,
+            Some(Err(e)) => write_c_error(stream, e.status, &e.message)?,
+        }
         stream.flush()?;
-        return Ok(true);
     }
+}
 
-    if request.trim_start().starts_with('!') {
-        return handle_control_client(jobs, stream, reader, request);
-    }
+/// C's `isspace()` in the "C" locale.
+fn c_isspace(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r')
+}
 
-    let legacy = !request.trim_start().starts_with('@');
-    let command = if legacy {
-        legacy_command(state, &request)
-    } else {
-        parse_c_client_command(&request)
-    };
-    let command = match command {
-        Ok(command) => command,
-        Err(e) => {
-            write_c_error(stream, e.status, &e.message)?;
-            stream.flush()?;
-            return Ok(true);
-        }
-    };
-    let client = stream.try_clone()?;
-    let search = dispatch(jobs, move |state, worker_pool| {
-        // A legacy client may close its write side after its line.
-        if !legacy && client_has_hung_up(&client) {
-            eprintln!("Dropping queued search: client hung up");
-            return None;
-        }
-        Some(run_client_search(state, worker_pool, &command))
-    })?;
-    match search {
-        // The client is gone; close the connection quietly.
-        None => return Ok(true),
-        Some(Ok(reply)) if legacy => write_legacy_hits(stream, &reply)?,
-        Some(Ok(reply)) => stream.write_all(&reply)?,
-        Some(Err(e)) => write_c_error(stream, e.status, &e.message)?,
+/// C: process_ServerCmd (hmmer/src/hmmdmstr.c): the command word of a `!`
+/// request. C skips the `!` and any blanks after it, cuts the line at its
+/// end, and takes the text up to the next blank (`strsep(&ptr, " \t")`),
+/// so `! shutdown now` is `shutdown` and `!shutdownplease` is not.
+fn server_command_word(request: &str) -> &str {
+    let rest = request.trim_start_matches(c_isspace);
+    let rest = rest.strip_prefix('!').unwrap_or(rest);
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let line = rest.split(['\n', '\r']).next().unwrap_or_default();
+    line.split([' ', '\t']).next().unwrap_or_default()
+}
+
+/// C: none (Rust-only). After refusing an oversized request, read and drop
+/// what the client is still sending, with the write side shut down, until
+/// it closes the connection (or goes quiet for a minute). Closing a socket
+/// with unread input makes the kernel reset the connection, and the client
+/// could then lose the error reply before reading it.
+fn discard_client_input(stream: &TcpStream, reader: &mut BufReader<TcpStream>) {
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    if stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .is_err()
+    {
+        return;
     }
-    stream.flush()?;
-    Ok(true)
+    let mut sink = [0u8; 64 * 1024];
+    let buffered = reader.buffer().len();
+    reader.consume(buffered);
+    loop {
+        match reader.get_mut().read(&mut sink) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// C: none (Rust-only). The legacy one-line protocol: the line is a query
@@ -1031,69 +1100,6 @@ fn client_has_hung_up(client: &TcpStream) -> bool {
             e.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
         ),
-    }
-}
-
-fn handle_control_client(
-    jobs: &mpsc::Sender<DispatchJob>,
-    stream: &mut TcpStream,
-    mut reader: BufReader<TcpStream>,
-    first_request: String,
-) -> std::io::Result<bool> {
-    let mut request = first_request;
-    loop {
-        if request.trim_start().starts_with("!shutdown") {
-            dispatch(jobs, |_, worker_pool| shutdown_worker_pool(worker_pool))??;
-            write_c_status(stream, 0, HMMD_SEARCH_STATS_SIZE as u64)?;
-            write_c_stats(stream, 0, 0, 0)?;
-            stream.flush()?;
-            return Ok(false);
-        }
-
-        // C: process_ServerCmd: "Unknown command %s\n" with the first word.
-        let word = request
-            .trim_start()
-            .trim_start_matches('!')
-            .trim_start_matches([' ', '\t'])
-            .split([' ', '\t', '\n', '\r'])
-            .next()
-            .unwrap_or_default();
-        write_c_error(stream, ESL_EINVAL, &format!("Unknown command {word}\n"))?;
-        stream.flush()?;
-
-        let previous_timeout = stream.read_timeout()?;
-        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
-        let next_request = match read_client_request_from_reader(&mut reader) {
-            Ok(next_request) => next_request,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                stream.set_read_timeout(previous_timeout)?;
-                return Ok(true);
-            }
-            Err(e) => {
-                stream.set_read_timeout(previous_timeout)?;
-                return Err(e);
-            }
-        };
-        stream.set_read_timeout(previous_timeout)?;
-
-        if next_request.trim().is_empty() {
-            return Ok(true);
-        }
-        if !next_request.trim_start().starts_with('!') {
-            write_c_error(
-                stream,
-                ESL_FAIL,
-                "Expected server command after control command",
-            )?;
-            stream.flush()?;
-            return Ok(true);
-        }
-        request = next_request;
     }
 }
 
@@ -1290,7 +1296,18 @@ fn search_seqdb_share(
             if hmm.abc_type != AlphabetType::Amino {
                 return Err("Only amino HMM queries can search a protein sequence database".into());
             }
-            Searcher::for_cli(hmm.clone(), search)
+            let mut hmm = hmm.clone();
+            // C: search_thread (hmmer/src/hmmdwrkr.c) ignores the failure of
+            // p7_pli_NewModel when the query lacks the requested cutoff,
+            // and the pipeline keeps the bit score thresholds of 0 that
+            // p7_pipeline_Create set for --cut_ga/--cut_tc/--cut_nc.
+            if let Some(slot) = model_cutoff_slot(options.bit_cutoff) {
+                if hmm.cutoff[slot] == CUTOFF_UNSET {
+                    hmm.cutoff[slot] = 0.0;
+                    hmm.cutoff[slot + 1] = 0.0;
+                }
+            }
+            Searcher::for_cli(hmm, search)
         }
     }
     .map_err(|e| crate::subcmd::error_detail(&e))?;
@@ -1374,25 +1391,46 @@ fn scan_hmmdb_share(
         return Err("A HMM cannot be used to search a hmm database".to_string());
     };
     let options = &command.options;
+    // A search that panicked while holding the lock leaves the scanner
+    // usable: each request sets its own pipeline options before scanning.
     let mut scanner = cache
         .scanner
         .lock()
-        .map_err(|_| "HMM database is unavailable".to_string())?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut query = Sequence::from_text(query_name.as_str(), seq.as_bytes(), scanner.alphabet())
         .map_err(|e| e.to_string())?;
     query.desc = query_desc.clone();
-    let mut pipeline = hmmpgmd_pipeline_options(options);
-    // Admit every hit here; C's running search space is applied below.
-    pipeline.database_size = Some(options.z.unwrap_or(f64::MIN_POSITIVE));
-    scanner
-        .set_pipeline_options_for_cli(pipeline)
-        .map_err(|e| crate::subcmd::error_detail(&e))?;
     let start = inx.min(cache.n);
     let end = inx.saturating_add(cnt).min(cache.n);
     let scanner: &mut Scanner = &mut scanner;
-    let shard = pool
-        .install(|| scanner.scan_shard(&query, start..end))
-        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    let (shard_hits, past) = match model_cutoff_slot(options.bit_cutoff) {
+        Some(slot)
+            if scanner.database().hmms().iter().any(|hmm| {
+                hmm.cutoff[slot] == CUTOFF_UNSET || hmm.cutoff[slot + 1] == CUTOFF_UNSET
+            }) =>
+        {
+            scan_with_missing_cutoffs(scanner, &query, start..end, options, slot, pool)?
+        }
+        _ => {
+            let mut pipeline = hmmpgmd_pipeline_options(options);
+            // Admit every hit here; C's running search space is applied below.
+            pipeline.database_size = Some(options.z.unwrap_or(f64::MIN_POSITIVE));
+            scanner
+                .set_pipeline_options_for_cli(pipeline)
+                .map_err(|e| crate::subcmd::error_detail(&e))?;
+            let shard = pool
+                .install(|| scanner.scan_shard(&query, start..end))
+                .map_err(|e| crate::subcmd::error_detail(&e))?;
+            let stats = shard.stats();
+            let past = [
+                stats.past_msv,
+                stats.past_bias,
+                stats.past_viterbi,
+                stats.past_forward,
+            ];
+            (shard.into_hits().hits, past)
+        }
+    };
 
     // Each model's thread, its rank in C's output order, and the number of
     // models its thread has started by then.
@@ -1407,7 +1445,7 @@ fn scan_hmmdb_share(
     let by_e = options.t.is_none() && options.bit_cutoff == BitCutoff::None;
     let hmms = scanner.database().hmms();
     let mut ranked = Vec::new();
-    for hit in &shard.hits().hits {
+    for hit in &shard_hits {
         let Some(index) = usize::try_from(hit.seqidx).ok() else {
             continue;
         };
@@ -1443,7 +1481,6 @@ fn scan_hmmdb_share(
     }
     ranked.sort_by_key(|(rank, _)| *rank);
     let hits: Vec<SearchHit> = ranked.into_iter().map(|(_, hit)| hit).collect();
-    let stats = shard.stats();
     let nmodels = (end - start) as u64;
     Ok(WorkerReply {
         stats: WireStats {
@@ -1454,15 +1491,108 @@ fn scan_hmmdb_share(
             nmodels,
             // Each thread starts the query sequence once.
             nseqs: ncpus as u64,
-            n_past_msv: stats.past_msv,
-            n_past_bias: stats.past_bias,
-            n_past_vit: stats.past_viterbi,
-            n_past_fwd: stats.past_forward,
+            n_past_msv: past[0],
+            n_past_bias: past[1],
+            n_past_vit: past[2],
+            n_past_fwd: past[3],
             nhits: hits.len() as u64,
             ..WireStats::default()
         },
         hits,
     })
+}
+
+/// The `hmm.cutoff` slot of the first score of a model-specific cutoff
+/// (`--cut_ga`, `--cut_tc`, `--cut_nc`); the second score follows it.
+fn model_cutoff_slot(cutoff: BitCutoff) -> Option<usize> {
+    match cutoff {
+        BitCutoff::None => None,
+        BitCutoff::GA => Some(P7_GA1),
+        BitCutoff::TC => Some(P7_TC1),
+        BitCutoff::NC => Some(P7_NC1),
+    }
+}
+
+/// C: scan_thread (hmmer/src/hmmdwrkr.c) with `--cut_ga`/`--cut_tc`/
+/// `--cut_nc` on a database where some model lacks that cutoff.
+///
+/// C's scan pipeline loads a model's cutoffs once the model has passed the
+/// MSV and bias filters (`p7_pli_NewModelThresholds` in `p7_Pipeline`). For
+/// a model without them that call fails; the worker ignores the failure,
+/// so the model is counted past MSV and bias and gives no hit, and the
+/// search goes on. The library's scanner refuses such a database up front,
+/// so this scans without model cutoffs, admitting every hit, and applies
+/// each model's cutoffs here as C's pipeline does: a hit is kept when its
+/// score reaches the first cutoff (it is then reported and included), and
+/// a domain is reported and included when its score reaches the second.
+fn scan_with_missing_cutoffs(
+    scanner: &mut Scanner,
+    query: &Sequence,
+    models: std::ops::Range<usize>,
+    options: &SearchOptions,
+    slot: usize,
+    pool: &rayon::ThreadPool,
+) -> Result<(Vec<Hit>, [u64; 4]), String> {
+    let mut pipeline = hmmpgmd_pipeline_options(options);
+    pipeline.model_cutoff = None;
+    pipeline.report = Threshold::Evalue(options.e_value_threshold);
+    pipeline.database_size = Some(f64::MIN_POSITIVE);
+    scanner
+        .set_pipeline_options_for_cli(pipeline)
+        .map_err(|e| crate::subcmd::error_detail(&e))?;
+    let has_cutoff = |index: usize| {
+        scanner
+            .database()
+            .hmms()
+            .get(index)
+            .is_some_and(|hmm| hmm.cutoff[slot] != CUTOFF_UNSET)
+    };
+    // Runs of consecutive models that do or do not have the cutoff.
+    let mut runs: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+    for index in models {
+        let with = has_cutoff(index);
+        match runs.last_mut() {
+            Some((run, run_with)) if *run_with == with && run.end == index => run.end += 1,
+            _ => runs.push((index..index + 1, with)),
+        }
+    }
+    let mut hits = Vec::new();
+    let mut past = [0u64; 4];
+    for (run, with) in runs {
+        let shard = pool
+            .install(|| scanner.scan_shard(query, run))
+            .map_err(|e| crate::subcmd::error_detail(&e))?;
+        let stats = shard.stats();
+        past[0] += stats.past_msv;
+        past[1] += stats.past_bias;
+        if !with {
+            continue;
+        }
+        past[2] += stats.past_viterbi;
+        past[3] += stats.past_forward;
+        let hmms = scanner.database().hmms();
+        for mut hit in shard.into_hits().hits {
+            let Some(hmm) = usize::try_from(hit.seqidx)
+                .ok()
+                .and_then(|index| hmms.get(index))
+            else {
+                continue;
+            };
+            let (t, dom_t) = (f64::from(hmm.cutoff[slot]), f64::from(hmm.cutoff[slot + 1]));
+            // C: p7_pli_TargetReportable, then TargetIncludable (incT = T).
+            if f64::from(hit.score) < t {
+                continue;
+            }
+            hit.flags |= P7_IS_REPORTED | P7_IS_INCLUDED;
+            for dom in &mut hit.dcl {
+                let passes = f64::from(dom.bitscore) >= dom_t;
+                dom.is_reported = passes;
+                dom.is_included = passes;
+            }
+            hits.push(hit);
+        }
+    }
+    Ok((hits, past))
 }
 
 /// C: none (Rust-only). The score system for a sequence query from the
@@ -2072,9 +2202,12 @@ fn append_hmm_annotation(out: &mut Vec<u8>, value: Option<&[u8]>, m: usize) {
 
 /// C: the request half of workerside_loop (hmmer/src/hmmdmstr.c): the
 /// header, then the `HMMD_SEARCH_CMD` body.
+///
+/// Like C, the master then waits for the reply however long the search
+/// takes: there is no timeout on a worker's connection during a search.
 fn send_worker_request(stream: &mut TcpStream, cmd: u32, body: &[u8]) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(300)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
     write_header(
         stream,
         HmmdHeader {
@@ -2778,86 +2911,50 @@ fn parse_c_client_command(request: &str) -> Result<SearchCommand, ClientError> {
     if rest.starts_with("//") {
         return Err(ClientError::new(ESL_EFORMAT, "Missing search sequence/hmm"));
     }
-    let options = parse_hmmpgmd_search_options(options_line).map_err(|e| {
+    let opts_line = format!("hmmpgmd {options_line}\n");
+    let (options, opts, ranges) = parse_hmmpgmd_search_options(&opts_line).map_err(|e| {
         ClientError::new(ESL_ESYNTAX, format!("Failed to parse options string: {e}"))
     })?;
-    let db_index = parse_db_index_option(options_line)
-        .map_err(|message| ClientError::new(ESL_ESYNTAX, message))?;
-    let (db_mode, cmd) = match db_index_option_value(options_line) {
-        Some(("--seqdb", _)) => (DbMode::Seq, HMMD_CMD_SEARCH),
-        Some(_) => (DbMode::Hmm, HMMD_CMD_SCAN),
-        None => {
-            return Err(ClientError::new(
-                ESL_EINVAL,
-                "No search database specified, --seqdb or --hmmdb.",
-            ))
-        }
+    // C sends this with status eslOK (the status variable it passes still
+    // holds process_searchopts' result); an error status keeps clients from
+    // reading the message as search results.
+    if opts.nargs > 0 {
+        return Err(ClientError::new(
+            ESL_FAIL,
+            "Incorrect number of command line arguments.",
+        ));
+    }
+    let (db_mode, cmd, db_index) = if let Some(n) = opts.int("--seqdb") {
+        (DbMode::Seq, HMMD_CMD_SEARCH, n)
+    } else if let Some(n) = opts.int("--hmmdb") {
+        (DbMode::Hmm, HMMD_CMD_SCAN, n)
+    } else {
+        return Err(ClientError::new(
+            ESL_EINVAL,
+            "No search database specified, --seqdb or --hmmdb.",
+        ));
     };
     let query = parse_client_query(rest, db_mode).map_err(|message| {
         let status = if message.starts_with("A HMM cannot") {
             ESL_FAIL
+        } else if message.starts_with(HMM_ALPHABET_MISMATCH) {
+            ESL_EINCOMPAT
         } else {
             ESL_EFORMAT
         };
         ClientError::new(status, message)
     })?;
-    let ranges = parse_seqdb_ranges_option(options_line).map_err(|e| {
-        ClientError::new(ESL_ESYNTAX, format!("Failed to parse options string: {e}"))
-    })?;
     Ok(SearchCommand {
         cmd,
-        dbx: db_index.unwrap_or(1) - 1,
+        // The range check (n>0) has passed.
+        dbx: usize::try_from(db_index).unwrap_or(1).saturating_sub(1),
         inx: 0,
         cnt: 0,
-        opts_line: format!("hmmpgmd {options_line}\n"),
+        opts_line,
         query,
         options,
         ranges,
     })
-}
-
-/// The value of the `--seqdb`/`--hmmdb` option in a request's options line,
-/// if one is given.
-fn db_index_option_value(options: &str) -> Option<(&'static str, &str)> {
-    let mut words = options
-        .split_whitespace()
-        .map(|word| word.strip_prefix('@').unwrap_or(word));
-    while let Some(word) = words.next() {
-        for option in ["--seqdb", "--hmmdb"] {
-            if word == option {
-                return Some((option, words.next().unwrap_or("")));
-            }
-            if let Some(value) = word
-                .strip_prefix(option)
-                .and_then(|rest| rest.strip_prefix('='))
-            {
-                return Some((option, value));
-            }
-        }
-    }
-    None
-}
-
-/// C: esl_getopts type and range check of `--seqdb`/`--hmmdb` (`eslARG_INT`,
-/// range `n>0`; hmmer/src/hmmdutils.c `searchOpts`).
-fn parse_db_index_option(options: &str) -> Result<Option<usize>, String> {
-    let Some((option, value)) = db_index_option_value(options) else {
-        return Ok(None);
-    };
-    if value.is_empty() {
-        return Err(format!(
-            "Failed to parse options string: Option {option} requires an argument"
-        ));
-    }
-    let index = value.parse::<i64>().map_err(|_| {
-        format!("Failed to parse options string: Option {option} takes integer arg; got {value}")
-    })?;
-    if index <= 0 {
-        return Err(format!(
-            "Failed to parse options string: option {option} takes integer arg in range n>0; got {value}"
-        ));
-    }
-    Ok(Some(usize::try_from(index).unwrap_or(usize::MAX)))
 }
 
 /// C: process_QueryCmd (hmmer/src/hmmdwrkr.c): a worker's `HMMD_SEARCH_CMD`
@@ -2890,10 +2987,7 @@ fn parse_worker_command_body(cmd: u32, body: &[u8]) -> Result<SearchCommand, Str
         _ => return Err(format!("unknown HMMD_SEARCH_CMD query type {query_type}")),
     };
     // The options line is C's spoofed command line, `hmmpgmd <options>`.
-    let options_line = opts_line.trim_end();
-    let options_line = options_line.strip_prefix("hmmpgmd").unwrap_or(options_line);
-    let options = parse_hmmpgmd_search_options(options_line)?;
-    let ranges = parse_seqdb_ranges_option(options_line)?;
+    let (options, _, ranges) = parse_hmmpgmd_search_options(opts_line)?;
     Ok(SearchCommand {
         cmd,
         dbx,
@@ -3251,176 +3345,690 @@ fn init_body_path(body: &[u8], offset: usize, label: &str) -> Result<String, Str
     Ok(path)
 }
 
-/// The request options that take a value (C: `searchOpts` in
-/// hmmer/src/hmmdutils.c).
-const HMMPGMD_VALUE_OPTIONS: &[&str] = &[
-    "-E",
-    "-T",
-    "-Z",
-    "--domE",
-    "--domT",
-    "--incE",
-    "--incT",
-    "--incdomE",
-    "--incdomT",
-    "--F1",
-    "--F2",
-    "--F3",
-    "--domZ",
-    "--seed",
-    "--popen",
-    "--pextend",
-    "--mx",
-    "--mxfile",
-    "--EmL",
-    "--EmN",
-    "--EvL",
-    "--EvN",
-    "--EfL",
-    "--EfN",
-    "--Eft",
-];
-
-/// C: esl_opt_ProcessSpoof with `searchOpts` (hmmer/src/hmmdutils.c), for
-/// the options this port uses. Unknown words are ignored.
-fn parse_hmmpgmd_search_options(options: &str) -> Result<SearchOptions, String> {
-    let words = options
-        .split_whitespace()
-        .map(|word| word.strip_prefix('@').unwrap_or(word))
-        .collect::<Vec<_>>();
-    let mut parsed = SearchOptions::default();
-    let mut i = 0usize;
-    while i < words.len() {
-        let word = words[i];
-        match word {
-            "--hmmdb" | "--seqdb" | "--seqdb_ranges" | "--cpu" => i += 2,
-            "--cut_ga" => {
-                parsed.bit_cutoff = BitCutoff::GA;
-                i += 1;
-            }
-            "--cut_tc" => {
-                parsed.bit_cutoff = BitCutoff::TC;
-                i += 1;
-            }
-            "--cut_nc" => {
-                parsed.bit_cutoff = BitCutoff::NC;
-                i += 1;
-            }
-            "--max" => {
-                parsed.max = true;
-                i += 1;
-            }
-            "--nobias" => {
-                parsed.nobias = true;
-                i += 1;
-            }
-            "--nonull2" => {
-                parsed.nonull2 = true;
-                i += 1;
-            }
-            _ if HMMPGMD_VALUE_OPTIONS.contains(&word) || matches!(word, "--E" | "--T") => {
-                let value = words
-                    .get(i + 1)
-                    .copied()
-                    .ok_or_else(|| format!("{word} requires a value"))?;
-                apply_hmmpgmd_option(&mut parsed, word, value)?;
-                i += 2;
-            }
-            _ => {
-                if let Some((option, value)) = hmmpgmd_split_attached_option(word) {
-                    apply_hmmpgmd_option(&mut parsed, option, value)?;
-                }
-                i += 1;
-            }
-        }
-    }
-    Ok(parsed)
+/// The kind of value a search option takes (C: `eslARG_NONE`, `eslARG_INT`,
+/// `eslARG_REAL`, and the unchecked `eslARG_STRING`/`eslARG_INFILE`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchOptKind {
+    Flag,
+    Int,
+    Real,
+    Text,
 }
 
-/// An option written with its value in one word: `--opt=value`, or `-Ex`.
-fn hmmpgmd_split_attached_option(word: &str) -> Option<(&str, &str)> {
-    if let Some((option, value)) = word.split_once('=') {
-        if HMMPGMD_VALUE_OPTIONS.contains(&option) || matches!(option, "--E" | "--T") {
-            return Some((option, value));
-        }
-        return None;
-    }
-    for option in ["-E", "-T", "-Z"] {
-        if let Some(value) = word.strip_prefix(option) {
-            if !value.is_empty() {
-                return Some((option, value));
-            }
-        }
-    }
-    None
+/// One row of C's `searchOpts` table: name, value kind, range, required
+/// options, incompatible options.
+struct SearchOptDef {
+    name: &'static str,
+    kind: SearchOptKind,
+    range: Option<&'static str>,
+    required: Option<&'static str>,
+    incompat: Option<&'static str>,
 }
 
-fn apply_hmmpgmd_option(
-    parsed: &mut SearchOptions,
-    option: &str,
-    value: &str,
-) -> Result<(), String> {
-    let real = || parse_hmmpgmd_f64_option(option, value);
-    let int = || {
-        value
-            .parse::<usize>()
-            .map_err(|_| format!("{option} requires an integer value"))
+const fn search_opt(
+    name: &'static str,
+    kind: SearchOptKind,
+    range: Option<&'static str>,
+    required: Option<&'static str>,
+    incompat: Option<&'static str>,
+) -> SearchOptDef {
+    SearchOptDef {
+        name,
+        kind,
+        range,
+        required,
+        incompat,
+    }
+}
+
+const C_REPOPTS: &str = "-E,-T,--cut_ga,--cut_nc,--cut_tc";
+const C_DOMREPOPTS: &str = "--domE,--domT,--cut_ga,--cut_nc,--cut_tc";
+const C_INCOPTS: &str = "--incE,--incT,--cut_ga,--cut_nc,--cut_tc";
+const C_INCDOMOPTS: &str = "--incdomE,--incdomT,--cut_ga,--cut_nc,--cut_tc";
+const C_THRESHOPTS: &str =
+    "-E,-T,--domE,--domT,--incE,--incT,--incdomE,--incdomT,--cut_ga,--cut_nc,--cut_tc";
+const C_STAGEOPTS: &str = "--F1,--F2,--F3";
+
+/// C: `searchOpts` (hmmer/src/hmmdutils.c), in C's order: the order decides
+/// which one-letter option a character names and which conflict is
+/// reported first. Options C accepts but the daemon never reads (`--acc`,
+/// `--noali`, `-c`, `-l`, `-m`, `-M`, `--informat`, `--watson`, `--crick`)
+/// are accepted and ignored, as in C.
+const C_SEARCH_OPTS: &[SearchOptDef] = {
+    use SearchOptKind::{Flag, Int, Real, Text};
+    &[
+        search_opt("--acc", Flag, None, None, None),
+        search_opt("--noali", Flag, None, None, None),
+        search_opt("--popen", Real, Some("0<=x<0.5"), None, None),
+        search_opt("--pextend", Real, Some("0<=x<1"), None, None),
+        search_opt("--mx", Text, None, None, Some("--mxfile")),
+        search_opt("--mxfile", Text, None, None, Some("--mx")),
+        search_opt("-E", Real, Some("x>0"), None, Some(C_REPOPTS)),
+        search_opt("-T", Real, None, None, Some(C_REPOPTS)),
+        search_opt("--domE", Real, Some("x>0"), None, Some(C_DOMREPOPTS)),
+        search_opt("--domT", Real, None, None, Some(C_DOMREPOPTS)),
+        search_opt("--incE", Real, Some("x>0"), None, Some(C_INCOPTS)),
+        search_opt("--incT", Real, None, None, Some(C_INCOPTS)),
+        search_opt("--incdomE", Real, Some("x>0"), None, Some(C_INCDOMOPTS)),
+        search_opt("--incdomT", Real, None, None, Some(C_INCDOMOPTS)),
+        search_opt("--cut_ga", Flag, None, None, Some(C_THRESHOPTS)),
+        search_opt("--cut_nc", Flag, None, None, Some(C_THRESHOPTS)),
+        search_opt("--cut_tc", Flag, None, None, Some(C_THRESHOPTS)),
+        search_opt("--max", Flag, None, None, Some(C_STAGEOPTS)),
+        search_opt("--F1", Real, None, None, Some("--max")),
+        search_opt("--F2", Real, None, None, Some("--max")),
+        search_opt("--F3", Real, None, None, Some("--max")),
+        search_opt("--nobias", Flag, None, None, Some("--max")),
+        search_opt("--EmL", Int, Some("n>0"), None, None),
+        search_opt("--EmN", Int, Some("n>0"), None, None),
+        search_opt("--EvL", Int, Some("n>0"), None, None),
+        search_opt("--EvN", Int, Some("n>0"), None, None),
+        search_opt("--EfL", Int, Some("n>0"), None, None),
+        search_opt("--EfN", Int, Some("n>0"), None, None),
+        search_opt("--Eft", Real, Some("0<x<1"), None, None),
+        search_opt("--seed", Int, Some("n>=0"), None, None),
+        search_opt("--nonull2", Flag, None, None, None),
+        search_opt("-Z", Real, Some("x>0"), None, None),
+        search_opt("--domZ", Real, Some("x>0"), None, None),
+        search_opt("--hmmdb", Int, Some("n>0"), None, Some("--seqdb")),
+        search_opt("--seqdb", Int, Some("n>0"), None, Some("--hmmdb")),
+        search_opt("--seqdb_ranges", Text, None, Some("--seqdb"), None),
+        search_opt("-c", Int, None, None, None),
+        search_opt("-l", Int, None, None, None),
+        search_opt("-m", Flag, None, None, Some("-M")),
+        search_opt("-M", Flag, None, None, Some("-m")),
+        search_opt("--informat", Text, None, None, None),
+        search_opt("--watson", Flag, None, None, None),
+        search_opt("--crick", Flag, None, None, None),
+    ]
+};
+
+/// The options of one search request, as C's `esl_getopts` leaves them.
+struct ParsedSearchOpts {
+    /// The value of each `C_SEARCH_OPTS` row set on the line (`""` for a
+    /// flag), or `None`.
+    values: Vec<Option<String>>,
+    /// `esl_opt_ArgNumber`: the words left after the options.
+    nargs: usize,
+}
+
+impl ParsedSearchOpts {
+    /// C: esl_opt_IsUsed / esl_opt_GetString for option `name`.
+    fn get(&self, name: &str) -> Option<&str> {
+        let index = C_SEARCH_OPTS.iter().position(|opt| opt.name == name)?;
+        self.values.get(index)?.as_deref()
+    }
+
+    /// C: esl_opt_GetReal (`atof`) of option `name`, if it is set.
+    fn real(&self, name: &str) -> Option<f64> {
+        self.get(name).map(|value| c_strtod(value).0)
+    }
+
+    /// C: esl_opt_GetInteger (`atoi`) of option `name`, if it is set.
+    fn int(&self, name: &str) -> Option<i32> {
+        self.get(name).map(c_atoi)
+    }
+}
+
+/// `%.24s`: at most the first 24 bytes of `text` (cut back to a character
+/// boundary).
+fn c_prefix24(text: &str) -> &str {
+    let mut end = text.len().min(24);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// C: esl_opt_ProcessSpoof (easel/esl_getopts.c): split a spoofed command
+/// line into words. A word that starts with `"` runs to the next `"`;
+/// any other runs to the next space, tab or newline.
+fn esl_spoof_words(cmdline: &str) -> Vec<&str> {
+    let bytes = cmdline.as_bytes();
+    let mut words = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let delims: &[u8] = if bytes[i] == b'"' { b"\"" } else { b" \t\n" };
+        // esl_strtok: skip leading delimiters; the word ends at the next one,
+        // which is consumed.
+        while i < bytes.len() && delims.contains(&bytes[i]) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !delims.contains(&bytes[i]) {
+            i += 1;
+        }
+        words.push(&cmdline[start..i]);
+        if i < bytes.len() {
+            i += 1;
+        }
+    }
+    words
+}
+
+/// C: esl_opt_ProcessSpoof then esl_opt_VerifyConfig with `searchOpts`
+/// (hmmer/src/hmmdutils.c `process_searchopts`): parse a spoofed command
+/// line, program name first, as Easel does. The error is Easel's
+/// `errbuf` message.
+fn c_search_getopts(cmdline: &str) -> Result<ParsedSearchOpts, String> {
+    let argv = esl_spoof_words(cmdline);
+    let mut values: Vec<Option<String>> = vec![None; C_SEARCH_OPTS.len()];
+    let mut set = |opti: usize, value: Option<&str>| -> Result<(), String> {
+        let opt = &C_SEARCH_OPTS[opti];
+        // C: set_option.
+        if values[opti].is_some() {
+            return Err(format!(
+                "Option {} has already been set on cmdline.",
+                c_prefix24(opt.name)
+            ));
+        }
+        let value = value.unwrap_or_default();
+        verify_search_opt_value(opt, value)?;
+        values[opti] = Some(value.to_string());
+        Ok(())
     };
-    match option {
-        "-E" | "--E" => parsed.e_value_threshold = real()?,
-        "-T" | "--T" => parsed.t = Some(real()?),
-        "-Z" => parsed.z = Some(real()?),
-        "--domE" => parsed.dom_e_value_threshold = real()?,
-        "--domT" => parsed.dom_t = Some(real()?),
-        "--domZ" => parsed.domz = Some(real()?),
-        "--incE" => parsed.inc_e = real()?,
-        "--incT" => parsed.inc_t = Some(real()?),
-        "--incdomE" => parsed.inc_dome = real()?,
-        "--incdomT" => parsed.inc_dom_t = Some(real()?),
-        "--F1" => parsed.f1 = real()?,
-        "--F2" => parsed.f2 = real()?,
-        "--F3" => parsed.f3 = real()?,
-        "--seed" => {
-            parsed.seed = value
-                .parse::<u32>()
-                .map_err(|_| format!("{option} requires an integer value"))?
+
+    // C: esl_getopts, process_longopt, process_stdopt.
+    let mut optind = 1;
+    while optind < argv.len() {
+        let word = argv[optind];
+        if !word.starts_with('-') || word == "-" {
+            break;
         }
-        "--popen" => parsed.popen = real()?,
-        "--pextend" => parsed.pextend = real()?,
-        "--mx" => parsed.mx = value.to_string(),
-        "--mxfile" => parsed.mxfile = Some(value.to_string()),
-        "--EmL" => parsed.em_l = int()?,
-        "--EmN" => parsed.em_n = int()?,
-        "--EvL" => parsed.ev_l = int()?,
-        "--EvN" => parsed.ev_n = int()?,
-        "--EfL" => parsed.ef_l = int()?,
-        "--EfN" => parsed.ef_n = int()?,
-        "--Eft" => parsed.eft = real()?,
-        _ => {}
+        if word == "--" {
+            optind += 1;
+            break;
+        }
+        optind += 1;
+        if word.starts_with("--") {
+            let (name, inline) = match word.find('=') {
+                Some(at) => (&word[..at], Some(&word[at + 1..])),
+                None => (word, None),
+            };
+            // C: get_optidx_abbrev.
+            let mut nabbrev = 0;
+            let mut exact = false;
+            let mut opti = 0;
+            for (i, opt) in C_SEARCH_OPTS.iter().enumerate() {
+                if opt.name.starts_with(name) {
+                    nabbrev += 1;
+                    opti = i;
+                    if opt.name.len() == name.len() {
+                        exact = true;
+                        break;
+                    }
+                }
+            }
+            if !exact && nabbrev > 1 {
+                return Err(format!(
+                    "Abbreviated option \"{}\" is ambiguous.",
+                    c_prefix24(word)
+                ));
+            }
+            if nabbrev == 0 {
+                return Err(format!("No such option \"{}\".", c_prefix24(word)));
+            }
+            let opt = &C_SEARCH_OPTS[opti];
+            let value = if opt.kind == SearchOptKind::Flag {
+                if inline.is_some() {
+                    return Err(format!(
+                        "Option {} does not take an argument.",
+                        c_prefix24(opt.name)
+                    ));
+                }
+                None
+            } else if let Some(value) = inline {
+                Some(value)
+            } else if let Some(&value) = argv.get(optind) {
+                optind += 1;
+                if opt.kind == SearchOptKind::Text && value.starts_with('-') {
+                    return Err(format!(
+                        "Arg looks like option? Use {}={} if you really mean it.",
+                        c_prefix24(opt.name),
+                        c_prefix24(value)
+                    ));
+                }
+                Some(value)
+            } else {
+                return Err(format!(
+                    "Option {} requires an argument.",
+                    c_prefix24(opt.name)
+                ));
+            };
+            set(opti, value)?;
+            continue;
+        }
+
+        // A string of one-letter options, `-abc` or `-Wvalue`.
+        let bytes = word.as_bytes();
+        let mut pos = 1;
+        while pos < bytes.len() {
+            let c = bytes[pos];
+            let Some(opti) = C_SEARCH_OPTS
+                .iter()
+                .position(|opt| opt.name.as_bytes().get(1) == Some(&c))
+            else {
+                return Err(format!("No such option \"-{}\".", char::from(c)));
+            };
+            let opt = &C_SEARCH_OPTS[opti];
+            if opt.kind == SearchOptKind::Flag {
+                set(opti, None)?;
+                pos += 1;
+                continue;
+            }
+            let value = if pos + 1 < bytes.len() {
+                // `c` matched an option name, so it is ASCII.
+                &word[pos + 1..]
+            } else if let Some(&value) = argv.get(optind) {
+                optind += 1;
+                if opt.kind == SearchOptKind::Text && value.starts_with('-') {
+                    return Err(format!(
+                        "Arg looks like option? Use {}{} if you really mean it.",
+                        c_prefix24(opt.name),
+                        c_prefix24(value)
+                    ));
+                }
+                value
+            } else {
+                return Err(format!(
+                    "Option {} requires an argument",
+                    c_prefix24(opt.name)
+                ));
+            };
+            set(opti, Some(value))?;
+            break;
+        }
+    }
+    let nargs = argv.len().saturating_sub(optind);
+
+    // C: esl_opt_VerifyConfig: required options first, then conflicts,
+    // each in table order.
+    let is_set = |name: &str| {
+        C_SEARCH_OPTS
+            .iter()
+            .position(|opt| opt.name == name)
+            .is_some_and(|i| values[i].is_some())
+    };
+    for (i, opt) in C_SEARCH_OPTS.iter().enumerate() {
+        let Some(required) = opt.required else {
+            continue;
+        };
+        if values[i].is_some() && required.split(',').any(|name| !is_set(name)) {
+            return Err(format!(
+                "Option {} requires (or has no effect without) option(s) {}",
+                c_prefix24(opt.name),
+                c_prefix24(required)
+            ));
+        }
+    }
+    for (i, opt) in C_SEARCH_OPTS.iter().enumerate() {
+        let Some(incompat) = opt.incompat else {
+            continue;
+        };
+        if values[i].is_some()
+            && incompat
+                .split(',')
+                .any(|name| name != opt.name && is_set(name))
+        {
+            return Err(format!(
+                "Option {} is incompatible with option(s) {}",
+                c_prefix24(opt.name),
+                c_prefix24(incompat)
+            ));
+        }
+    }
+    Ok(ParsedSearchOpts { values, nargs })
+}
+
+/// C: verify_type_and_range (easel/esl_getopts.c) for a value given on the
+/// command line.
+fn verify_search_opt_value(opt: &SearchOptDef, value: &str) -> Result<(), String> {
+    let name = c_prefix24(opt.name);
+    let shown = c_prefix24(value);
+    match opt.kind {
+        SearchOptKind::Flag | SearchOptKind::Text => {}
+        SearchOptKind::Int => {
+            if !c_is_integer(value) {
+                return Err(format!(
+                    "Option {name} takes integer arg; got {shown} on cmdline"
+                ));
+            }
+            if let Some(range) = opt.range {
+                if !c_value_in_range(f64::from(c_atoi(value)), range, c_atoi_f64) {
+                    return Err(format!(
+                        "option {name} takes integer arg in range {}; got {shown} on cmdline",
+                        c_prefix24(range)
+                    ));
+                }
+            }
+        }
+        SearchOptKind::Real => {
+            if !c_is_real(value) {
+                return Err(format!(
+                    "Option {name} takes real-valued arg; got {shown} on cmdline"
+                ));
+            }
+            if let Some(range) = opt.range {
+                if !c_value_in_range(c_strtod(value).0, range, |s| c_strtod(s).0) {
+                    return Err(format!(
+                        "Option {name} takes real-valued arg in range {}; got {shown} on cmdline",
+                        c_prefix24(range)
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
 
-fn parse_hmmpgmd_f64_option(option: &str, value: &str) -> Result<f64, String> {
-    value
-        .parse::<f64>()
-        .map_err(|_| format!("{option} requires a numeric value"))
+/// C: verify_integer_range / verify_real_range with parse_rangestring
+/// (easel/esl_getopts.c): whether `x` lies in a range written `n>a`,
+/// `n>=a`, `n<b`, `n<=b`, `a<n<b` or with `<=` (`x` for reals). `bound`
+/// converts a bound's text as C does (`atoi` or `atof`). A range C would
+/// call malformed admits every value.
+fn c_value_in_range(x: f64, range: &str, bound: impl Fn(&str) -> f64) -> bool {
+    let bytes = range.as_bytes();
+    let Some(at) = range.find(['n', 'x']) else {
+        return true;
+    };
+    let (mut lower, mut geq, mut upper, mut leq) = (None, false, None, false);
+    let after = |i: usize| bytes.get(i).copied();
+    if at == 0 {
+        match after(1) {
+            Some(b'>') => {
+                geq = after(2) == Some(b'=');
+                lower = Some(bound(&range[if geq { 3 } else { 2 }..]));
+            }
+            Some(b'<') => {
+                leq = after(2) == Some(b'=');
+                upper = Some(bound(&range[if leq { 3 } else { 2 }..]));
+            }
+            _ => return true,
+        }
+    } else {
+        if after(at + 1) != Some(b'<') {
+            return true;
+        }
+        leq = after(at + 2) == Some(b'=');
+        upper = Some(bound(&range[at + if leq { 3 } else { 2 }..]));
+        let mut before = at - 1;
+        if bytes[before] == b'=' {
+            geq = true;
+            if before == 0 {
+                return true;
+            }
+            before -= 1;
+        }
+        if bytes[before] != b'<' {
+            return true;
+        }
+        lower = Some(bound(range));
+    }
+    // NaN fails every bound, as in C.
+    let above = lower.is_none_or(|lower| if geq { x >= lower } else { x > lower });
+    let below = upper.is_none_or(|upper| if leq { x <= upper } else { x < upper });
+    above && below
 }
 
-fn parse_seqdb_ranges_option(options: &str) -> Result<Option<Vec<DbRange>>, String> {
-    let mut words = options.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "--seqdb_ranges" {
-            let value = words
-                .next()
-                .ok_or_else(|| "--seqdb_ranges requires coords <from>..<to>".to_string())?;
-            return parse_db_ranges(value).map(Some);
+/// C `isspace()` on a byte, in the "C" locale.
+fn c_isspace_byte(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// C: `strtol(s, &end, 10)`: the value (saturated as glibc saturates a
+/// `long`) and the number of bytes converted (0 when nothing converts).
+fn c_strtol_len(text: &str) -> (i64, usize) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && c_isspace_byte(bytes[i]) {
+        i += 1;
+    }
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let digits = i;
+    let mut value: i64 = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        let d = i64::from(bytes[i] - b'0');
+        value = if negative {
+            value.saturating_mul(10).saturating_sub(d)
+        } else {
+            value.saturating_mul(10).saturating_add(d)
+        };
+        i += 1;
+    }
+    if i == digits {
+        return (0, 0);
+    }
+    (value, i)
+}
+
+/// C: `atoi()`, `(int) strtol(s, NULL, 10)`.
+fn c_atoi(text: &str) -> i32 {
+    c_strtol_len(text).0 as i32
+}
+
+fn c_atoi_f64(text: &str) -> f64 {
+    f64::from(c_atoi(text))
+}
+
+/// C: esl_str_IsInteger (easel/easel.c): `strtol` converts something and
+/// only white space follows.
+fn c_is_integer(text: &str) -> bool {
+    let (_, used) = c_strtol_len(text);
+    used > 0 && text.as_bytes()[used..].iter().all(|&b| c_isspace_byte(b))
+}
+
+/// C: esl_str_IsReal (easel/easel.c): `strtod` converts something and only
+/// white space follows.
+fn c_is_real(text: &str) -> bool {
+    let (value, used) = c_strtod(text);
+    !(value == 0.0 && used == 0) && text.as_bytes()[used..].iter().all(|&b| c_isspace_byte(b))
+}
+
+/// C: `strtod()` in the "C" locale: the value and the number of bytes
+/// converted (0 when nothing converts). Takes decimal and hexadecimal
+/// forms, `inf`/`infinity` and `nan`/`nan(...)`, with an optional sign.
+fn c_strtod(text: &str) -> (f64, usize) {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && c_isspace_byte(bytes[i]) {
+        i += 1;
+    }
+    let sign_at = i;
+    let negative = bytes.get(i) == Some(&b'-');
+    if matches!(bytes.get(i), Some(b'-' | b'+')) {
+        i += 1;
+    }
+    let signed = |v: f64| if negative { -v } else { v };
+    let rest = &bytes[i..];
+    let starts_with_ci =
+        |word: &[u8]| rest.len() >= word.len() && rest[..word.len()].eq_ignore_ascii_case(word);
+    if starts_with_ci(b"infinity") {
+        return (signed(f64::INFINITY), i + 8);
+    }
+    if starts_with_ci(b"inf") {
+        return (signed(f64::INFINITY), i + 3);
+    }
+    if starts_with_ci(b"nan") {
+        let mut end = i + 3;
+        if bytes.get(end) == Some(&b'(') {
+            let mut j = end + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b')') {
+                end = j + 1;
+            }
         }
-        if let Some(value) = word.strip_prefix("--seqdb_ranges=") {
-            return parse_db_ranges(value).map(Some);
+        return (signed(f64::NAN), end);
+    }
+    let hex_digit = |b: u8| char::from(b).to_digit(16);
+    if rest.len() > 2
+        && rest[0] == b'0'
+        && (rest[1] | 0x20) == b'x'
+        && (hex_digit(rest[2]).is_some()
+            || (rest[2] == b'.' && rest.get(3).copied().and_then(hex_digit).is_some()))
+    {
+        let mut j = i + 2;
+        let mut mantissa = 0.0f64;
+        let mut exponent: i64 = 0;
+        while let Some(d) = bytes.get(j).copied().and_then(hex_digit) {
+            mantissa = mantissa * 16.0 + f64::from(d);
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'.') {
+            j += 1;
+            while let Some(d) = bytes.get(j).copied().and_then(hex_digit) {
+                mantissa = mantissa * 16.0 + f64::from(d);
+                exponent -= 4;
+                j += 1;
+            }
+        }
+        if matches!(bytes.get(j), Some(b'p' | b'P')) {
+            let (e, used) = c_strtol_len(&text[j + 1..]);
+            // strtol skips white space, which strtod's exponent does not allow.
+            if used > 0 && !c_isspace_byte(bytes[j + 1]) {
+                exponent = exponent.saturating_add(e);
+                j += 1 + used;
+            }
+        }
+        let exponent = exponent.clamp(-4000, 4000) as i32;
+        return (signed(mantissa * 2f64.powi(exponent)), j);
+    }
+    let mut j = i;
+    let mut ndigits = 0;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+        ndigits += 1;
+    }
+    if bytes.get(j) == Some(&b'.') {
+        j += 1;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+            ndigits += 1;
         }
     }
-    Ok(None)
+    if ndigits == 0 {
+        return (0.0, 0);
+    }
+    if matches!(bytes.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(bytes.get(k), Some(b'-' | b'+')) {
+            k += 1;
+        }
+        if bytes.get(k).is_some_and(u8::is_ascii_digit) {
+            while k < bytes.len() && bytes[k].is_ascii_digit() {
+                k += 1;
+            }
+            j = k;
+        }
+    }
+    let number = &text[sign_at..j];
+    // Rust's parser takes the same decimal forms (`1.`, `.5`, `+1e3`).
+    let value = number.parse::<f64>().unwrap_or(0.0);
+    (value, j)
+}
+
+/// C: the parts of `p7_pipeline_Create`, `p7_builder_Create` and the
+/// daemon's worker threads that read the request's options
+/// (hmmer/src/hmmdwrkr.c): the search settings of a parsed options line.
+fn search_options_from(opts: &ParsedSearchOpts) -> SearchOptions {
+    let mut parsed = SearchOptions::default();
+    let positive = |v: i32| usize::try_from(v).unwrap_or(0);
+    if let Some(v) = opts.real("-E") {
+        parsed.e_value_threshold = v;
+    }
+    parsed.t = opts.real("-T");
+    parsed.z = opts.real("-Z");
+    if let Some(v) = opts.real("--domE") {
+        parsed.dom_e_value_threshold = v;
+    }
+    parsed.dom_t = opts.real("--domT");
+    parsed.domz = opts.real("--domZ");
+    if let Some(v) = opts.real("--incE") {
+        parsed.inc_e = v;
+    }
+    parsed.inc_t = opts.real("--incT");
+    if let Some(v) = opts.real("--incdomE") {
+        parsed.inc_dome = v;
+    }
+    parsed.inc_dom_t = opts.real("--incdomT");
+    if opts.get("--cut_ga").is_some() {
+        parsed.bit_cutoff = BitCutoff::GA;
+    }
+    if opts.get("--cut_nc").is_some() {
+        parsed.bit_cutoff = BitCutoff::NC;
+    }
+    if opts.get("--cut_tc").is_some() {
+        parsed.bit_cutoff = BitCutoff::TC;
+    }
+    parsed.max = opts.get("--max").is_some();
+    if let Some(v) = opts.real("--F1") {
+        parsed.f1 = v;
+    }
+    if let Some(v) = opts.real("--F2") {
+        parsed.f2 = v;
+    }
+    if let Some(v) = opts.real("--F3") {
+        parsed.f3 = v;
+    }
+    parsed.nobias = opts.get("--nobias").is_some();
+    parsed.nonull2 = opts.get("--nonull2").is_some();
+    if let Some(v) = opts.int("--seed") {
+        // C hands the int seed to esl_randomness_CreateFast as uint32_t.
+        parsed.seed = v as u32;
+    }
+    if let Some(v) = opts.real("--popen") {
+        parsed.popen = v;
+    }
+    if let Some(v) = opts.real("--pextend") {
+        parsed.pextend = v;
+    }
+    if let Some(v) = opts.get("--mx") {
+        parsed.mx = v.to_string();
+    }
+    parsed.mxfile = opts.get("--mxfile").map(str::to_string);
+    if let Some(v) = opts.int("--EmL") {
+        parsed.em_l = positive(v);
+    }
+    if let Some(v) = opts.int("--EmN") {
+        parsed.em_n = positive(v);
+    }
+    if let Some(v) = opts.int("--EvL") {
+        parsed.ev_l = positive(v);
+    }
+    if let Some(v) = opts.int("--EvN") {
+        parsed.ev_n = positive(v);
+    }
+    if let Some(v) = opts.int("--EfL") {
+        parsed.ef_l = positive(v);
+    }
+    if let Some(v) = opts.int("--EfN") {
+        parsed.ef_n = positive(v);
+    }
+    if let Some(v) = opts.real("--Eft") {
+        parsed.eft = v;
+    }
+    parsed
+}
+
+/// C: process_searchopts (hmmer/src/hmmdutils.c) on the spoofed command
+/// line `hmmpgmd <options>`: the search settings, the parsed options, and
+/// the `--seqdb_ranges` ranges. The error is Easel's message.
+fn parse_hmmpgmd_search_options(
+    cmdline: &str,
+) -> Result<(SearchOptions, ParsedSearchOpts, Option<Vec<DbRange>>), String> {
+    let opts = c_search_getopts(cmdline)?;
+    let ranges = opts
+        .get("--seqdb_ranges")
+        .map(parse_db_ranges)
+        .transpose()?;
+    Ok((search_options_from(&opts), opts, ranges))
 }
 
 fn parse_db_ranges(value: &str) -> Result<Vec<DbRange>, String> {
@@ -3461,9 +4069,41 @@ fn parse_client_query(query: &str, db_mode: DbMode) -> Result<ClientQuery, Strin
         if db_mode == DbMode::Hmm {
             return Err("A HMM cannot be used to search a hmm database".to_string());
         }
+        // C: p7_hmmfile_Read with the amino alphabet clientside_loop made
+        // fails at the HMM's ALPH line when it names another alphabet.
+        if let Some(alph) = non_amino_hmm_alphabet(query) {
+            return Err(format!(
+                "{HMM_ALPHABET_MISMATCH}: was amino, but current HMM says {alph}"
+            ));
+        }
         return parse_hmm_query(query).map(ClientQuery::Hmm);
     }
     Err("Unknown query sequence/hmm format".to_string())
+}
+
+/// The start of C's message for an HMM query in another alphabet
+/// (p7_hmmfile.c, after hmmdmstr.c's "Error reading query hmm: ").
+const HMM_ALPHABET_MISMATCH: &str = "Error reading query hmm: Alphabet type mismatch";
+
+/// The alphabet word of an HMM query's `ALPH` line, as written, when it
+/// names an alphabet other than amino (C: esl_abc_EncodeType; `nucleic` in
+/// HMMER2 files). Only the header, before the `HMM` line, is looked at.
+fn non_amino_hmm_alphabet(query: &str) -> Option<&str> {
+    for line in query.lines().skip(1) {
+        let mut words = line.split_ascii_whitespace();
+        match words.next() {
+            Some("HMM") => return None,
+            Some("ALPH") => {
+                let alph = words.next()?;
+                let other = ["dna", "rna", "coins", "dice", "nucleic"]
+                    .iter()
+                    .any(|name| alph.eq_ignore_ascii_case(name));
+                return other.then_some(alph);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parse_fasta_query(fasta: &str) -> Result<(String, String, String), String> {
@@ -3534,23 +4174,6 @@ fn write_c_error(stream: &mut TcpStream, status: u32, message: &str) -> std::io:
     write_c_status(stream, status, message.len() as u64 + 1)?;
     stream.write_all(message.as_bytes())?;
     stream.write_all(&[0])
-}
-
-fn write_c_stats(
-    stream: &mut TcpStream,
-    nmodels: u64,
-    nseqs: u64,
-    included: u64,
-) -> std::io::Result<()> {
-    let searched = nseqs.max(nmodels);
-    for value in [0.0_f64, 0.0, 0.0, searched as f64, searched as f64] {
-        stream.write_all(&value.to_bits().to_be_bytes())?;
-    }
-    stream.write_all(&[0, 0])?;
-    for value in [nmodels, nseqs, 0, 0, 0, 0, 0, 0, included, u64::MAX] {
-        stream.write_all(&value.to_be_bytes())?;
-    }
-    Ok(())
 }
 
 /// C: p7_hit_Serialize (hmmer/src/p7_hit.c) for a hit as a daemon worker
@@ -3918,7 +4541,7 @@ fn run_worker(host: &str, wport: u16, cpu: usize) -> ExitCode {
         ncpus,
     };
     let addr = format!("{}:{}", host, wport);
-    let mut stream = TcpStream::connect(&addr).unwrap_or_else(|e| {
+    let mut stream = connect_to_master(&addr).unwrap_or_else(|e| {
         eprintln!("Cannot connect to master worker port {}: {}", addr, e);
         std::process::exit(1);
     });
@@ -3934,6 +4557,30 @@ fn run_worker(host: &str, wport: u16, cpu: usize) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if !matches!(
+            header.command,
+            HMMD_CMD_INIT | HMMD_CMD_SEARCH | HMMD_CMD_SCAN | HMMD_CMD_SHUTDOWN
+        ) {
+            // C: worker_process logs an unknown command (read_Command has
+            // already read its body) and waits for the next one.
+            eprintln!(
+                "unknown command {} ({})",
+                header.command as i32, header.length as i32
+            );
+            let discarded = std::io::copy(
+                &mut Read::take(&mut stream, u64::from(header.length)),
+                &mut std::io::sink(),
+            );
+            match discarded {
+                Ok(n) if n == u64::from(header.length) => continue,
+                // C: read_Command ends the worker when the body is cut short.
+                Ok(_) => return ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("Worker command body read failed: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         let max_len = worker_command_body_limit(header.command);
         let body =
             match read_limited_header_body(&mut stream, header, max_len, "worker command body") {
@@ -4004,10 +4651,34 @@ fn run_worker(host: &str, wport: u16, cpu: usize) -> ExitCode {
                 let _ = stream.flush();
                 return ExitCode::SUCCESS;
             }
-            _ => {
-                eprintln!("Unknown worker command {}", header.command);
-                return ExitCode::FAILURE;
+            // Unknown commands were skipped above.
+            _ => {}
+        }
+    }
+}
+
+/// C: setup_masterside_comm (hmmer/src/hmmdwrkr.c): connect to the master's
+/// worker port. While the master refuses the connection (it is not
+/// listening yet), wait and try again, forever: one second between tries,
+/// doubling after every eleven tries up to 64 seconds. Any other error is
+/// returned.
+fn connect_to_master(addr: &str) -> std::io::Result<TcpStream> {
+    let mut cnt = 0;
+    let mut sec = 1;
+    loop {
+        match TcpStream::connect(addr) {
+            Ok(stream) => return Ok(stream),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                thread::sleep(Duration::from_secs(sec));
+                cnt += 1;
+                if cnt > 10 {
+                    cnt = 0;
+                    if sec < 64 {
+                        sec *= 2;
+                    }
+                }
             }
+            Err(e) => return Err(e),
         }
     }
 }
@@ -4549,8 +5220,58 @@ mod tests {
         );
         let err = parse_c_client_command("@--seqdb x\n>q\nACDE\n//\n").unwrap_err();
         assert_eq!(
-            err.message,
-            "Failed to parse options string: Option --seqdb takes integer arg; got x"
+            (err.status, err.message.as_str()),
+            (
+                ESL_ESYNTAX,
+                "Failed to parse options string: Option --seqdb takes integer arg; got x on cmdline"
+            )
+        );
+        for (options, message) in [
+            ("--seqdb 1 --cpu 2", "No such option \"--cpu\"."),
+            (
+                "--seqdb 1 --hmmdb 1",
+                "Option --hmmdb is incompatible with option(s) --seqdb",
+            ),
+            (
+                "--hmmdb 1 --seqdb_ranges 1..2",
+                "Option --seqdb_ranges requires (or has no effect without) option(s) --seqdb",
+            ),
+            (
+                "--seqdb 1 -Z 0",
+                "Option -Z takes real-valued arg in range x>0; got 0 on cmdline",
+            ),
+            (
+                "--seqdb 1 -Z nan",
+                "Option -Z takes real-valued arg in range x>0; got nan on cmdline",
+            ),
+            ("--seqdb 1 --bogus", "No such option \"--bogus\"."),
+        ] {
+            let err = parse_c_client_command(&format!("@{options}\n>q\nACDE\n//\n")).unwrap_err();
+            assert_eq!(
+                (err.status, err.message),
+                (
+                    ESL_ESYNTAX,
+                    format!("Failed to parse options string: {message}")
+                ),
+                "options {options:?}"
+            );
+        }
+        let err = parse_c_client_command("@--seqdb 1 extra\n>q\nACDE\n//\n").unwrap_err();
+        assert_eq!(
+            (err.status, err.message.as_str()),
+            (ESL_FAIL, "Incorrect number of command line arguments.")
+        );
+        // An abbreviated option is taken as Easel takes it.
+        let command = parse_c_client_command("@--hmm 1\n>q\nACDE\n//\n").unwrap();
+        assert_eq!(command.cmd, HMMD_CMD_SCAN);
+        let dna_hmm = std::fs::read_to_string("hmmer/tutorial/MADE1.hmm").unwrap();
+        let err = parse_c_client_command(&format!("@--seqdb 1\n{dna_hmm}")).unwrap_err();
+        assert_eq!(
+            (err.status, err.message.as_str()),
+            (
+                ESL_EINCOMPAT,
+                "Error reading query hmm: Alphabet type mismatch: was amino, but current HMM says DNA"
+            )
         );
         let err = parse_c_client_command("@-E 1\n>q\nACDE\n//\n").unwrap_err();
         assert_eq!(
@@ -4568,6 +5289,134 @@ mod tests {
             err.message,
             "Specified sequence database has not been loaded into the daemon. \n"
         );
+    }
+
+    /// Each options line with what Easel's esl_opt_ProcessSpoof and
+    /// esl_opt_VerifyConfig give for C's `searchOpts` table (status and
+    /// errbuf, or the number of words left), recorded from a C program
+    /// linked with libeasel.
+    #[test]
+    fn search_options_parse_like_esl_getopts() {
+        let cases: &[(&str, &str)] = &[
+            ("--seqdb 1", "OK nargs=0"),
+            ("--hmmdb 1", "OK nargs=0"),
+            ("--seqdb 1 --hmmdb 1", "15 Option --hmmdb is incompatible with option(s) --seqdb"),
+            ("--hmmdb 1 --seqdb_ranges 1..3", "15 Option --seqdb_ranges requires (or has no effect without) option(s) --seqdb"),
+            ("--seqdb 1 --seqdb_ranges 1..3", "OK nargs=0"),
+            ("--seqdb 1 --cpu 2", "15 No such option \"--cpu\"."),
+            ("--seqdb 1 extra", "OK nargs=1"),
+            ("--seqdb 1 -- extra", "OK nargs=1"),
+            ("--seqdb 1 -", "OK nargs=1"),
+            ("--seqdb 1 -Z 0", "15 Option -Z takes real-valued arg in range x>0; got 0 on cmdline"),
+            ("--seqdb 1 -Z -1", "15 Option -Z takes real-valued arg in range x>0; got -1 on cmdline"),
+            ("--seqdb 1 -Z nan", "15 Option -Z takes real-valued arg in range x>0; got nan on cmdline"),
+            ("--seqdb 1 -Z inf", "OK nargs=0"),
+            ("--seqdb 1 -Z 0x10", "OK nargs=0"),
+            ("--seqdb 1 -Z 1e-300", "OK nargs=0"),
+            ("--seqdb 1 -Z abc", "15 Option -Z takes real-valued arg; got abc on cmdline"),
+            ("--seqdb 1 -Z 5x", "15 Option -Z takes real-valued arg; got 5x on cmdline"),
+            ("--seqdb 1 -Z", "15 Option -Z requires an argument"),
+            ("--seqdb 0", "15 option --seqdb takes integer arg in range n>0; got 0 on cmdline"),
+            ("--seqdb -1", "15 option --seqdb takes integer arg in range n>0; got -1 on cmdline"),
+            ("--seqdb abc", "15 Option --seqdb takes integer arg; got abc on cmdline"),
+            ("--seqdb 1.5", "15 Option --seqdb takes integer arg; got 1.5 on cmdline"),
+            ("--seqdb +2", "OK nargs=0"),
+            ("--seqdb=3", "OK nargs=0"),
+            ("--seq 1", "15 Abbreviated option \"--seq\" is ambiguous."),
+            ("--hmm 1", "OK nargs=0"),
+            ("--seqdb_r 1..2 --seqdb 1", "OK nargs=0"),
+            ("--cut 1", "15 Abbreviated option \"--cut\" is ambiguous."),
+            ("--cut_ga --seqdb 1", "OK nargs=0"),
+            ("--cut_ga --cut_tc --seqdb 1", "15 Option --cut_ga is incompatible with option(s) -E,-T,--domE,--domT,--in"),
+            ("--seqdb 1 -E 1 --cut_ga", "15 Option -E is incompatible with option(s) -E,-T,--cut_ga,--cut_nc,"),
+            ("--seqdb 1 -E 1 -E 2", "15 Option -E has already been set on cmdline."),
+            ("--seqdb 1 -E1", "OK nargs=0"),
+            ("--seqdb 1 -E=1", "15 Option -E takes real-valued arg; got =1 on cmdline"),
+            ("--seqdb 1 -T 5 -E 1", "15 Option -E is incompatible with option(s) -E,-T,--cut_ga,--cut_nc,"),
+            ("--seqdb 1 --domE 0", "15 Option --domE takes real-valued arg in range x>0; got 0 on cmdline"),
+            ("--seqdb 1 --popen 0.5", "15 Option --popen takes real-valued arg in range 0<=x<0.5; got 0.5 on cmdline"),
+            ("--seqdb 1 --popen 0.49", "OK nargs=0"),
+            ("--seqdb 1 --pextend 1", "15 Option --pextend takes real-valued arg in range 0<=x<1; got 1 on cmdline"),
+            ("--seqdb 1 --Eft 0", "15 Option --Eft takes real-valued arg in range 0<x<1; got 0 on cmdline"),
+            ("--seqdb 1 --Eft 0.5", "OK nargs=0"),
+            ("--seqdb 1 --EmL 0", "15 option --EmL takes integer arg in range n>0; got 0 on cmdline"),
+            ("--seqdb 1 --seed -1", "15 option --seed takes integer arg in range n>=0; got -1 on cmdline"),
+            ("--seqdb 1 --seed 0", "OK nargs=0"),
+            ("--seqdb 1 --seed 4294967296", "OK nargs=0"),
+            ("--seqdb 1 --mx --mxfile", "15 Arg looks like option? Use --mx=--mxfile if you really mean it."),
+            ("--seqdb 1 --mx PAM30 --mxfile x", "15 Option --mx is incompatible with option(s) --mxfile"),
+            ("--seqdb 1 --mx=-x", "OK nargs=0"),
+            ("--seqdb 1 --max --F1 0.5", "15 Option --max is incompatible with option(s) --F1,--F2,--F3"),
+            ("--seqdb 1 --max --nobias", "15 Option --nobias is incompatible with option(s) --max"),
+            ("--seqdb 1 --nobias --max", "15 Option --nobias is incompatible with option(s) --max"),
+            ("--seqdb 1 --E 1", "15 Abbreviated option \"--E\" is ambiguous."),
+            ("--seqdb 1 --T 1", "15 No such option \"--T\"."),
+            ("--seqdb 1 --acc --noali", "OK nargs=0"),
+            ("--seqdb 1 -mM", "15 Option -m is incompatible with option(s) -M"),
+            ("--seqdb 1 -m -c 3 -l 5", "OK nargs=0"),
+            ("--seqdb 1 -x", "15 No such option \"-x\"."),
+            ("--seqdb 1 -cfoo", "15 Option -c takes integer arg; got foo on cmdline"),
+            ("--seqdb 1 -Ec", "15 Option -E takes real-valued arg; got c on cmdline"),
+            ("--seqdb 1 --max=1", "15 Option --max does not take an argument."),
+            ("--seqdb 1 --informat -x", "15 Arg looks like option? Use --informat=-x if you really mean it."),
+            ("--seqdb 1 --watson --crick", "OK nargs=0"),
+            ("--seqdb 1 \"-E 1\"", "OK nargs=0"),
+            ("--seqdb 1 \"--cut_ga\"", "OK nargs=0"),
+            ("\"--seqdb 1\"", "15 No such option \"--seqdb 1\"."),
+            ("--seqdb\t1\t-E\t2", "OK nargs=0"),
+            ("--seqdb 1 -E 1e", "15 Option -E takes real-valued arg; got 1e on cmdline"),
+            ("--seqdb 1 -E .5", "OK nargs=0"),
+            ("--seqdb 1 -E 5.", "OK nargs=0"),
+            ("--seqdb 1 -E +.5e-1", "OK nargs=0"),
+            ("--seqdb 1 -E 0x1p-3", "OK nargs=0"),
+            ("--seqdb 1 -E 0x", "15 Option -E takes real-valued arg; got 0x on cmdline"),
+            ("--seqdb 1 -E infinity", "OK nargs=0"),
+            ("--seqdb 1 -E nan(abc)", "15 Option -E takes real-valued arg in range x>0; got nan(abc) on cmdline"),
+            ("--seqdb 1 -E -inf", "15 Option -E takes real-valued arg in range x>0; got -inf on cmdline"),
+            ("--seqdb 1 --domZ 0", "15 Option --domZ takes real-valued arg in range x>0; got 0 on cmdline"),
+            ("--seqdb 99999999999999999999", "15 option --seqdb takes integer arg in range n>0; got 99999999999999999999 on cmdline"),
+            ("--seqdb 1 --EvN 99999999999", "OK nargs=0"),
+            ("--seqdb 1 --nonull2 --nonull2", "15 Option --nonull2 has already been set on cmdline."),
+            ("--seqdb 1 --seqdb 2", "15 Option --seqdb has already been set on cmdline."),
+            ("--seqdb_ranges 1..2", "15 Option --seqdb_ranges requires (or has no effect without) option(s) --seqdb"),
+            ("-Z 1", "OK nargs=0"),
+            ("", "OK nargs=0"),
+            ("--seqdb 1 --F1 nan", "OK nargs=0"),
+            ("--seqdb 1 --incT 3 --incE 1", "15 Option --incE is incompatible with option(s) --incE,--incT,--cut_ga,-"),
+            ("--seqdb 1 --incdomT 3 --cut_nc", "15 Option --incdomT is incompatible with option(s) --incdomE,--incdomT,--cu"),
+            ("--seqdb 1 --domT 3 --domE 1", "15 Option --domE is incompatible with option(s) --domE,--domT,--cut_ga,-"),
+            ("--seqdb 1 -T nan", "OK nargs=0"),
+            ("--seqdb 1 --ab", "15 No such option \"--ab\"."),
+            ("--seqdb 1 --a", "OK nargs=0"),
+            ("--seqdb 1 --E", "15 Abbreviated option \"--E\" is ambiguous."),
+            ("--seqdb 1 --", "OK nargs=0"),
+            ("--seqdb 1 ---x", "15 No such option \"---x\"."),
+            ("--seqdb 1 -m-", "OK nargs=0"),
+        ];
+        for (line, want) in cases {
+            let got = match c_search_getopts(&format!("hmmpgmd {line}\n")) {
+                Ok(opts) => format!("OK nargs={}", opts.nargs),
+                Err(message) => format!("{ESL_ESYNTAX} {message}"),
+            };
+            assert_eq!(&got, want, "options line {line:?}");
+        }
+    }
+
+    #[test]
+    fn strtod_and_strtol_convert_like_c() {
+        assert_eq!(c_strtod("0x10"), (16.0, 4));
+        assert_eq!(c_strtod("0x1p-3"), (0.125, 6));
+        assert_eq!(c_strtod("0x"), (0.0, 1));
+        assert_eq!(c_strtod(" +.5e-1x"), (0.05, 7));
+        assert_eq!(c_strtod("5."), (5.0, 2));
+        assert_eq!(c_strtod("1e"), (1.0, 1));
+        assert_eq!(c_strtod("-Infinity"), (f64::NEG_INFINITY, 9));
+        assert!(c_strtod("nan(x1)").0.is_nan());
+        assert_eq!(c_strtod("nan(x1)").1, 7);
+        assert_eq!(c_strtod("abc"), (0.0, 0));
+        assert_eq!(c_strtol_len(" -42z"), (-42, 4));
+        assert_eq!(c_atoi("99999999999"), 1215752191);
+        assert_eq!(c_atoi("99999999999999999999"), -1);
     }
 
     #[test]

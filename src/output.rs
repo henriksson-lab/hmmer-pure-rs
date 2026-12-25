@@ -94,14 +94,16 @@ pub fn write_pad_truncated<W: io::Write + ?Sized>(
     Ok(())
 }
 
+// C prints `%.Nf` straight to the stream, so a huge value (`-Z 1e70`)
+// keeps every digit: no buffer-length cap here.
 fn fmt_fixed_width(val: f64, width: usize, precision: usize, zero_pad: bool) -> String {
-    c_buf_string(if !val.is_finite() {
+    if !val.is_finite() {
         pad_width(fmt_nonfinite(val), width)
     } else if zero_pad {
         format!("{val:0width$.precision$}")
     } else {
         format!("{val:width$.precision$}")
-    })
+    }
 }
 
 fn fmt_general(val: f64, width: Option<usize>, precision: usize) -> String {
@@ -396,6 +398,15 @@ mod tests {
         assert_eq!(
             format!("[{}]", pad_left("", 70)),
             format!("[{}]", " ".repeat(70))
+        );
+    }
+
+    #[test]
+    fn fixed_formats_keep_every_digit_of_huge_values() {
+        // printf("%.0f", 1e70)
+        assert_eq!(
+            fmt_fixed0(1e70),
+            "10000000000000000725314363815292351261583744096465219555182101554790400"
         );
     }
 

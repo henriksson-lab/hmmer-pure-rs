@@ -18,6 +18,7 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[1].to_string_lossy().into_owned();
+    restore_sigpipe(&cmd);
     // Remove the subcommand from args so clap sees the right argv
     let sub_args_os: Vec<OsString> = std::iter::once(OsString::from(format!("hmmer {}", cmd)))
         .chain(args[2..].iter().cloned())
@@ -57,6 +58,24 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// C programs die silently of SIGPIPE when their output pipe closes (as in
+/// `hmmsearch ... | head`); Rust ignores the signal at startup and turns it
+/// into write errors. Restore the default disposition for every program but
+/// the hmmpgmd server, which, like C's hmmpgmd.c, ignores SIGPIPE so that a
+/// client disconnecting does not kill it.
+fn restore_sigpipe(cmd: &str) {
+    #[cfg(unix)]
+    if !matches!(cmd, "pgmd" | "hmmpgmd") {
+        // SAFETY: called at startup before any thread is spawned; setting a
+        // signal's disposition to SIG_DFL installs no handler code.
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
 }
 
 fn os_args_to_strings(args: Vec<OsString>) -> Vec<String> {

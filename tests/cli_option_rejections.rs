@@ -944,7 +944,10 @@ fn search_commands_fail_on_missing_requested_model_cutoffs() {
         .unwrap();
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("GA cutoff not set"), "{stderr}");
+    assert!(
+        stderr.contains("GA bit thresholds unavailable on model MADE1"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1510,7 +1513,8 @@ fn hmmconvert_hmmer2_output_is_supported_and_fails_only_on_missing_input() {
         "stderr: {stderr}"
     );
     assert!(
-        stderr.contains("Error reading HMM file"),
+        stderr
+            .contains("File existence/permissions problem in trying to open HMM file missing.hmm"),
         "stderr: {stderr}"
     );
 }
@@ -1533,7 +1537,8 @@ fn truncated_hmmer2_ascii_input_reports_missing_model_body() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Missing HMMER2 model body"), "{stderr}");
+    // hmmsearch.c:588 names the file, not the parser's reason.
+    assert!(stderr.contains("bad file format in HMM file"), "{stderr}");
 }
 
 #[test]
@@ -1684,7 +1689,10 @@ fn hmmalign_empty_hmm_fails_cleanly() {
     assert!(!output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap(), "");
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("no HMMs found"));
+    assert!(
+        stderr.contains("File exists, but appears to be empty?"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("panicked"));
 }
 
@@ -1758,7 +1766,7 @@ fn hmmfetch_index_rejects_records_rejected_by_full_parser() {
 
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("Error creating SSI index"), "{stderr}");
+    assert!(stderr.contains("bad file format in HMM file"), "{stderr}");
     assert!(!hmmer_pure_rs::ssi::path_with_appended_suffix(&hmm, ".ssi").exists());
 }
 

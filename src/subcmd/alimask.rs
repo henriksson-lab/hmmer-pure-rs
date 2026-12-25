@@ -148,7 +148,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .any(|arg| arg == "--seed" || arg.starts_with("--seed="));
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
     // C uses esl_opt_IsUsed("--seed"/"--wid"), which is FALSE when the supplied
     // value equals the option default (42 / 0.62 respectively). So `--seed 42`
     // and `--wid 0.62` print no header line, matching the no-flag case.
@@ -272,6 +272,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         });
         {
             let alignment = read_one(&mut afp);
+            let ranges = coordinate_ranges.as_deref().unwrap_or(&[]);
+            // C validates every range before printing any of the map
+            // (alimask.c:360-363, 402-403).
+            check_alignment_ranges(ranges, alignment.alen, args.ali2model.is_some())
+                .unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                });
             let (model_to_ali, _) = mask::model_columns_and_weights(
                 &alignment,
                 file_abc.abc_type,
@@ -283,8 +291,11 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 eprintln!("{}", crate::subcmd::error_detail(&e));
                 std::process::exit(1);
             });
-            let ranges = coordinate_ranges.as_deref().unwrap_or(&[]);
             if args.model2ali.is_some() {
+                check_model_ranges(ranges, model_to_ali.len()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                });
                 write_model_to_alignment_map(ranges, &model_to_ali).unwrap_or_else(|e| {
                     eprintln!("{e}");
                     std::process::exit(1);
@@ -329,6 +340,16 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             }
         }
 
+        check_alignment_ranges(
+            coordinate_ranges.as_deref().unwrap_or(&[]),
+            alignment.alen,
+            args.alirange.is_some(),
+        )
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(1);
+        });
+
         let mut computed_weights = None;
         let ali_ranges = if args.modelrange.is_some() {
             let (model_to_ali, weights) = mask::model_columns_and_weights(
@@ -343,6 +364,14 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 std::process::exit(1);
             });
             computed_weights = weights;
+            check_model_ranges(
+                coordinate_ranges.as_deref().unwrap_or(&[]),
+                model_to_ali.len(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(1);
+            });
             coordinate_ranges
                 .as_ref()
                 .map(|ranges| model_ranges_to_alignment_ranges(ranges, &model_to_ali))
@@ -442,12 +471,10 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
                 if range_mask.is_some() {
                     alignment.mm = range_mask;
                 }
-                msa::write_msa(
-                    &mut out,
-                    &alignment,
-                    outformat,
-                    file_abc.abc_type == AlphabetType::Amino,
-                )
+                // C reads the alignment digitally (alimask.c:336), so Easel
+                // writes it with the alphabet (e.g. CLUSTAL's digital
+                // consensus line).
+                msa::write_msa_digital(&mut out, &alignment, outformat, &file_abc)
             }
         }
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
@@ -682,20 +709,10 @@ fn write_model_to_alignment_map(
     ranges: &[(usize, usize)],
     model_to_ali: &[usize],
 ) -> Result<(), String> {
+    check_alignment_ranges(ranges, 0, false)?;
+    check_model_ranges(ranges, model_to_ali.len())?;
     crate::subcmd::outln!("model coordinates     alignment coordinates");
     for &(start, end) in ranges {
-        if start == 0 {
-            return Err(
-                "Mask ranges can not start before position 1; start 0 is invalid".to_string(),
-            );
-        }
-        if end > model_to_ali.len() {
-            return Err(format!(
-                "Maximum mask range {} exceeds computed model length {}",
-                end,
-                model_to_ali.len()
-            ));
-        }
         crate::subcmd::outln!(
             "{:8}..{:<8} -> {:8}..{:<8}",
             start,
@@ -712,19 +729,9 @@ fn write_alignment_to_model_map(
     model_to_ali: &[usize],
     alen: usize,
 ) -> Result<(), String> {
+    check_alignment_ranges(ranges, alen, true)?;
     crate::subcmd::outln!("alignment coordinates     model coordinates");
     for &(start, end) in ranges {
-        if start == 0 {
-            return Err(
-                "Mask ranges can not start before position 1; start 0 is invalid".to_string(),
-            );
-        }
-        if end > alen {
-            return Err(format!(
-                "Maximum mask range {} exceeds alignment length {}",
-                end, alen
-            ));
-        }
         let Some(((ali_first, ali_last), (model_first, model_last))) =
             mask::alignment_range_to_model((start, end), model_to_ali)
         else {
@@ -738,6 +745,43 @@ fn write_alignment_to_model_map(
             model_first,
             model_last
         );
+    }
+    Ok(())
+}
+
+/// C: the range checks of alimask.c:360-363, made on the whole range list
+/// (its smallest start and largest end) before any output: no range may
+/// start at 0, and with `check_alen` (`--alirange`, `--ali2model`) none may
+/// end past the alignment's `alen` columns.
+fn check_alignment_ranges(
+    ranges: &[(usize, usize)],
+    alen: usize,
+    check_alen: bool,
+) -> Result<(), String> {
+    if let Some(min_start) = ranges.iter().map(|r| r.0).min() {
+        if min_start == 0 {
+            return Err(format!(
+                "Mask ranges can not start before position 1; start {min_start} is invalid"
+            ));
+        }
+    }
+    let max_end = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+    if check_alen && max_end > alen {
+        return Err(format!(
+            "Maximum mask range {max_end} exceeds alignment length {alen}"
+        ));
+    }
+    Ok(())
+}
+
+/// C: the model-length check of alimask.c:402-403 (`--modelrange`,
+/// `--model2ali`): no range may end past the computed model length.
+fn check_model_ranges(ranges: &[(usize, usize)], model_len: usize) -> Result<(), String> {
+    let max_end = ranges.iter().map(|r| r.1).max().unwrap_or(0);
+    if max_end > model_len {
+        return Err(format!(
+            "Maximum mask range {max_end} exceeds computed model length {model_len}"
+        ));
     }
     Ok(())
 }

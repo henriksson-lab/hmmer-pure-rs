@@ -26,6 +26,79 @@ use hmmer_pure_rs::{
 
 const TARGET_BATCH_SIZE: usize = 256;
 
+/// C's option table order (jackhmmer.c `options[]`), for the spoofed command
+/// line of the tabular output's "# Option settings:" line.
+const C_OPTION_ORDER: &[&str] = &[
+    "-h",
+    "-N",
+    "-o",
+    "-A",
+    "--tblout",
+    "--domtblout",
+    "--chkhmm",
+    "--chkali",
+    "--acc",
+    "--noali",
+    "--notextw",
+    "--textw",
+    "--popen",
+    "--pextend",
+    "--mx",
+    "--mxfile",
+    "-E",
+    "-T",
+    "--domE",
+    "--domT",
+    "--incE",
+    "--incT",
+    "--incdomE",
+    "--incdomT",
+    "--cut_ga",
+    "--cut_nc",
+    "--cut_tc",
+    "--max",
+    "--F1",
+    "--F2",
+    "--F3",
+    "--nobias",
+    "--fast",
+    "--hand",
+    "--symfrac",
+    "--fragthresh",
+    "--wpb",
+    "--wgsc",
+    "--wblosum",
+    "--wnone",
+    "--wgiven",
+    "--wid",
+    "--eent",
+    "--eentexp",
+    "--eclust",
+    "--enone",
+    "--eset",
+    "--ere",
+    "--esigma",
+    "--eid",
+    "--pnone",
+    "--plaplace",
+    "--EmL",
+    "--EmN",
+    "--EvL",
+    "--EvN",
+    "--EfL",
+    "--EfN",
+    "--Eft",
+    "--nonull2",
+    "-Z",
+    "--domZ",
+    "--seed",
+    "--qformat",
+    "--tformat",
+    "--cpu",
+    "--stall",
+    "--mpi",
+];
+
 #[derive(Parser)]
 #[command(
     name = "jackhmmer",
@@ -428,7 +501,6 @@ fn parse_pextend(s: &str) -> Result<f64, String> {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
-    let cmdline = args.join(" ");
     let wid_was_requested = args
         .iter()
         .any(|arg| arg == "--wid" || arg.starts_with("--wid="));
@@ -437,8 +509,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         .any(|arg| arg == "--eid" || arg.starts_with("--eid="));
     let raw_args =
         crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&raw_args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
+    let table_cmdline = given.spoof_cmdline("jackhmmer", C_OPTION_ORDER);
     let pipeline_opts = pipeline_options(&args);
     // Filter thresholds as the pipeline applies them, for the statistics block.
     if args.cut_ga {
@@ -670,7 +743,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         ..ReportOptions::default()
     };
 
-    let table_cmdline = normalize_jackhmmer_table_cmdline(&cmdline);
     // Read query sequences. C jackhmmer runs the full iterative search once
     // for each FASTA record and keeps the outer report/footer shared.
     let mut query_sq = Sequence::new();
@@ -840,21 +912,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     writeln!(out, "[ok]").unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
     std::process::ExitCode::SUCCESS
-}
-
-fn normalize_jackhmmer_table_cmdline(cmdline: &str) -> String {
-    let mut tokens = cmdline.split_whitespace();
-    match (tokens.next(), tokens.next()) {
-        (Some(_wrapper), Some("jackhmmer")) => {
-            let rest = tokens.collect::<Vec<_>>();
-            if rest.is_empty() {
-                "jackhmmer".to_string()
-            } else {
-                format!("jackhmmer {}", rest.join(" "))
-            }
-        }
-        _ => cmdline.to_string(),
-    }
 }
 
 /// C: output_header (jackhmmer.c), after the banner: one line per option

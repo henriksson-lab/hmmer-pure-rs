@@ -15,9 +15,13 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::alphabet::{Alphabet, AlphabetType, DSQ_SENTINEL};
+#[cfg(test)]
+use crate::alphabet::AlphabetType;
+use crate::alphabet::{Alphabet, DSQ_SENTINEL};
 use crate::bg::Bg;
-use crate::fm_index::{FmIndex, FmInterval, MmapBytes};
+#[cfg(test)]
+use crate::fm_index::FmInterval;
+use crate::fm_index::{FmIndex, MmapBytes};
 use crate::hmm::{self as p7hmm, Hmm};
 use crate::sequence::Sequence;
 
@@ -35,10 +39,13 @@ pub(crate) const NHMMER_FM_SEED_DROP_LIMIT_BITS: f32 = 0.3;
 
 pub(crate) const NHMMER_FM_SEED_CONSEC_POS_REQ: usize = 5;
 
+#[cfg(test)]
 pub(crate) const NHMMER_FM_SCORE_SEED_LIMIT: usize = 256;
 
+#[cfg(test)]
 pub(crate) const NHMMER_FM_SCORE_TRIE_NORMAL_START_LIMIT: usize = 512;
 
+#[cfg(test)]
 pub(crate) const NHMMER_FM_SCORE_TRIE_NORMAL_TEXT_LIMIT: usize = 4096;
 
 pub(crate) const NHMMER_FM_CONSENSUS_MATCH_REQ: usize = 11;
@@ -56,8 +63,10 @@ pub(crate) const MAKEHMMERDB_MAX_IN_MEMORY_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 #[cfg(test)]
 pub(crate) const NHMMER_FM_WINDOW_LIMIT_REGRESSION_SIZE: usize = 4096;
 
+#[cfg(test)]
 pub(crate) const NHMMER_FM_WINDOW_SOURCE_LIMIT: usize = 4096;
 
+#[cfg(test)]
 pub(crate) const NHMMER_FM_MIN_EXTENDED_DIAG_SCORE_BITS: f32 = 0.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +132,7 @@ pub(crate) struct NhmmerSearchFmContext<'a> {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(test)]
 pub(crate) struct NhmmerScoredCandidateWindow {
     pub(crate) window: NhmmerCandidateWindow,
     pub(crate) score_bits: f32,
@@ -920,19 +930,17 @@ pub(crate) fn build_raw_c_stream_fm_index_records(
 }
 
 type FmBlock<'a> = (&'a NhmmerFmIndexRecord, &'a NhmmerFmIndexRecord);
-type FmScoredWindows = Vec<(usize, NhmmerScoredCandidateWindow)>;
-type FmSegmentWindows = Vec<(usize, Vec<NhmmerCandidateWindow>)>;
 
-#[derive(Default)]
-struct FmScoredSegment<'a> {
-    windows: [Vec<NhmmerScoredCandidateWindow>; 2],
-    records: [Option<&'a NhmmerFmIndexRecord>; 2],
-}
-
-pub(crate) struct FmPreparedSegment<'a> {
-    pub(crate) index: usize,
-    pub(crate) windows: [Option<Vec<NhmmerCandidateWindow>>; 2],
-    pub(crate) records: [Option<&'a NhmmerFmIndexRecord>; 2],
+/// One FM block's SSV windows (C: the `msv_windowlist` p7_SSVFM_longlarget
+/// builds for one block), in C's order: FM_mergeSeeds sorts the seeds by
+/// sortkey (strand, then diagonal n - k, then k) and nothing re-sorts them
+/// after FM_extendSeed. Both strands and all segments of the block share
+/// this one list.
+pub(crate) struct FmBlockCandidates<'a> {
+    /// The block's forward (`kind` 0) and complement (`kind` 1) records.
+    pub(crate) records: [&'a NhmmerFmIndexRecord; 2],
+    /// `(strand, window)`; strand 1 is the complement.
+    pub(crate) windows: Vec<(usize, NhmmerCandidateWindow)>,
 }
 
 pub(crate) struct PreparedFmSearch<'a> {
@@ -990,11 +998,16 @@ impl<'a> PreparedFmSearch<'a> {
 
     fn search_block(
         &self,
-        block: FmBlock<'_>,
+        block: FmBlock<'a>,
         consensus: &[usize],
         strands: [bool; 2],
-    ) -> [FmScoredWindows; 2] {
-        fm_ssv_collect_block_windows(block, self.db, &self.scoring, consensus, strands)
+    ) -> FmBlockCandidates<'a> {
+        let windows =
+            fm_ssv_collect_block_windows(block, self.db, &self.scoring, consensus, strands);
+        FmBlockCandidates {
+            records: [block.0, block.1],
+            windows,
+        }
     }
 
     /// The two strands share one sampled consensus. Domain scoring for this
@@ -1004,7 +1017,7 @@ impl<'a> PreparedFmSearch<'a> {
         block_idx: usize,
         strands: [bool; 2],
         rng: &mut crate::util::random::MersenneTwister,
-    ) -> [(&'a NhmmerFmIndexRecord, FmSegmentWindows); 2] {
+    ) -> FmBlockCandidates<'a> {
         let block = self.blocks[block_idx];
         let consensus: Vec<_> = self
             .consensus
@@ -1017,73 +1030,30 @@ impl<'a> PreparedFmSearch<'a> {
                 }
             })
             .collect();
-        let [forward, reverse] = self.search_block(block, &consensus, strands);
-        let group = |hits: FmScoredWindows| -> FmSegmentWindows {
-            let mut by_segment = BTreeMap::<usize, Vec<_>>::new();
-            for (seq_idx, window) in hits {
-                by_segment.entry(seq_idx).or_default().push(window);
-            }
-            by_segment
-                .into_iter()
-                .filter_map(|(seq_idx, windows)| {
-                    fm_order_seed_windows(windows).map(|windows| (seq_idx, windows))
-                })
-                .collect()
-        };
-        let mut reverse = group(reverse);
-        // FM diagonals follow the searched strand's coordinates. The Crick
-        // sweep visits sequence segments in reverse order within each block.
-        reverse.reverse();
-        [(block.0, group(forward)), (block.1, reverse)]
+        self.search_block(block, &consensus, strands)
     }
 
+    /// Every block's SSV windows, in block order; blocks without windows
+    /// are left out.
     pub(crate) fn precompute_windows(
         &self,
         strands: [bool; 2],
         parallel: bool,
-    ) -> Vec<FmPreparedSegment<'a>> {
+    ) -> Vec<FmBlockCandidates<'a>> {
         let search_block =
-            |&block: &FmBlock<'_>| self.search_block(block, &self.consensus, strands);
-        let mut scored_by_seq = BTreeMap::<usize, FmScoredSegment<'a>>::new();
-
-        // Process a bounded batch of blocks at once. Results are sparse and
-        // collected in block order so changing worker counts preserves tie order.
+            |&block: &FmBlock<'a>| self.search_block(block, &self.consensus, strands);
+        let mut out = Vec::new();
+        // Process a bounded batch of blocks at once; results are collected in
+        // block order so worker counts do not change the order.
         for batch in self.blocks.chunks(32) {
             let hits: Vec<_> = if parallel && batch.len() > 1 {
                 batch.par_iter().map(search_block).collect()
             } else {
                 batch.iter().map(search_block).collect()
             };
-            for block_hits in hits {
-                for (strand, hits) in block_hits.into_iter().enumerate() {
-                    for (seq_idx, window) in hits {
-                        if seq_idx < self.db.sequences.len() {
-                            scored_by_seq.entry(seq_idx).or_default().windows[strand].push(window);
-                        }
-                    }
-                }
-            }
+            out.extend(hits.into_iter().filter(|block| !block.windows.is_empty()));
         }
-        // Keep the first record for each strand and segment, even when
-        // multiple record ranges cover a segment. Visit only candidates.
-        for record in &self.db.fm_index_records {
-            let strand = record.kind as usize;
-            if !strands.get(strand).copied().unwrap_or(false) {
-                continue;
-            }
-            let end = record.seq_offset + record.seq_count;
-            for (_, segment) in scored_by_seq.range_mut(record.seq_offset..end) {
-                segment.records[strand].get_or_insert(record);
-            }
-        }
-        scored_by_seq
-            .into_iter()
-            .map(|(index, segment)| FmPreparedSegment {
-                index,
-                windows: segment.windows.map(fm_order_seed_windows),
-                records: segment.records,
-            })
-            .collect()
+        out
     }
 }
 
@@ -1108,9 +1078,10 @@ pub(crate) fn fm_seed_candidate_windows(
     )
 }
 
-// The union of windows is deduped/merged in `fm_finalize_seed_windows`, and the
-// real SSV/MSV/Viterbi/Forward scoring re-runs downstream in
-// `p7_pipeline_longtarget`, which derives the final hit coordinates.
+// Legacy per-segment seeding, kept only for unit tests: searches use
+// `PreparedFmSearch` (C's FM_getSeeds/FM_extendSeed over whole blocks) and
+// never fall back to these heuristic seed sources, which C does not have.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fm_seed_candidate_windows_with_config(
     target_db: &NhmmerTargetDb,
@@ -1291,6 +1262,7 @@ pub(crate) fn fm_seed_candidate_windows_with_config(
 /// `p7_pli_ExtendAndMergeWindows(.., 0)` merge, which makes the FM residue
 /// counters match C. For the fallback seed-then-rescore path (`c_faithful ==
 /// false`) those Rust-only guards stay in place to keep the hit set correct.
+#[cfg(test)]
 pub(crate) fn fm_finalize_seed_windows(
     windows: Vec<NhmmerScoredCandidateWindow>,
     desired_len: usize,
@@ -1312,6 +1284,7 @@ pub(crate) fn fm_finalize_seed_windows(
     fm_order_seed_windows(windows)
 }
 
+#[cfg(test)]
 fn fm_order_seed_windows(
     mut windows: Vec<NhmmerScoredCandidateWindow>,
 ) -> Option<Vec<NhmmerCandidateWindow>> {
@@ -1335,6 +1308,7 @@ fn fm_order_seed_windows(
     Some(windows.into_iter().map(|w| w.window).collect())
 }
 
+#[cfg(test)]
 pub(crate) fn fm_merge_seed_windows(
     mut windows: Vec<NhmmerScoredCandidateWindow>,
     ssv_length: usize,
@@ -1379,14 +1353,17 @@ pub(crate) fn fm_merge_seed_windows(
     merged
 }
 
+#[cfg(test)]
 pub(crate) fn fm_window_model_start(window: &NhmmerCandidateWindow) -> usize {
     window.k.saturating_sub(window.length).saturating_add(1)
 }
 
+#[cfg(test)]
 pub(crate) fn fm_window_diag_key(window: &NhmmerCandidateWindow) -> isize {
     (window.n as isize - 1) - fm_window_model_start(window) as isize
 }
 
+#[cfg(test)]
 pub(crate) fn fm_rescore_seed_window(
     window: NhmmerCandidateWindow,
     seq: &Sequence,
@@ -1398,6 +1375,7 @@ pub(crate) fn fm_rescore_seed_window(
     NhmmerScoredCandidateWindow { window, score_bits }
 }
 
+#[cfg(test)]
 pub(crate) fn fm_extended_diagonal_passes_window_gate(
     seq: &Sequence,
     hmm: &Hmm,
@@ -1414,6 +1392,7 @@ pub(crate) fn fm_extended_diagonal_passes_window_gate(
     !fm_diagonal_has_complete_lod(seq, hmm, bg, window)
 }
 
+#[cfg(test)]
 pub(crate) fn fm_diagonal_has_complete_lod(
     seq: &Sequence,
     hmm: &Hmm,
@@ -1633,6 +1612,7 @@ pub(crate) fn packed_dna_quad_dsq_at_mapped(packed: &MappedPackedBytes, pos: usi
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_push_seed_window(
     windows: &mut Vec<NhmmerScoredCandidateWindow>,
     ambiguities: &[(usize, usize)],
@@ -1702,6 +1682,7 @@ pub(crate) fn fm_push_seed_window(
 /// is `diag.n`, `model_end` is `diag.k + diag.length - 1`, and `score_bits` is
 /// `diag.score`.
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_push_extended_diag_window(
     windows: &mut Vec<NhmmerScoredCandidateWindow>,
     _ambiguities: &[(usize, usize)],
@@ -1736,6 +1717,7 @@ pub(crate) fn fm_push_extended_diag_window(
 
 /// Faithful Rust counterpart of C `FM_window_from_diag()`: convert an
 /// FM-coordinate diagonal into the original sequence coordinate frame.
+#[cfg(test)]
 pub(crate) fn fm_window_from_diag(
     record: &NhmmerFmIndexRecord,
     seq_meta: &[NhmmerFmSequenceMeta],
@@ -1785,7 +1767,7 @@ pub(crate) fn fm_window_from_diag_any_segment(
     record: &NhmmerFmIndexRecord,
     seq_meta: &[NhmmerFmSequenceMeta],
     diag: &crate::simd::fm_ssv::FmDiag,
-) -> Option<(usize, NhmmerScoredCandidateWindow)> {
+) -> Option<NhmmerCandidateWindow> {
     if diag.length <= 0 || diag.n < 0 || !diag.score.is_finite() {
         return None;
     }
@@ -1813,13 +1795,7 @@ pub(crate) fn fm_window_from_diag_any_segment(
             fm_bwt_len: record.fm.bwt_len() as i64,
         }),
     };
-    Some((
-        pos.segment_id,
-        NhmmerScoredCandidateWindow {
-            window,
-            score_bits: diag.score,
-        },
-    ))
+    Some(window)
 }
 
 /// Faithful Rust counterpart of C `FM_extendSeed()`: compute the candidate
@@ -2011,19 +1987,23 @@ fn fm_consensus_codes(hmm: &Hmm, alphabet: &Alphabet) -> Vec<usize> {
     codes
 }
 
+/// C: p7_SSVFM_longlarget (hmmer/src/fm_ssv.c) for one block: FM_getSeeds
+/// (merged, in sortkey order), FM_extendSeed on every seed, then
+/// FM_window_from_diag for each extended seed reaching `sc_thresh`, in that
+/// same order. Returns `(strand, window)` pairs, strand 1 the complement.
 fn fm_ssv_collect_block_windows(
     (forward, reverse): FmBlock<'_>,
     db: &NhmmerTargetDb,
     scoring: &PreparedFmScoring,
     consensus: &[usize],
     strands: [bool; 2],
-) -> [FmScoredWindows; 2] {
+) -> Vec<(usize, NhmmerCandidateWindow)> {
     use crate::simd::fm_ssv;
-    let mut out = [Vec::new(), Vec::new()];
+    let mut out = Vec::new();
     if strands == [false, false] {
         return out;
     }
-    let diags = fm_ssv::fm_get_seeds_with_lookahead(
+    let mut diags = fm_ssv::fm_get_seeds_with_lookahead(
         &forward.fm,
         &reverse.fm,
         &scoring.alphabet,
@@ -2038,24 +2018,29 @@ fn fm_ssv_collect_block_windows(
     let records = [forward, reverse];
     let fm_n = forward.fm.bwt_len() as i64;
     let mut dsq = Vec::new();
-    for mut diag in diags {
-        if diag.length <= 0 || diag.k < 1 {
-            continue;
-        }
-        let strand = usize::from(diag.complementarity == fm_ssv::Complementarity::Complement);
-        let record = records[strand];
-        if !fm_extend_seed(
-            &mut diag,
-            record,
-            &db.fm_ambiguities,
-            &scoring.scores,
-            &scoring.config,
-            fm_n,
-            &mut dsq,
-        ) {
-            continue;
-        }
-        if diag.length <= 0
+    // C extends every seed first; a seed that cannot be extended keeps its
+    // merged score of 0 and so never reaches the window threshold.
+    let extended: Vec<bool> = diags
+        .iter_mut()
+        .map(|diag| {
+            if diag.length <= 0 || diag.k < 1 {
+                return false;
+            }
+            let strand = usize::from(diag.complementarity == fm_ssv::Complementarity::Complement);
+            fm_extend_seed(
+                diag,
+                records[strand],
+                &db.fm_ambiguities,
+                &scoring.scores,
+                &scoring.config,
+                fm_n,
+                &mut dsq,
+            )
+        })
+        .collect();
+    for (diag, extended) in diags.iter().zip(extended) {
+        if !extended
+            || diag.length <= 0
             || diag
                 .score
                 .partial_cmp(&scoring.window_threshold_nats)
@@ -2067,14 +2052,18 @@ fn fm_ssv_collect_block_windows(
         if model_end == 0 || model_end > scoring.scores.m as usize || diag.n < 0 {
             continue;
         }
-        if let Some(window) = fm_window_from_diag_any_segment(record, &db.fm_sequence_meta, &diag) {
-            out[strand].push(window);
+        let strand = usize::from(diag.complementarity == fm_ssv::Complementarity::Complement);
+        if let Some(window) =
+            fm_window_from_diag_any_segment(records[strand], &db.fm_sequence_meta, diag)
+        {
+            out.push((strand, window));
         }
     }
     out
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_ssv_augment_windows(
     fmf: &FmIndex,
     fmb: &FmIndex,
@@ -2297,12 +2286,14 @@ pub(crate) fn fm_ssv_augment_windows(
     c_faithful
 }
 
+#[cfg(test)]
 pub(crate) struct NhmmerFmSeedQuery<'a> {
     pub(crate) fm_bases: Vec<u8>,
     pub(crate) seed: &'a NhmmerConsensusSeed,
     pub(crate) score_bits: f32,
 }
 
+#[cfg(test)]
 pub(crate) fn fm_seed_queries_for_record<'a>(
     seeds: &'a [NhmmerConsensusSeed],
     record: &NhmmerFmIndexRecord,
@@ -2332,6 +2323,7 @@ pub(crate) fn fm_seed_queries_for_record<'a>(
     queries
 }
 
+#[cfg(test)]
 pub(crate) fn fm_locate_seed_queries<'a>(
     fm: &FmIndex,
     queries: &'a [NhmmerFmSeedQuery<'a>],
@@ -2363,6 +2355,7 @@ pub(crate) fn fm_locate_seed_queries<'a>(
     located
 }
 
+#[cfg(test)]
 pub(crate) fn fm_locate_seed_queries_recurse<'a>(
     fm: &FmIndex,
     queries: &'a [NhmmerFmSeedQuery<'a>],
@@ -2451,6 +2444,7 @@ pub(crate) fn fm_locate_seed_queries_recurse<'a>(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn fm_extend_seed_diagonal(
     seq: &Sequence,
     hmm: &Hmm,
@@ -2526,6 +2520,7 @@ pub(crate) fn fm_extend_seed_diagonal(
     (window_start0, window_len, model_end, best_score)
 }
 
+#[cfg(test)]
 pub(crate) fn fm_diagonal_lod_bits(
     seq: &Sequence,
     hmm: &Hmm,
@@ -2546,6 +2541,7 @@ pub(crate) fn fm_diagonal_lod_bits(
     score
 }
 
+#[cfg(test)]
 pub(crate) fn fm_seed_model_lod_bits(hmm: &Hmm, bg: &Bg, seed: &NhmmerConsensusSeed) -> f32 {
     let seed_len = seed.bases.len();
     let seed_model_start = seed.model_end.saturating_sub(seed_len).saturating_add(1);
@@ -2580,6 +2576,7 @@ pub(crate) fn fm_seed_model_lod_bits(hmm: &Hmm, bg: &Bg, seed: &NhmmerConsensusS
     score
 }
 
+#[cfg(test)]
 pub(crate) fn fm_match_lod_bits(
     seq: &Sequence,
     hmm: &Hmm,
@@ -2596,6 +2593,7 @@ pub(crate) fn fm_match_lod_bits(
     (p > 0.0 && q > 0.0).then(|| ((p as f64) / (q as f64)).log2() as f32)
 }
 
+#[cfg(test)]
 pub(crate) fn fm_seed_is_wholly_in_leading_overlap(
     record: &NhmmerFmIndexRecord,
     seed_end: usize,
@@ -2611,6 +2609,7 @@ fn fm_ambiguity_runs_from(runs: &[(usize, usize)], first: usize) -> &[(usize, us
     &runs[start..]
 }
 
+#[cfg(test)]
 pub(crate) fn fm_seed_overlaps_ambiguity(
     ambiguities: &[(usize, usize)],
     ambig_offset: usize,
@@ -2629,6 +2628,7 @@ pub(crate) fn fm_seed_overlaps_ambiguity(
         .is_some_and(|&(lower, _)| lower < seed_end)
 }
 
+#[cfg(test)]
 pub(crate) fn reverse_complement_dna_seed(seed: &[u8]) -> Vec<u8> {
     seed.iter()
         .rev()
@@ -2642,6 +2642,7 @@ pub(crate) fn reverse_complement_dna_seed(seed: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn complement_dna_base(ch: u8) -> u8 {
     match ch {
         b'A' => b'T',
@@ -2653,12 +2654,14 @@ pub(crate) fn complement_dna_base(ch: u8) -> u8 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct NhmmerConsensusSeed {
     pub(crate) bases: Vec<u8>,
     pub(crate) model_end: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(test)]
 pub(crate) struct NhmmerFmScoreState {
     pub(crate) score_bits: f32,
     pub(crate) max_score_bits: f32,
@@ -2668,6 +2671,7 @@ pub(crate) struct NhmmerFmScoreState {
     pub(crate) consec_consensus: usize,
 }
 
+#[cfg(test)]
 impl NhmmerFmScoreState {
     pub(crate) fn new() -> Self {
         Self {
@@ -2749,6 +2753,7 @@ impl NhmmerFmScoreState {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn nhmmer_seed_strings_with_config(
     hmm: &Hmm,
     bg: &Bg,
@@ -2771,6 +2776,7 @@ pub(crate) fn nhmmer_seed_strings_with_config(
     seeds
 }
 
+#[cfg(test)]
 pub(crate) fn nhmmer_push_consensus_seeds(
     consensus: &[u8],
     seed_len: usize,
@@ -2803,6 +2809,7 @@ pub(crate) fn nhmmer_push_consensus_seeds(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_locate_model_consensus_seeds(
     fm: &FmIndex,
     hmm: &Hmm,
@@ -2873,6 +2880,7 @@ pub(crate) fn fm_locate_model_consensus_seeds(
     located
 }
 
+#[cfg(test)]
 pub(crate) fn fm_consensus_seed_model_lod_bits(
     consensus: &[u8],
     start0: usize,
@@ -2894,6 +2902,7 @@ pub(crate) fn fm_consensus_seed_model_lod_bits(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_model_consensus_seed_dfs(
     fm: &FmIndex,
     consensus: &[u8],
@@ -2957,6 +2966,7 @@ pub(crate) fn fm_model_consensus_seed_dfs(
     current.pop();
 }
 
+#[cfg(test)]
 pub(crate) fn nhmmer_push_score_threshold_seeds(
     hmm: &Hmm,
     bg: &Bg,
@@ -3030,6 +3040,7 @@ pub(crate) fn nhmmer_push_score_threshold_seeds(
 }
 
 #[allow(clippy::type_complexity)]
+#[cfg(test)]
 pub(crate) fn nhmmer_fm_lod_tables(
     hmm: &Hmm,
     bg: &Bg,
@@ -3122,6 +3133,7 @@ pub(crate) fn fm_locate_model_score_seeds(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_locate_model_score_seeds_with_start_limit(
     fm: &FmIndex,
     hmm: &Hmm,
@@ -3208,6 +3220,7 @@ pub(crate) fn fm_locate_model_score_seeds_with_start_limit(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_model_score_seed_dfs(
     fm: &FmIndex,
     start: usize,
@@ -3312,6 +3325,7 @@ pub(crate) fn fm_model_score_seed_dfs(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn fm_model_score_seed_reverse_dfs(
     fm: &FmIndex,
     end: usize,
@@ -3428,6 +3442,7 @@ pub(crate) fn fm_interval_for_model_seed(
     Some(interval)
 }
 
+#[cfg(test)]
 pub(crate) fn fm_interval_for_reverse_model_prefix(
     fm: &FmIndex,
     current_rev: &[u8],
@@ -3446,6 +3461,7 @@ pub(crate) fn fm_interval_for_reverse_model_prefix(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn nhmmer_score_seed_dfs(
     start: usize,
     node: usize,
@@ -3534,6 +3550,7 @@ pub(crate) fn nhmmer_score_seed_dfs(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn nhmmer_score_seed_reverse_dfs(
     end: usize,
     node: usize,
@@ -3619,6 +3636,7 @@ pub(crate) fn nhmmer_score_seed_reverse_dfs(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn nhmmer_fm_consensus_codes(hmm: &Hmm, abc: &Alphabet) -> Vec<Option<usize>> {
     let consensus = nhmmer_consensus_bytes(hmm);
     let mut codes = vec![None; hmm.m + 1];
@@ -3635,6 +3653,7 @@ pub(crate) fn nhmmer_fm_consensus_codes(hmm: &Hmm, abc: &Alphabet) -> Vec<Option
     codes
 }
 
+#[cfg(test)]
 pub(crate) fn nhmmer_next_consec_consensus(
     consensus_codes: &[Option<usize>],
     node: usize,
@@ -3648,6 +3667,7 @@ pub(crate) fn nhmmer_next_consec_consensus(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn nhmmer_push_unique_score_seed(
     seeds: &mut Vec<NhmmerConsensusSeed>,
     seed: NhmmerConsensusSeed,

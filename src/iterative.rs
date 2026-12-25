@@ -108,11 +108,14 @@ pub struct IterativeSearch {
     models: SequenceModelBuilder,
     alphabet: Alphabet,
     background: Bg,
-    /// Rounds started so far.
+    /// Rounds completed so far. A round counts only once
+    /// [`Round::complete`] succeeds, so a round that is dropped or fails
+    /// can be begun again.
     round: usize,
     prev_included: HashSet<String>,
     prev_msa_nseq: usize,
     /// The previous round's alignment, from which the next model is built.
+    /// Kept until the next round completes, so that round can be retried.
     msa: Option<Arc<Msa>>,
     state: IterationState,
 }
@@ -219,6 +222,11 @@ impl IterativeSearch {
     /// `None` once the search has converged, reached `max_rounds`, or has
     /// nothing to build a model from (see [`Self::state`]).
     ///
+    /// The search advances only when the round is passed to
+    /// [`Round::complete`] and that succeeds: dropping a round, or a failed
+    /// search or completion, leaves the search where it was, and the next
+    /// call builds the same round again.
+    ///
     /// C: the model-building top of the round loop in jackhmmer.c
     /// `serial_master` (`p7_SingleBuilder` for round 1, `p7_Builder` on the
     /// previous round's alignment after that).
@@ -231,10 +239,12 @@ impl IterativeSearch {
             return Ok(None);
         }
         let number = self.round + 1;
+        // hmmbuild and the search run in HMMER's floating point mode.
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let (hmm, built_from) = if number == 1 {
             (self.models.build(&self.query)?, None)
         } else {
-            let Some(msa) = self.msa.take() else {
+            let Some(msa) = self.msa.clone() else {
                 self.state = IterationState::NoAlignment;
                 return Ok(None);
             };
@@ -267,7 +277,6 @@ impl IterativeSearch {
             &self.background,
             self.cli,
         )?;
-        self.round = number;
         Ok(Some(Round {
             owner: self,
             searcher,
@@ -365,7 +374,17 @@ impl Round<'_> {
     /// C: the bottom of the round loop in jackhmmer.c `serial_master`
     /// (`p7_tophits_Alignment` with the query, the convergence test
     /// `nnew_targets == 0 && msa->nseq <= prv_msa_nseq`).
+    ///
+    /// `results` must come from this round's own search ([`Self::begin_search`]
+    /// or [`Self::search`]); results from any other searcher are rejected
+    /// with [`HmmerError::InvalidArg`] and the round can be begun again.
     pub fn complete(self, mut results: SearchResults) -> HmmerResult<RoundResults> {
+        if results.origin() != self.searcher.id() {
+            return Err(HmmerError::InvalidArg(
+                "search results do not come from this round's search".into(),
+            ));
+        }
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let owner = self.owner;
         let hmm = self.searcher.into_hmm();
         check_alignments_fit(&results, hmm.m)?;
@@ -411,6 +430,7 @@ impl Round<'_> {
         };
         owner.prev_included = included;
         owner.prev_msa_nseq = msa_nseq;
+        owner.round = self.number;
         if converged {
             owner.state = IterationState::Converged {
                 rounds: self.number,

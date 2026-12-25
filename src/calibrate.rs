@@ -273,7 +273,7 @@ pub fn calibrate_with_config(
 ) -> Result<(), String> {
     config.validate().map_err(|e| e.to_string())?;
     check_calibration_inputs(hmm, abc, bg).map_err(|e| e.to_string())?;
-    crate::logsum::p7_flogsuminit();
+    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
 
     // C keeps lambda in a double for the fits (evalues.c:104-107) and
     // rounds it to float only when storing it.

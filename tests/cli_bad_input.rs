@@ -167,11 +167,11 @@ fn hmmpgmd_answers_malformed_client_requests_with_errors() {
         ),
         (
             b"@--seqdb 1 -E abc\n>q\nACDEFG\n//\n",
-            "-E requires a numeric value",
+            "Failed to parse options string: Option -E takes real-valued arg; got abc on cmdline",
         ),
         (
             b"@--seqdb 1 -E -5\n>q\nACDEFG\n//\n",
-            "E-value threshold must be finite and positive",
+            "Failed to parse options string: Option -E takes real-valued arg in range x>0; got -5 on cmdline",
         ),
         (b"@--seqdb 1\nHMM\n//\n", "Error reading query hmm"),
         (

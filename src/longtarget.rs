@@ -318,7 +318,234 @@ pub(crate) fn p7_pipeline_longtarget(
     counters: &LongTargetCounters,
     initial_windows: Option<&[NhmmerCandidateWindow]>,
     fm_context: Option<NhmmerSearchFmContext<'_>>,
+    fm_rng: Option<&mut crate::util::random::MersenneTwister>,
+) -> crate::errors::HmmerResult<Vec<crate::tophits::Hit>> {
+    p7_pipeline_longtarget_impl(
+        sq,
+        model,
+        cfg,
+        is_complement,
+        counters,
+        initial_windows,
+        fm_context,
+        fm_rng,
+        false,
+    )
+}
+
+/// The per-window stages of p7_Pipeline_LongTarget for FM-index windows that
+/// [`fm_block_window_runs`] already extended, merged and split at block
+/// level, as C does: every window here belongs to `sq` and one strand.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn search_fm_window_run(
+    sq: &Sequence,
+    model: &LongTargetModel<'_>,
+    cfg: &LongTargetConfig,
+    is_complement: bool,
+    counters: &LongTargetCounters,
+    windows: &[NhmmerCandidateWindow],
+    fm_context: NhmmerSearchFmContext<'_>,
+    fm_rng: Option<&mut crate::util::random::MersenneTwister>,
+) -> Result<Vec<crate::tophits::Hit>, String> {
+    ensure_nhmmer_longtarget_accel_available()?;
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        return p7_pipeline_longtarget_impl(
+            sq,
+            model,
+            cfg,
+            is_complement,
+            counters,
+            Some(windows),
+            Some(fm_context),
+            fm_rng,
+            true,
+        )
+        .map_err(|e| e.to_string());
+    }
+    #[allow(unreachable_code)]
+    Err(nhmmer_longtarget_unsupported_message())
+}
+
+/// Consecutive windows of one FM block's list on the same segment and
+/// strand, in C's processing order.
+pub(crate) struct FmWindowRun<'a> {
+    pub(crate) seq_idx: usize,
+    pub(crate) record: &'a NhmmerFmIndexRecord,
+    pub(crate) is_complement: bool,
+    pub(crate) windows: Vec<NhmmerCandidateWindow>,
+}
+
+/// C: p7_Pipeline_LongTarget (hmmer/src/p7_pipeline.c) for one FM block,
+/// from the SSV window list to the per-window loop: p7_pli_ExtendAndMergeWindows
+/// with pct_overlap 0 over the block's single list (both strands, all
+/// segments; only consecutive windows merge), then the pass that trims a
+/// window running past its segment and appends the cut part as a new window.
+/// The result is cut into runs of consecutive windows sharing a segment and
+/// strand, keeping C's window order.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub(crate) fn fm_block_window_runs<'a>(
+    block: &FmBlockCandidates<'a>,
+    model: &LongTargetModel<'_>,
+    cfg: &LongTargetConfig,
+    seq_meta: &[NhmmerFmSequenceMeta],
+) -> Vec<FmWindowRun<'a>> {
+    use crate::simd::ssv_longtarget::{self, HmmWindow};
+
+    let mut windows: Vec<HmmWindow> = block
+        .windows
+        .iter()
+        .filter_map(|(strand, w)| {
+            let frame = w.fm_frame?;
+            Some(HmmWindow {
+                n: w.n,
+                k: w.k,
+                length: w.length,
+                score: 0.0,
+                target_len: frame.target_len,
+                complement: *strand == 1,
+                id: frame.id,
+                fm_n: frame.fm_n,
+                fm_start: frame.fm_start,
+                fm_bwt_len: frame.fm_bwt_len,
+            })
+        })
+        .collect();
+    if windows.is_empty() {
+        return Vec::new();
+    }
+
+    let local_score_data = LongTargetScoreData::default();
+    let score_data = model.score_data.unwrap_or(&local_score_data);
+    let (prefix_lens, suffix_lens) = score_data
+        .prefix_suffix
+        .get_or_init(|| ssv_longtarget::compute_prefix_suffix_lengths_from_om(model.om));
+    let ml = if cfg.max_length > 0 {
+        cfg.max_length as usize
+    } else {
+        model.hmm.m * 4
+    };
+    ssv_longtarget::p7_pli_extend_and_merge_windows(
+        &mut windows,
+        ml,
+        0,
+        0.0,
+        prefix_lens,
+        suffix_lens,
+    );
+
+    // C p7_pipeline.c:1812-1849. C keeps each window's id and n; only k and
+    // length change, and a split-off part goes to the end of the list (and
+    // is checked in turn).
+    let mut i = 0;
+    while i < windows.len() {
+        loop {
+            let w = &windows[i];
+            if w.fm_n < 0 || w.length == 0 {
+                break;
+            }
+            let record = block.records[usize::from(w.complement)];
+            let Some(pos) =
+                fm_get_original_position(record, seq_meta, w.length, w.complement, w.fm_n as usize)
+            else {
+                break;
+            };
+            if !pos.crosses_segment {
+                break;
+            }
+            let Some(segment) = seq_meta.get(pos.segment_id) else {
+                break;
+            };
+            let length = w.length as i64;
+            let overext = (pos.seg_pos as i64 + length)
+                - (segment.target_start as i64 + segment.length as i64 - 1);
+            let use_length = length - overext + 1;
+            if use_length >= 8 && length >= 8 && overext > 0 {
+                let mut split = w.clone();
+                split.id = if w.complement {
+                    pos.segment_id as i32 - 1
+                } else {
+                    pos.segment_id as i32 + 1
+                };
+                split.k = w.k + use_length as usize - 1;
+                split.length = use_length as usize;
+                split.target_len = segment.length;
+                windows[i].k += use_length as usize;
+                windows[i].length = overext as usize;
+                windows.push(split);
+                continue;
+            } else if length >= 8 && overext > 0 && use_length >= 0 {
+                windows[i].k += use_length as usize;
+                windows[i].length = overext as usize;
+            } else if use_length > 0 {
+                windows[i].length = use_length as usize;
+            } else {
+                // C would carry a non-positive length on; nothing to search.
+                windows[i].length = 0;
+            }
+            break;
+        }
+        i += 1;
+    }
+
+    let mut runs: Vec<FmWindowRun<'a>> = Vec::new();
+    for w in windows {
+        let Ok(seq_idx) = usize::try_from(w.id) else {
+            continue;
+        };
+        if w.length == 0 || seq_idx >= seq_meta.len() {
+            continue;
+        }
+        let strand = usize::from(w.complement);
+        let window = NhmmerCandidateWindow {
+            n: w.n,
+            length: w.length,
+            k: w.k,
+            fm_frame: Some(NhmmerCandidateFmFrame {
+                fm_n: w.fm_n,
+                id: w.id,
+                target_len: w.target_len,
+                fm_start: w.fm_start,
+                fm_bwt_len: w.fm_bwt_len,
+            }),
+        };
+        match runs.last_mut() {
+            Some(run) if run.seq_idx == seq_idx && run.is_complement == w.complement => {
+                run.windows.push(window);
+            }
+            _ => runs.push(FmWindowRun {
+                seq_idx,
+                record: block.records[strand],
+                is_complement: w.complement,
+                windows: vec![window],
+            }),
+        }
+    }
+    runs
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(crate) fn fm_block_window_runs<'a>(
+    _block: &FmBlockCandidates<'a>,
+    _model: &LongTargetModel<'_>,
+    _cfg: &LongTargetConfig,
+    _seq_meta: &[NhmmerFmSequenceMeta],
+) -> Vec<FmWindowRun<'a>> {
+    Vec::new()
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn p7_pipeline_longtarget_impl(
+    sq: &Sequence,
+    model: &LongTargetModel<'_>,
+    cfg: &LongTargetConfig,
+    is_complement: bool,
+    counters: &LongTargetCounters,
+    initial_windows: Option<&[NhmmerCandidateWindow]>,
+    fm_context: Option<NhmmerSearchFmContext<'_>>,
     mut fm_rng: Option<&mut crate::util::random::MersenneTwister>,
+    premerged: bool,
 ) -> crate::errors::HmmerResult<Vec<crate::tophits::Hit>> {
     use crate::simd::ssv_longtarget;
 
@@ -444,7 +671,7 @@ pub(crate) fn p7_pipeline_longtarget(
     let (prefix_lens, suffix_lens) = score_data
         .prefix_suffix
         .get_or_init(|| ssv_longtarget::compute_prefix_suffix_lengths_from_om(om));
-    {
+    if !premerged {
         ssv_longtarget::p7_pli_extend_and_merge_windows(
             &mut windows,
             ml,

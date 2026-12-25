@@ -893,7 +893,8 @@ pub enum RelativeWeighting {
 ///
 /// Check the parameters of the weighting and effective-sequence-number
 /// strategies: identity cutoffs (`--wid`, `--eid`) in `[0, 1]`, entropy
-/// targets (`--ere`, `--esigma`) positive and finite.
+/// targets (`--ere`, `--esigma`) positive and finite, a fixed effective
+/// sequence number (`--eset`) finite and non-negative.
 pub(crate) fn validate_strategies(
     weighting: RelativeWeighting,
     effn: EffectiveSeqNumber,
@@ -928,6 +929,13 @@ pub(crate) fn validate_strategies(
         }
         EffectiveSeqNumber::Cluster { identity_cutoff } => {
             unit("cluster identity cutoff", identity_cutoff)?;
+        }
+        // C's --eset has no range, but a negative or non-finite count only
+        // yields a broken model (NaN EFFN) or an opaque calibration error.
+        EffectiveSeqNumber::Set(n) if !(n >= 0.0 && n.is_finite()) => {
+            return Err(HmmerError::InvalidArg(
+                "effective sequence number must be finite and >= 0".into(),
+            ));
         }
         EffectiveSeqNumber::None | EffectiveSeqNumber::Set(_) => {}
     }
@@ -1365,6 +1373,9 @@ pub(crate) fn build_msa_model(
     save_processed: bool,
 ) -> Result<(Hmm, Option<msa::FullStockholm>), String> {
     check_msa_shape(msa, abc).map_err(|e| e.to_string())?;
+    // hmmbuild runs in HMMER's floating point mode (impl_Init in main).
+    validate_strategies(weighting_strategy, effn_strategy).map_err(|e| e.to_string())?;
+    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
     if bg.f.len() != abc.k {
         return Err("background does not match the alphabet".to_string());
     }
@@ -2332,7 +2343,8 @@ impl Builder {
     /// that range. `abc` and `bg` must match the builder's alphabet.
     /// Returns an annotated, E-value-calibrated HMM, or an error if no score
     /// system is installed, the query is empty or does not fit `dsq`, the
-    /// alphabets disagree, or calibration fails.
+    /// alphabets disagree, `w_beta` is outside `[0, 1]`, or calibration
+    /// fails.
     pub fn single_builder(
         &self,
         name: &str,
@@ -2349,6 +2361,10 @@ impl Builder {
         // code and bg by K; C trusts its callers (which skip empty queries).
         if n == 0 {
             return Err("query sequence has no residues".to_string());
+        }
+        // p7_builder_Create (p7_builder.c) rejects a beta outside [0, 1].
+        if !(0.0..=1.0).contains(&self.w_beta) {
+            return Err("Invalid window-length beta value".to_string());
         }
         if abc.abc_type != self.abc_type
             || q.len() != abc.kp

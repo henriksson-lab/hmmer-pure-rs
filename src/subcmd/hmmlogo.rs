@@ -47,7 +47,7 @@ struct Args {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
 
     let mode_count = [
         args.height_relent_all,
@@ -71,16 +71,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         LogoHeight::RelentAll
     };
 
-    let hmm = crate::subcmd::open_hmm_models(&args.hmmfile)
-        .and_then(|mut models| {
-            models
-                .read()?
-                .ok_or_else(|| crate::errors::HmmerError::Format("No HMM records found".into()))
-        })
-        .unwrap_or_else(|e| {
-            eprintln!("Error: {}", e);
-            std::process::exit(1);
-        });
+    let mut models =
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile));
+    // hmmlogo.c does not check this read (a bad record crashes it); report
+    // it as hmmalign.c does.
+    let hmm = match models.read() {
+        Ok(Some(hmm)) => hmm,
+        Ok(None) => crate::subcmd::p7_fail(format!(
+            "Empty HMM file {}? No HMM data found.\n",
+            args.hmmfile.display()
+        )),
+        Err(e) => crate::subcmd::p7_fail(crate::subcmd::hmm_read_error_detailed(
+            &e,
+            &args.hmmfile,
+            None,
+        )),
+    };
 
     let stdout = std::io::stdout();
     let mut out = stdout.lock();

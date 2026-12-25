@@ -540,6 +540,7 @@ fn fm_code_to_base(c: usize) -> u8 {
 /// sweeps, then merges. `fmf` is the BWT of the reversed block text (Rust
 /// `kind=0`); `fmb` is the BWT of the forward block text (Rust `kind=1`).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 pub fn fm_get_seeds(
     fmf: &FmIndex,
     fmb: &FmIndex,

@@ -51,11 +51,17 @@ fn stockholm_and_pfam_round_trip_through_the_reader() {
 }
 
 #[test]
-fn a2m_needs_reference_annotation_and_follows_easel_case_rules() {
+fn a2m_follows_easel_case_rules_with_and_without_reference() {
     let mut msa = example();
     let mut out = Vec::new();
-    assert!(msa::write_msa(&mut out, &msa, MsaFormat::A2m, true).is_err());
-    // Column 6 (the W column) is an insert column.
+    // Without #=GC RF, Easel takes the consensus columns from the first row:
+    // its gap in column 6 (the W column) makes that an insert column.
+    msa::write_msa(&mut out, &msa, MsaFormat::A2m, true).unwrap();
+    assert_eq!(
+        String::from_utf8(out.clone()).unwrap(),
+        ">s1\nACDEFGH\n>s2\nACDQFGH\n>s3\nA-DEFwGH\n"
+    );
+    // With RF, its '.' marks the insert column.
     msa.rf = Some(b"xxxxx.xx".to_vec());
     out.clear();
     msa::write_msa(&mut out, &msa, MsaFormat::A2m, true).unwrap();

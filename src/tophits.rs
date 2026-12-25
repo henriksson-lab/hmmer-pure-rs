@@ -356,7 +356,7 @@ impl TopHits {
                 let dom = h.dcl.first();
                 let (sj, ej) = dom.map(|d| (d.iali, d.jali)).unwrap_or((0, 0));
                 let (hf, ht) = dom
-                    .and_then(|d| d.ad.as_ref().map(|a| (a.hmmfrom as i64, a.hmmto as i64)))
+                    .and_then(|d| d.ad.as_ref().map(|a| (a.hmmfrom as i128, a.hmmto as i128)))
                     .unwrap_or((0, 0));
                 (h.lnp, sj, ej, hf, ht)
             };
@@ -365,7 +365,7 @@ impl TopHits {
                 let dom = h.dcl.first();
                 let (si, ei) = dom.map(|d| (d.iali, d.jali)).unwrap_or((0, 0));
                 let (hf, ht) = dom
-                    .and_then(|d| d.ad.as_ref().map(|a| (a.hmmfrom as i64, a.hmmto as i64)))
+                    .and_then(|d| d.ad.as_ref().map(|a| (a.hmmfrom as i128, a.hmmto as i128)))
                     .unwrap_or((0, 0));
                 (h.lnp, si, ei, hf, ht)
             };
@@ -389,6 +389,9 @@ impl TopHits {
             } else {
                 (s_i_raw, e_i_raw)
             };
+            // i128: coordinates are public fields; any i64 values must not
+            // overflow the differences below.
+            let (s_i, e_i, s_j, e_j) = (s_i as i128, e_i as i128, s_j as i128, e_j as i128);
             let len_j = e_j - s_j + 1;
             let len_i = e_i - s_i + 1;
             let intersect_alistart = s_i.max(s_j);
@@ -1291,6 +1294,23 @@ mod tests {
             seqidx: 0,
             subseq_start: 0,
         }
+    }
+
+    #[test]
+    fn remove_duplicates_survives_extreme_coordinates() {
+        let mut th = TopHits::new();
+        for (iali, jali) in [
+            (i64::MIN, i64::MAX),
+            (i64::MAX, i64::MIN),
+            (i64::MIN, i64::MIN),
+        ] {
+            let mut dom = test_domain(10.0, -8.0);
+            dom.iali = iali;
+            dom.jali = jali;
+            th.hits.push(test_hit("same", 20.0, -8.0, vec![dom]));
+        }
+        th.remove_duplicates();
+        assert_eq!(th.hits.len(), 3);
     }
 
     #[test]

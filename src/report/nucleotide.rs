@@ -325,7 +325,7 @@ fn domain_strand(domain: &crate::tophits::Domain) -> &'static str {
 ///
 /// C stores these values in `Domain::scores_per_pos`; keep nhmmer's side-channel
 /// local by recomputing the same displayed-column contribution from the
-/// alignment display and configured profile when the artifact is written.
+/// alignment display and optimized profile when the artifact is written.
 pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
     f: &mut W,
     qname: &str,
@@ -334,7 +334,10 @@ pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
     abc: &Alphabet,
 ) -> std::io::Result<()> {
     use crate::tophits::P7_IS_REPORTED;
+    use crate::util::cmath::ESL_CONST_LOG2R;
 
+    let om = crate::simd::oprofile::OProfile::convert(gm).map_err(std::io::Error::other)?;
+    let data = AliScoreData::new(&om);
     for hit in &th.hits {
         if hit.flags & P7_IS_REPORTED == 0 {
             continue;
@@ -346,10 +349,12 @@ pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
             continue;
         };
         write!(f, "{} {} {} {} :", qname, hit.name, dom.iali, dom.jali)?;
-        for score in nhmmer_alignment_scores_per_pos(ad, gm, abc) {
-            match score {
-                Some(score) => write!(f, " {:.3}", score)?,
-                None => write!(f, " >")?,
+        for score in nhmmer_alignment_scores_per_pos(ad, &data, abc) {
+            // p7_tophits_AliScores: `scores[i] * eslCONST_LOG2R` in double.
+            if score == f32::NEG_INFINITY {
+                write!(f, " >")?;
+            } else {
+                write!(f, " {:.3}", f64::from(score) * ESL_CONST_LOG2R)?;
             }
         }
         writeln!(f)?;
@@ -357,17 +362,151 @@ pub(crate) fn write_nhmmer_aliscoresout<W: std::io::Write>(
     Ok(())
 }
 
+/// The parts of C's `P7_SCOREDATA` that `p7_pli_computeAliScores` reads:
+/// `fwd_scores` (p7_oprofile_GetFwdEmissionScoreArray: `esl_sse_logf` of the
+/// striped `rfv` odds ratios) and `fwd_transitions`
+/// (p7_oprofile_GetFwdTransitionArray: the striped `tfv` probabilities),
+/// both unstriped to model positions `1..=M`.
+pub(crate) struct AliScoreData {
+    m: usize,
+    kp: usize,
+    /// `fwd_scores[kp * k + x]`.
+    fwd_scores: Vec<f32>,
+    /// `fwd_transitions[t][k]`, `t` in C's `p7O_*` order.
+    fwd_transitions: [Vec<f32>; 8],
+}
+
+impl AliScoreData {
+    pub(crate) fn new(om: &crate::simd::oprofile::OProfile) -> Self {
+        use crate::simd::oprofile::P7O_DD;
+
+        let m = om.m;
+        let nq = crate::simd::oprofile::nqf(m);
+        let kp = om.rfv.len();
+        let mut fwd_scores = vec![0.0_f32; kp * (m + 1)];
+        for (x, vectors) in om.rfv.iter().enumerate() {
+            for (q, lanes) in vectors.iter().enumerate().take(nq) {
+                for (z, &lane) in lanes.iter().enumerate() {
+                    let k = q + 1 + z * nq;
+                    if k <= m {
+                        fwd_scores[kp * k + x] = esl_sse_logf_lane(lane);
+                    }
+                }
+            }
+        }
+        let fwd_transitions = std::array::from_fn(|t| {
+            let mut arr = vec![0.0_f32; m + 1];
+            for i in 0..nq {
+                let idx = if t == P7O_DD { nq * 7 + i } else { t + 7 * i };
+                let Some(lanes) = om.tfv.get(idx) else {
+                    continue;
+                };
+                for (z, &lane) in lanes.iter().enumerate() {
+                    let k = i + 1 + z * nq;
+                    if k <= m {
+                        arr[k] = lane;
+                    }
+                }
+            }
+            arr
+        });
+        Self {
+            m,
+            kp,
+            fwd_scores,
+            fwd_transitions,
+        }
+    }
+
+    /// `log(data->fwd_transitions[t][k])` in double; positions C never
+    /// fills (0 and beyond M) count as probability 0.
+    fn log_t(&self, t: usize, k: usize) -> f64 {
+        let p = if (1..=self.m).contains(&k) {
+            self.fwd_transitions[t][k]
+        } else {
+            0.0
+        };
+        crate::util::cmath::c_log_f64(f64::from(p))
+    }
+
+    fn score(&self, k: usize, x: usize) -> f32 {
+        self.fwd_scores
+            .get(self.kp * k + x)
+            .copied()
+            .unwrap_or(f32::NEG_INFINITY)
+    }
+}
+
+/// One lane of Easel's `esl_sse_logf()` (esl_sse.c), the Cephes-style
+/// single-precision log C uses for `fwd_scores`; the NEON and VMX versions
+/// use the same steps.
+#[allow(clippy::excessive_precision)]
+pub(crate) fn esl_sse_logf_lane(x: f32) -> f32 {
+    // C's float literals, verbatim.
+    const CEPHES_P: [f32; 9] = [
+        7.0376836292E-2,
+        -1.1514610310E-1,
+        1.1676998740E-1,
+        -1.2420140846E-1,
+        1.4249322787E-1,
+        -1.6668057665E-1,
+        2.0000714765E-1,
+        -2.4999993993E-1,
+        3.3333331174E-1,
+    ];
+    let bits = x.to_bits();
+    let ei = bits >> 23;
+    let invalid = bits & 0x8000_0000 != 0;
+    let zero = ei == 0;
+    let inf = bits & 0x7f80_0000 == 0x7f80_0000;
+
+    let mut v = f32::from_bits((bits & !0x7f80_0000) | 0.5_f32.to_bits());
+    let mut e = (ei as i32).wrapping_sub(126) as f32;
+    // C's 0.707106781186547524f rounds to this same float.
+    let below = v < std::f32::consts::FRAC_1_SQRT_2;
+    let tmp = if below { v } else { 0.0 };
+    v -= 1.0;
+    e -= if below { 1.0 } else { 0.0 };
+    v += tmp;
+    let z = v * v;
+
+    let mut y = CEPHES_P[0] * v;
+    for &p in &CEPHES_P[1..] {
+        y += p;
+        y *= v;
+    }
+    y *= z;
+    y += e * -2.12194440e-4;
+    y -= z * 0.5;
+    v += y;
+    v += e * 0.693359375;
+
+    if inf {
+        v = x;
+    }
+    if invalid {
+        v = f32::from_bits(u32::MAX);
+    }
+    if zero {
+        v = f32::NEG_INFINITY;
+    }
+    v
+}
+
+/// C: p7_pli_computeAliScores (hmmer/src/p7_pipeline.c), with C's mixed
+/// precision: each `log()` is taken in double and the running sums are
+/// stored in float. Columns without their own score are `-inf`.
 pub(crate) fn nhmmer_alignment_scores_per_pos(
     ad: &crate::tophits::AliDisplay,
-    gm: &Profile,
+    data: &AliScoreData,
     abc: &Alphabet,
-) -> Vec<Option<f32>> {
-    use crate::profile::{P7P_DD, P7P_DM, P7P_II, P7P_IM, P7P_MD, P7P_MI, P7P_MM};
+) -> Vec<f32> {
+    use crate::simd::oprofile::{P7O_DD, P7O_DM, P7O_II, P7O_IM, P7O_MD, P7O_MI, P7O_MM};
 
     let model = ad.model.as_bytes();
     let aseq = ad.aseq.as_bytes();
     let n = model.len().min(aseq.len());
-    let mut scores = vec![Some(0.0_f32); n];
+    let mut scores = vec![0.0_f32; n];
     let mut j = ad.hmmfrom.saturating_sub(1);
     let mut k = 0usize;
 
@@ -375,51 +514,40 @@ pub(crate) fn nhmmer_alignment_scores_per_pos(
         if model[k] != b'.' && aseq[k] != b'-' {
             j += 1;
             let x = residue_code_for_alignment_score(abc, aseq[k]) as usize;
-            let emission = gm.msc(j, x);
-            let mm = if j == 1 { 0.0 } else { gm.tsc(j - 1, P7P_MM) };
-            scores[k] = finite_aliscore_bits(emission + mm);
+            let mm = if j == 1 { 0.0 } else { data.log_t(P7O_MM, j) };
+            scores[k] = (f64::from(data.score(j, x)) + mm) as f32;
             k += 1;
         } else if model[k] == b'.' {
-            scores[k] = None;
-            let mut sc = gm.tsc(j, P7P_MI);
+            scores[k] = f32::NEG_INFINITY;
+            let mut sc = data.log_t(P7O_MI, j) as f32;
             k += 1;
             while k < n && model[k] == b'.' {
-                scores[k] = None;
-                sc += gm.tsc(j, P7P_II);
+                scores[k] = f32::NEG_INFINITY;
+                sc = (f64::from(sc) + data.log_t(P7O_II, j)) as f32;
                 k += 1;
             }
-            sc += gm.tsc(j, P7P_IM) - gm.tsc(j, P7P_MM);
-            scores[k - 1] = finite_aliscore_bits(sc);
+            sc = (f64::from(sc) + (data.log_t(P7O_IM, j + 1) - data.log_t(P7O_MM, j + 1))) as f32;
+            scores[k - 1] = sc;
         } else if aseq[k] == b'-' {
-            scores[k] = None;
-            let mut sc = gm.tsc(j, P7P_MD);
+            scores[k] = f32::NEG_INFINITY;
+            let mut sc = data.log_t(P7O_MD, j) as f32;
             j += 1;
             k += 1;
             while k < n && aseq[k] == b'-' {
-                scores[k] = None;
-                sc += gm.tsc(j, P7P_DD);
+                scores[k] = f32::NEG_INFINITY;
+                sc = (f64::from(sc) + data.log_t(P7O_DD, j)) as f32;
                 j += 1;
                 k += 1;
             }
-            sc += gm.tsc(j, P7P_DM) - gm.tsc(j, P7P_MM);
-            scores[k - 1] = finite_aliscore_bits(sc);
+            sc = (f64::from(sc) + (data.log_t(P7O_DM, j + 1) - data.log_t(P7O_MM, j + 1))) as f32;
+            scores[k - 1] = sc;
         } else {
-            scores[k] = None;
+            scores[k] = f32::NEG_INFINITY;
             k += 1;
         }
     }
 
     scores
-}
-
-pub(crate) fn finite_aliscore_bits(score_nats: f32) -> Option<f32> {
-    use crate::util::cmath::ESL_CONST_LOG2R;
-
-    if score_nats.is_finite() {
-        Some(score_nats * ESL_CONST_LOG2R as f32)
-    } else {
-        None
-    }
 }
 
 pub(crate) fn residue_code_for_alignment_score(abc: &Alphabet, residue: u8) -> u8 {
@@ -760,6 +888,21 @@ pub(crate) fn long_target_pos_output(th: &crate::tophits::TopHits) -> u64 {
 mod tests {
     use super::*;
     use crate::tophits::{AliDisplay, Domain, TopHits, P7_IS_REPORTED};
+
+    #[test]
+    fn esl_sse_logf_lane_matches_easel_special_cases_and_accuracy() {
+        assert_eq!(esl_sse_logf_lane(1.0), 0.0);
+        assert_eq!(esl_sse_logf_lane(0.0), f32::NEG_INFINITY);
+        assert_eq!(esl_sse_logf_lane(f32::INFINITY), f32::INFINITY);
+        assert!(esl_sse_logf_lane(-1.0).is_nan());
+        for x in [1e-6_f32, 0.03, 0.25, 0.7, 0.70710677, 1.5, 3.98, 1234.5] {
+            let got = esl_sse_logf_lane(x);
+            assert!(
+                (got - x.ln()).abs() <= 2.0 * f32::EPSILON * x.ln().abs().max(1.0),
+                "{x}"
+            );
+        }
+    }
 
     #[test]
     fn tabular_output_uses_domain_coordinates_and_c_strand_rule() {

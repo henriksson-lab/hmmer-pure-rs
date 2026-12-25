@@ -21,6 +21,48 @@ use hmmer_pure_rs::{SearchOptions, Searcher};
 
 const TARGET_BATCH_SIZE: usize = 4096;
 
+/// C's option table order (hmmsearch.c `options[]`), for the spoofed command
+/// line of the tabular output's "# Option settings:" line.
+const C_OPTION_ORDER: &[&str] = &[
+    "-h",
+    "-o",
+    "-A",
+    "--tblout",
+    "--domtblout",
+    "--pfamtblout",
+    "--acc",
+    "--noali",
+    "--notextw",
+    "--textw",
+    "-E",
+    "-T",
+    "--domE",
+    "--domT",
+    "--incE",
+    "--incT",
+    "--incdomE",
+    "--incdomT",
+    "--cut_ga",
+    "--cut_nc",
+    "--cut_tc",
+    "--max",
+    "--F1",
+    "--F2",
+    "--F3",
+    "--nobias",
+    "--nonull2",
+    "-Z",
+    "--domZ",
+    "--seed",
+    "--tformat",
+    "--cpu",
+    "--stall",
+    "--mpi",
+    "--restrictdb_stkey",
+    "--restrictdb_n",
+    "--ssifile",
+];
+
 #[derive(Parser)]
 #[command(
     name = "hmmsearch",
@@ -323,10 +365,9 @@ fn pipeline_options(args: &Args) -> PipelineOptions {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
-    let cmdline = args.join(" ");
     let raw_args =
         crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&raw_args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&raw_args);
     if args.hmmfile.as_path() == Path::new("-") && args.seqdb.as_path() == Path::new("-") {
         crate::subcmd::exit_with_cli_usage(
             "hmmsearch",
@@ -335,6 +376,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         );
     }
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
+    let table_cmdline = given.spoof_cmdline("hmmsearch", C_OPTION_ORDER);
     // C: serial_master decodes --tformat, then opens the target database
     // before the HMM file (hmmsearch.c:386-396).
     let tformat = args.tformat.as_deref().map(|format| {
@@ -368,10 +410,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     logsum::p7_flogsuminit();
 
-    let hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM file: {}", e);
-        std::process::exit(1);
-    });
+    let hmms =
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile));
 
     // Output destination: -o file or stdout
     let outfile_handle;
@@ -384,6 +424,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         stdout = std::io::stdout();
         Box::new(BufWriter::new(stdout.lock()))
     };
+
+    // C reads the first HMM before printing the header (hmmsearch.c:435-439).
+    let mut hmms = hmms.peekable();
+    if let Some(Err(e)) = hmms.peek() {
+        crate::subcmd::fail_hmm_read(e, &args.hmmfile);
+    }
 
     // Print header
     writeln!(
@@ -451,8 +497,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let mut restricted_start = None;
     for (query_idx, hmm) in hmms.enumerate() {
         let hmm = hmm.unwrap_or_else(|e| {
-            eprintln!("Error reading HMM file: {e}");
-            std::process::exit(1);
+            let _ = out.flush();
+            crate::subcmd::fail_hmm_read(&e, &args.hmmfile)
         });
 
         // C rewinds the database for each query after the first
@@ -622,7 +668,6 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         }
     }
 
-    let table_cmdline = normalize_hmmsearch_table_cmdline(&cmdline);
     if let Some(ref mut f) = tblout_file {
         write_table_footer(
             f,
@@ -904,21 +949,6 @@ fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> st
     }
     writeln!(out, "{HEADER_RULE}")?;
     writeln!(out)
-}
-
-fn normalize_hmmsearch_table_cmdline(cmdline: &str) -> String {
-    let mut tokens = cmdline.split_whitespace();
-    match (tokens.next(), tokens.next()) {
-        (Some(_wrapper), Some("hmmsearch" | "search")) => {
-            let rest = tokens.collect::<Vec<_>>();
-            if rest.is_empty() {
-                "hmmsearch".to_string()
-            } else {
-                format!("hmmsearch {}", rest.join(" "))
-            }
-        }
-        _ => cmdline.to_string(),
-    }
 }
 
 pub(crate) fn open_restricted_target_seq_file(

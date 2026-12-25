@@ -37,8 +37,9 @@ pub struct ScanOptions {
     pub pipeline: PipelineOptions,
     /// Worker threads. 0 (default) scores the models of each query in
     /// parallel on rayon's global pool; 1 scores them on the calling thread;
-    /// more than 1 gives the scanner its own pool of that size. The thread
-    /// count never changes results.
+    /// more than 1 gives the scanner its own pool of that size, capped at
+    /// four threads per available CPU. The thread count never changes
+    /// results.
     pub threads: usize,
 }
 
@@ -82,6 +83,7 @@ impl Scanner {
     /// ([`HmmerError::MissingCutoff`], naming the model).
     pub fn with_options(db: HmmDatabase, options: ScanOptions) -> HmmerResult<Self> {
         options.pipeline.validate()?;
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let Some(first) = db.hmms().first() else {
             return Err(HmmerError::Format(
                 "pressed HMM database contains no models".into(),
@@ -125,7 +127,7 @@ impl Scanner {
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(options.threads)
+                    .num_threads(crate::search::cap_pool_threads(options.threads))
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
                     .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
@@ -196,8 +198,11 @@ impl Scanner {
         query: &Sequence,
         models: std::ops::Range<usize>,
     ) -> HmmerResult<(TopHits, [u64; 4])> {
-        crate::util::simd_env::init();
+        // Each branch enters HMMER's floating point mode on the threads that
+        // score. Not around the parallel branch: threads that rayon's global
+        // pool spawns on first use inherit the spawning thread's mode.
         let scored: HmmerResult<Vec<(Option<Hit>, [u64; 4])>> = if self.options.threads == 1 {
+            let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
             let (hmms, oprofiles) = self.db.parts_mut();
             let mut worker = self.pipeline.worker();
             hmms[models.clone()]
@@ -230,11 +235,11 @@ impl Scanner {
                     .zip(profiles[models.clone()].par_iter_mut())
                     .enumerate()
                     .map_init(
-                        || {
-                            crate::util::simd_env::init();
-                            pli.worker()
-                        },
+                        || pli.worker(),
                         |worker, (i, ((hmm, om), gm))| {
+                            // Runs on pool threads this scanner may not own
+                            // (rayon's global pool when `threads == 0`).
+                            let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
                             let saved_length = (om.l, om.tjb_b, om.xw, om.xf, om.nj);
                             let result = score_model(
                                 hmm,
@@ -787,17 +792,12 @@ impl NucleotideScanner {
     /// [`HmmerError::Format`]), as nhmmscan.
     pub fn with_options(db: HmmDatabase, options: NucleotideScanOptions) -> HmmerResult<Self> {
         options.pipeline.validate()?;
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let Some(first) = db.hmms().first() else {
             return Err(HmmerError::Format(
                 "pressed HMM database contains no models".into(),
             ));
         };
-        // nhmmscan.c:360: the first model must carry a window length.
-        if first.max_length == -1 {
-            return Err(HmmerError::Format(
-                "No MAXL field in model(s); is this an old model format?\nnhmmer/hmmscan require HMMER 3.1 models or later.".into(),
-            ));
-        }
         let alphabet = match first.abc_type {
             crate::alphabet::AlphabetType::Dna => Alphabet::dna(),
             crate::alphabet::AlphabetType::Rna => Alphabet::rna(),
@@ -807,6 +807,13 @@ impl NucleotideScanner {
                 )))
             }
         };
+        // nhmmscan.c:360: the first model must carry a window length. Checked
+        // after the alphabet, so a protein database reports the mismatch.
+        if first.max_length == -1 {
+            return Err(HmmerError::Format(
+                "No MAXL field in model(s); is this an old model format?\nnhmmer/hmmscan require HMMER 3.1 models or later.".into(),
+            ));
+        }
         let pipeline = Pipeline::from_options(&options.pipeline, true);
         if pipeline.use_bit_cutoffs != BitCutoff::None {
             for hmm in db.hmms() {
@@ -881,7 +888,7 @@ impl NucleotideScanner {
         let pool = if options.threads > 1 {
             Some(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(options.threads)
+                    .num_threads(crate::search::cap_pool_threads(options.threads))
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
                     .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
@@ -928,7 +935,9 @@ impl NucleotideScanner {
     /// C: the per-query body of `serial_master` (hmmer/src/nhmmscan.c).
     pub fn scan(&self, query: &Sequence) -> HmmerResult<NucleotideScanResults> {
         crate::search::validate_target(query, &self.alphabet)?;
-        crate::util::simd_env::init();
+        // NucleotideScorer::score enters HMMER's floating point mode on each
+        // scoring thread; not here, since threads that rayon's global pool
+        // spawns on first use inherit the spawning thread's mode.
         let reverse = reverse_nucleotide_query(query, &self.alphabet, self.options.strands)?;
         let scorer = NucleotideScorer {
             alphabet: &self.alphabet,
@@ -1081,7 +1090,7 @@ impl NucleotideScorer<'_> {
             complement_hits_to_forward, search_sequence, LongTargetConfig, LongTargetCounters,
             LongTargetModel,
         };
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let abc = self.alphabet;
         let mut bg = self.background.clone();
         bg.set_filter(hmm.m, crate::pressed::filter_composition(&om.compo, abc.k));

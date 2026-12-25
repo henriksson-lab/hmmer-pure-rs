@@ -9,6 +9,11 @@ snapshots, tracehash notes and rejected optimization experiments are in git:
 
 - **All-X sequence queries**: the score-system lambda differs from C in the
   4th decimal (ill-conditioned Newton/Raphson solve).
+- **hmmpgmd: a request starting with a blank line** is taken as an empty
+  line of the Rust-only one-line text protocol and answered "BYE"; C skips
+  leading white space and parses the request.
+- **hmmpgmd `!shutdown`** waits at most 30 s for each worker to stop; C
+  waits indefinitely.
 - **hmmpgmd on non-Unix**: CPU times in search replies are zero. Unix
   replies use Easel's process CPU timing.
 

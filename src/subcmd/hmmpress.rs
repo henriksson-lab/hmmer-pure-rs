@@ -45,7 +45,7 @@ where
         &<Args as clap::CommandFactory>::command(),
         args.into_iter().map(Into::into).collect(),
     );
-    let args = Args::parse_from(args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(args);
 
     match press_database(&args) {
         Ok(summary) => {
@@ -82,10 +82,53 @@ where
             );
             std::process::ExitCode::SUCCESS
         }
-        Err(e) => {
+        Err(PressFailure::Open(e)) => e.fail(&args.hmmfile),
+        Err(PressFailure::Fail(message)) => crate::subcmd::p7_fail(message),
+        Err(PressFailure::Read(message)) => {
+            // hmmpress.c: "Working...    " is out, then `ERROR:` prints errbuf.
+            crate::subcmd::outp!("Working...    ");
+            let _ = io::stdout().flush();
+            eprintln!("{message}");
+            std::process::ExitCode::FAILURE
+        }
+        Err(PressFailure::Other(e)) => {
             eprintln!("Error: {}", e);
             std::process::ExitCode::FAILURE
         }
+    }
+}
+
+/// How `hmmpress` fails, by the way C reports it.
+#[derive(Debug)]
+enum PressFailure {
+    /// C: the `p7_Fail` calls after `p7_hmmfile_OpenNoDB`.
+    Open(crate::subcmd::HmmOpenError),
+    /// C: `p7_Fail(message)`.
+    Fail(String),
+    /// C: an `errbuf` message printed after "Working...    ".
+    Read(String),
+    Other(HmmerError),
+}
+
+impl From<HmmerError> for PressFailure {
+    fn from(e: HmmerError) -> Self {
+        Self::Other(e)
+    }
+}
+
+impl std::fmt::Display for PressFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Open(e) => f.write_str(e.errbuf()),
+            Self::Fail(m) | Self::Read(m) => f.write_str(m),
+            Self::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<io::Error> for PressFailure {
+    fn from(e: io::Error) -> Self {
+        Self::Other(e.into())
     }
 }
 
@@ -271,12 +314,14 @@ fn publish_new_sidecar(staged: &Path, path: &Path) -> HmmerResult<()> {
     }
 }
 
-fn press_database(args: &Args) -> HmmerResult<PressSummary> {
+fn press_database(args: &Args) -> Result<PressSummary, PressFailure> {
+    use crate::subcmd::HmmOpenError;
     if args.hmmfile.as_os_str() == "-" {
-        return Err(HmmerError::Format(
-            "Can't use - for <hmmfile> argument: can't index standard input".to_string(),
+        return Err(PressFailure::Fail(
+            "Can't use - for <hmmfile> argument: can't index standard input\n".to_string(),
         ));
     }
+    let name = args.hmmfile.display();
 
     let h3m = ssi::path_with_appended_suffix(&args.hmmfile, ".h3m");
     let h3f = ssi::path_with_appended_suffix(&args.hmmfile, ".h3f");
@@ -286,12 +331,34 @@ fn press_database(args: &Args) -> HmmerResult<PressSummary> {
     let destinations = [h3m.as_path(), h3f.as_path(), h3p.as_path(), h3i.as_path()];
     // Lock the input handle used by the reader. Both forms of hmmpress
     // use this same lock, and replacing sidecars leaves it in place.
-    let source = File::open(&args.hmmfile)?;
+    // C: p7_hmmfile_OpenNoDB (hmmpress.c:61-66).
+    let gzipped = args.hmmfile.extension().is_some_and(|ext| ext == "gz");
+    let source = File::open(&args.hmmfile).map_err(|_| {
+        PressFailure::Open(HmmOpenError::NotFound(if gzipped {
+            format!(".gz file {name} not found or not readable")
+        } else {
+            format!("HMM file {name} not found (nor an .h3m binary of it)")
+        }))
+    })?;
     source.lock()?;
-    let models = hmmfile::HmmReader::new(&source)?.require_uniform_binary_format();
+    let mut models = hmmfile::HmmReader::new(&source)?;
+    models
+        .check_format_tag()
+        .map_err(|e| PressFailure::Open(HmmOpenError::Format(e)))?;
+    // C rejects gzipped input here; Rust presses it (BUGS.md).
     if !args.force {
         check_absent_sidecars(&destinations)?;
     }
+    // hmmpress.c:107-110 reports a failure to read the next HMM.
+    let read_error = std::cell::RefCell::new(None);
+    let models = models.require_uniform_binary_format().map(|model| {
+        model.inspect_err(|e| {
+            read_error.replace(Some(crate::subcmd::hmm_read_error_message(
+                e,
+                &args.hmmfile,
+            )));
+        })
+    });
     let directory = args.hmmfile.parent().unwrap_or_else(|| Path::new("."));
     let mut staged = StagedPress::new(directory)?;
     let counts = {
@@ -306,7 +373,17 @@ fn press_database(args: &Args) -> HmmerResult<PressSummary> {
             &mut pfp,
             &mut ifp,
             &args.hmmfile,
-        )?;
+        )
+        .map_err(|e| match read_error.take() {
+            Some(message) => PressFailure::Read(message),
+            None => e.into(),
+        })?;
+        if counts.names == 0 {
+            // A file with no models presses into an unusable database.
+            return Err(PressFailure::Open(HmmOpenError::Format(
+                "File exists, but appears to be empty?".to_string(),
+            )));
+        }
         for w in [&mut mfp, &mut ffp, &mut pfp, &mut ifp] {
             w.flush()?;
         }

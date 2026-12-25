@@ -68,7 +68,7 @@ struct Args {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
     if args.hmmfile == std::path::Path::new("-") && args.seqfile == std::path::Path::new("-") {
         eprintln!(
             "ERROR: Either <hmmfile> or <seqfile> may be '-' (to read from stdin), but not both."
@@ -91,19 +91,26 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             "{} is not a recognized output MSA file format",
             args.outformat
         );
-        return std::process::ExitCode::from(2);
+        // C: cmdline_failure, which exits 1.
+        return std::process::ExitCode::FAILURE;
     };
 
     logsum::p7_flogsuminit();
 
-    let read_error = |e: crate::errors::HmmerError| -> ! {
-        eprintln!("Error reading HMM file: {}", e);
-        std::process::exit(1);
-    };
-    let mut hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| read_error(e));
-    let Some(hmm) = hmms.read().unwrap_or_else(|e| read_error(e)) else {
-        eprintln!("Error: no HMMs found in {}", args.hmmfile.display());
-        std::process::exit(1);
+    let mut hmms =
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile));
+    // hmmalign.c:151-154
+    let Some(hmm) = hmms.read().unwrap_or_else(|e| {
+        crate::subcmd::p7_fail(crate::subcmd::hmm_read_error_detailed(
+            &e,
+            &args.hmmfile,
+            None,
+        ))
+    }) else {
+        crate::subcmd::p7_fail(format!(
+            "Empty HMM file {}? No HMM data found.\n",
+            args.hmmfile.display()
+        ))
     };
     let hmm = &hmm;
     // hmmalign.c:138-153: an asserted alphabet must be the model's.

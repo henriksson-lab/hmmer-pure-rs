@@ -60,12 +60,8 @@ where
         &<Args as clap::CommandFactory>::command(),
         args.into_iter().map(Into::into).collect(),
     );
-    let args = Args::parse_from(args);
-    let model_path = crate::subcmd::resolve_hmm_cli_path(&args.hmmfile).unwrap_or_else(|error| {
-        eprintln!("Error reading HMM file: {error}");
-        std::process::exit(1);
-    });
-
+    let args = crate::subcmd::parse_cli::<Args, _, _>(args);
+    // Command-line checks come before C opens the HMM file (hmmfetch.c:88-115).
     if args.index {
         if args.key.is_some() {
             eprintln!("Error: --index takes only <hmmfile>");
@@ -75,6 +71,35 @@ where
             eprintln!("Can't use - with --index, can't index <stdin>.");
             std::process::exit(1);
         }
+    } else if args.key_file_mode {
+        let Some(ref keyfile) = args.key else {
+            eprintln!("Usage: hmmfetch -f <hmmfile> <keyfile>");
+            std::process::exit(1);
+        };
+        if args.hmmfile == std::path::Path::new("-") && keyfile == "-" {
+            eprintln!("Either <hmmfile> or <keyfile> can be - but not both.");
+            std::process::exit(1);
+        }
+    } else if args.key.is_none() {
+        eprintln!("Usage: hmmfetch <hmmfile> <key>");
+        std::process::exit(1);
+    }
+
+    // C: p7_hmmfile_Open (hmmfetch.c:120-123).
+    let model_path = crate::subcmd::resolve_hmm_cli_path_c(&args.hmmfile)
+        .unwrap_or_else(|e| e.fail(&args.hmmfile));
+    let mut models = Some(
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile)),
+    );
+    // C's `hfp->fname`, which the messages below name.
+    let fname = if args.hmmfile == std::path::Path::new("-") {
+        PathBuf::from("[STDIN]")
+    } else {
+        model_path.to_path_buf()
+    };
+    let mut open_fetch_models = || models.take().expect("HMM file is read once");
+
+    if args.index {
         match ssi::write_hmm_ssi_for_cli(&model_path) {
             Ok((ssi_path, names, accessions)) => {
                 crate::subcmd::outln!("Working...    done.");
@@ -105,6 +130,16 @@ where
                 );
                 std::process::exit(1);
             }
+            Err(hmmer_pure_rs::errors::HmmerError::Format(message))
+                if message.starts_with("SSI index ")
+                    && message.ends_with("already exists; delete or rename it") =>
+            {
+                crate::subcmd::esl_fatal(message)
+            }
+            Err(e @ hmmer_pure_rs::errors::HmmerError::Format(_)) => {
+                crate::subcmd::outp!("Working...    ");
+                crate::subcmd::fail_hmm_read(&e, &fname)
+            }
             Err(e) => {
                 eprintln!("Error creating SSI index: {}", e);
                 std::process::exit(1);
@@ -112,26 +147,21 @@ where
         }
     } else if args.key_file_mode {
         let Some(ref keyfile) = args.key else {
-            eprintln!("Usage: hmmfetch -f <hmmfile> <keyfile>");
-            std::process::exit(1);
+            unreachable!("checked above")
         };
-        if args.hmmfile == std::path::Path::new("-") && keyfile == "-" {
-            eprintln!("Either <hmmfile> or <keyfile> can be - but not both.");
-            std::process::exit(1);
-        }
         let mut out = BufWriter::new(open_output(args.output.as_ref()));
         let mut fetched = 0usize;
         if let Some((index_path, expected_path)) = sparse_index_path(&args.hmmfile, &model_path) {
             let mut index = open_index(&index_path, expected_path);
             let mut models = BufReader::new(
                 std::fs::File::open(&model_path)
-                    .unwrap_or_else(|e| fetch_read_error(e.into(), &args.hmmfile)),
+                    .unwrap_or_else(|e| crate::subcmd::fail_hmm_read(&e.into(), &fname)),
             );
             read_keys(keyfile, |key| {
-                let offset = find_offset(&mut index, &model_path, key);
+                let offset = find_offset(&mut index, &fname, key);
                 let hmm = check_indexed_hmm(
                     hmmfile::read_hmm_record_at(&mut models, offset),
-                    &model_path,
+                    &fname,
                     key,
                 );
                 write_model(&mut out, &hmm);
@@ -141,8 +171,9 @@ where
             let requested = read_keys(keyfile, |_| {});
             // Without the index the output follows model order, including
             // duplicate model names if present.
-            for record in open_fetch_models(&args.hmmfile) {
-                let hmm = record.unwrap_or_else(|error| fetch_read_error(error, &args.hmmfile));
+            for record in open_fetch_models() {
+                let hmm =
+                    record.unwrap_or_else(|error| crate::subcmd::fail_hmm_read(&error, &fname));
                 if requested.contains(hmm.name.as_str())
                     || hmm
                         .acc
@@ -162,26 +193,25 @@ where
         precreate_output(output_target(&args, Some(key)).as_ref());
         if let Some((index_path, expected_path)) = sparse_index_path(&args.hmmfile, &model_path) {
             let mut index = open_index(&index_path, expected_path);
-            let offset = find_offset(&mut index, &model_path, key);
+            let offset = find_offset(&mut index, &fname, key);
             let hmm = check_indexed_hmm(
                 hmmfile::read_hmm_file_record_at(&model_path, offset),
-                &model_path,
+                &fname,
                 key,
             );
             write_one(&args, key, &hmm);
             return std::process::ExitCode::SUCCESS;
         }
-        for record in open_fetch_models(&args.hmmfile) {
-            let hmm = record.unwrap_or_else(|error| fetch_read_error(error, &args.hmmfile));
+        for record in open_fetch_models() {
+            let hmm = record.unwrap_or_else(|error| crate::subcmd::fail_hmm_read(&error, &fname));
             if hmm.name == *key || hmm.acc.as_deref() == Some(key) {
                 write_one(&args, key, &hmm);
                 return std::process::ExitCode::SUCCESS;
             }
         }
-        missing_model(&args.hmmfile, key);
+        crate::subcmd::p7_fail(format!("HMM {key} not found in file {}\n", fname.display()));
     } else {
-        eprintln!("Usage: hmmfetch <hmmfile> <key>");
-        std::process::exit(1);
+        unreachable!("checked above")
     }
     std::process::ExitCode::SUCCESS
 }
@@ -218,26 +248,12 @@ fn find_offset(index: &mut ssi::SparseIndex<'_>, path: &Path, key: &str) -> u64 
         .unwrap_or_else(|| missing_model(path, key))
 }
 
+/// C: onefetch (hmmfetch.c), a key the SSI index does not hold.
 fn missing_model(path: &Path, key: &str) -> ! {
-    eprintln!("Error: HMM '{}' not found in {}", key, path.display());
-    std::process::exit(1);
-}
-
-fn open_fetch_models(path: &Path) -> hmmfile::HmmReader<'static> {
-    crate::subcmd::open_hmm_models(path).unwrap_or_else(|error| fetch_read_error(error, path))
-}
-
-fn fetch_read_error(error: crate::errors::HmmerError, path: &Path) -> ! {
-    if matches!(&error, crate::errors::HmmerError::Format(message) if message.contains("mixed alphabets"))
-    {
-        eprintln!(
-            "Error reading HMM file: HMM file {} contains different alphabets",
-            path.display()
-        );
-    } else {
-        eprintln!("Error reading HMM file: {error}");
-    }
-    std::process::exit(1);
+    crate::subcmd::p7_fail(format!(
+        "HMM {key} not found in SSI index for file {}\n",
+        path.display()
+    ))
 }
 
 fn write_one(args: &Args, key: &str, hmm: &hmmer_pure_rs::Hmm) {
@@ -265,10 +281,7 @@ fn check_indexed_hmm(
     path: &Path,
     key: &str,
 ) -> hmmer_pure_rs::Hmm {
-    let hmm = result.unwrap_or_else(|e| {
-        eprintln!("Error reading indexed HMM record: {}", e);
-        std::process::exit(1);
-    });
+    let hmm = result.unwrap_or_else(|e| crate::subcmd::fail_hmm_read(&e, path));
     if hmm.name != key && hmm.acc.as_deref() != Some(key) {
         eprintln!(
             "Error: SSI index for '{}' points to HMM '{}' in {}",
@@ -301,11 +314,9 @@ fn read_keys(path: &str, mut on_key: impl FnMut(&str)) -> HashSet<String> {
                 continue;
             };
             if !seen.insert(key.to_string()) {
-                eprintln!(
-                    "Error: key {} occurs more than once in key file {}",
-                    key, path
-                );
-                std::process::exit(1);
+                crate::subcmd::p7_fail(format!(
+                    "HMM key {key} occurs more than once in file {path}\n"
+                ));
             }
             on_key(key);
         }

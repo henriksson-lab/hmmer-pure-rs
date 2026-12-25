@@ -2789,7 +2789,7 @@ pub(crate) fn define_domains(
     long_target: bool,
     do_null2: bool,
 ) -> HmmerResult<(Vec<Domain>, f32, f32, f32, DomainDefinitionStats)> {
-    crate::logsum::p7_flogsuminit();
+    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let mut simd_scratch_storage = DomainSimdScratch::new();
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]

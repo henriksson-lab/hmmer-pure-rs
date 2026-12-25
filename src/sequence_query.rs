@@ -109,6 +109,8 @@ pub struct SequenceModelBuilder {
     builder: Builder,
     alphabet: Alphabet,
     background: Bg,
+    /// An invalid [`Self::with_window`] setting, reported by [`Self::build`].
+    window_error: Option<&'static str>,
 }
 
 impl SequenceModelBuilder {
@@ -159,6 +161,7 @@ impl SequenceModelBuilder {
             builder,
             alphabet: abc,
             background: bg,
+            window_error: None,
         })
     }
 
@@ -177,17 +180,30 @@ impl SequenceModelBuilder {
     ///
     /// Set nucleotide window settings (`--w_length`, `--w_beta`); see
     /// [`Builder::with_window`]. No effect on protein models.
+    ///
+    /// A window length of 3 or less, or a beta outside `[0, 1]` (NaN
+    /// included), makes [`Self::build`] return [`HmmerError::InvalidArg`].
     pub fn with_window(mut self, w_len: Option<i32>, w_beta: Option<f64>) -> Self {
+        self.window_error = if w_len.is_some_and(|w| w <= 3) {
+            Some("window length must be greater than 3")
+        } else if w_beta.is_some_and(|b| !(0.0..=1.0).contains(&b)) {
+            Some("window beta must be in [0, 1]")
+        } else {
+            None
+        };
         self.builder = self.builder.with_window(w_len, w_beta);
         self
     }
 
     /// Build and calibrate the model for `query`, named after it.
     ///
-    /// C: p7_SingleBuilder (hmmer/src/p7_builder.c). An empty query returns
-    /// [`HmmerError::InvalidArg`]; calibration failures return
+    /// C: p7_SingleBuilder (hmmer/src/p7_builder.c). An empty query or an
+    /// invalid window setting returns [`HmmerError::InvalidArg`]; calibration failures return
     /// [`HmmerError::General`].
     pub fn build(&self, query: &Sequence) -> HmmerResult<Hmm> {
+        if let Some(message) = self.window_error {
+            return Err(HmmerError::InvalidArg(message.into()));
+        }
         crate::search::validate_target(query, &self.alphabet)?;
         if query.n == 0 {
             // phmmer.c/jackhmmer.c skip zero-length queries; a model needs

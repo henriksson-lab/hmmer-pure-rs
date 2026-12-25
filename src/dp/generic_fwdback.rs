@@ -66,7 +66,8 @@ fn g_forward_impl<const ROLLING: bool, const HYBRID: bool>(
         f32::NEG_INFINITY
     };
 
-    crate::logsum::p7_flogsuminit();
+    // Restores the caller's floating point mode on return.
+    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
 
     // Initialization of row 0
     gx.set_xmx(0, P7G_N, 0.0);

@@ -859,6 +859,10 @@ impl Pipeline {
     /// residues, or holds a code outside the model's alphabet; and an
     /// error if a DP matrix for this target cannot be sized (size overflow)
     /// or the model alphabet is unknown.
+    ///
+    /// Scoring runs in HMMER's floating point mode (subnormals flushed to
+    /// zero, as C's `impl_Init`); the calling thread's mode is restored
+    /// before returning.
     pub fn run(
         &mut self,
         gm: &mut Profile,
@@ -870,6 +874,7 @@ impl Pipeline {
     ) -> HmmerResult<bool> {
         check_model_inputs(gm, om, bg, hmm)?;
         check_target_codes(sq, gm.abc_kp)?;
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         self.run_prechecked(gm, om, bg, hmm, sq, th)
     }
 
@@ -1519,7 +1524,7 @@ pub(crate) fn check_model_inputs_with_alphabet(
 }
 
 /// C: none (Rust-only). Check that `sq` holds `sq.n` residues at
-/// `dsq[1..=n]` (at most `i32::MAX`) and that each is a code of an alphabet
+/// `dsq[1..=n]` (at most `i32::MAX`) plus both sentinel slots, and that each is a code of an alphabet
 /// of `kp` codes, so it indexes the profiles' per-residue tables.
 pub(crate) fn check_target_codes(sq: &Sequence, kp: usize) -> HmmerResult<()> {
     use crate::errors::HmmerError;
@@ -1528,9 +1533,15 @@ pub(crate) fn check_target_codes(sq: &Sequence, kp: usize) -> HmmerResult<()> {
             "target length exceeds i32::MAX residues".into(),
         ));
     }
-    let Some(residues) = sq.n.checked_add(2).and_then(|end| sq.dsq.get(1..end - 1)) else {
+    // Residues at dsq[1..=n] and the trailing sentinel slot at dsq[n + 1],
+    // which domain definition reads.
+    let Some(residues) =
+        sq.n.checked_add(2)
+            .filter(|&end| sq.dsq.len() >= end)
+            .and_then(|end| sq.dsq.get(1..end - 1))
+    else {
         return Err(HmmerError::InvalidArg(
-            "target has fewer residue codes than its length".into(),
+            "target must hold n + 2 codes (n residues and two sentinels)".into(),
         ));
     };
     if residues

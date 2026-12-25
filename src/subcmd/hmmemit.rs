@@ -129,18 +129,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     // and `-N` incompatibilities are enforced by clap attributes on `Args`.
     let matches = match Args::command().try_get_matches_from(&args) {
         Ok(m) => m,
-        Err(e) => {
-            e.print().ok();
-            std::process::exit(2);
-        }
+        Err(e) => crate::subcmd::exit_clap_error(e),
     };
     let given = |id: &str| matches.value_source(id) == Some(ValueSource::CommandLine);
     let args = match Args::from_arg_matches(&matches) {
         Ok(a) => a,
-        Err(e) => {
-            e.print().ok();
-            std::process::exit(2);
-        }
+        Err(e) => crate::subcmd::exit_clap_error(e),
     };
 
     // C: `-L` reqs `-p`; `--minl`/`--minu` reqs `-C`. Enforced on presence.
@@ -153,18 +147,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         std::process::exit(1);
     }
 
-    let hmms = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM file: {}", e);
-        std::process::exit(1);
-    });
-    let mut hmms = hmms.peekable();
-    if hmms.peek().is_none() {
-        eprintln!(
-            "Empty HMM file {}? No HMM data found.",
-            args.hmmfile.display()
-        );
-        std::process::exit(1);
-    }
+    let hmms =
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile));
 
     let mut outfile = args.outfile.as_ref().map(|p| {
         std::fs::File::create(p).unwrap_or_else(|e| {
@@ -194,14 +178,20 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         eprintln!("Error: {}", crate::subcmd::error_detail(&e));
         std::process::exit(1);
     };
+    let mut first_abc = None;
     for hmm in hmms {
         let h = match hmm {
             Ok(h) => h,
             Err(error) => {
-                eprintln!("Error reading HMM file: {error}");
-                return std::process::ExitCode::FAILURE;
+                let _ = out.flush();
+                crate::subcmd::esl_fatal(crate::subcmd::hmm_read_error_detailed(
+                    &error,
+                    &args.hmmfile,
+                    first_abc,
+                ))
             }
         };
+        first_abc.get_or_insert(h.abc_type);
         if args.consensus {
             let seq = consensus(&h).unwrap_or_else(|e| fail(e));
             write_fasta(out, &format!("{}-consensus", h.name), &seq);

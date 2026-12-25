@@ -124,7 +124,7 @@ struct Args {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
 
     // Validate the options before reading the input, in C's order.
     if let Err(msg) = validate_bin_length(args.bin_length) {

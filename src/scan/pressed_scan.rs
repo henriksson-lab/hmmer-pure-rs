@@ -244,7 +244,6 @@ impl PressedScanner {
     }
 
     fn new_worker(&self, _query: &Sequence) -> ProteinScanWorker {
-        crate::util::simd_env::init();
         ProteinScanWorker {
             pipeline: self.pipeline.worker(),
             #[cfg(all(
@@ -267,7 +266,9 @@ impl PressedScanner {
     pub(crate) fn scan(&mut self, query: &Sequence) -> HmmerResult<ScanResults> {
         crate::search::validate_cli_comparison_length(query)?;
         crate::search::validate_target(query, &self.alphabet)?;
-        crate::util::simd_env::init();
+        // Scoring enters HMMER's floating point mode per model, on the thread
+        // that scores it; not here, since threads a rayon pool spawns on first
+        // use inherit the spawning thread's mode.
         self.models.filters.rewind()?;
         let mut th = TopHits::new();
         let mut structure = HashMap::new();
@@ -298,6 +299,8 @@ impl PressedScanner {
                     .par_iter()
                     .enumerate()
                     .map(|(i, msv)| {
+                        // Runs on pool threads this scanner may not own.
+                        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
                         let index = rayon::current_thread_index().unwrap_or(0);
                         let mut slot = workers[index].lock().map_err(|_| {
                             HmmerError::Internal("pressed scan worker lock poisoned".into())
@@ -310,7 +313,10 @@ impl PressedScanner {
                 batch
                     .iter()
                     .enumerate()
-                    .map(|(i, msv)| self.score(msv, query, first_model + i, &mut worker))
+                    .map(|(i, msv)| {
+                        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
+                        self.score(msv, query, first_model + i, &mut worker)
+                    })
                     .collect()
             };
             for result in results {
@@ -527,7 +533,7 @@ impl PressedNucleotideScanner {
         let pool = if workers > 0 {
             Some(
                 rayon::ThreadPoolBuilder::new()
-                    .num_threads(workers)
+                    .num_threads(crate::search::cap_pool_threads(workers))
                     .start_handler(|_| crate::util::simd_env::init())
                     .build()
                     .map_err(|e| HmmerError::Internal(format!("thread pool: {e}")))?,
@@ -559,7 +565,6 @@ impl PressedNucleotideScanner {
 
     pub(crate) fn scan(&mut self, query: &Sequence) -> HmmerResult<NucleotideScanResults> {
         crate::search::validate_target(query, &self.alphabet)?;
-        crate::util::simd_env::init();
         let reverse = reverse_nucleotide_query(query, &self.alphabet, self.options.strands)?;
         self.models.filters.rewind()?;
         let mut th = TopHits::new();
@@ -574,7 +579,10 @@ impl PressedNucleotideScanner {
             }
             models += batch.len() as u64;
             nodes += batch.iter().map(|record| record.m as u64).sum::<u64>();
-            let score = |msv| self.score(msv, query, reverse.as_ref());
+            let score = |msv| {
+                let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
+                self.score(msv, query, reverse.as_ref())
+            };
             let results = match &self.pool {
                 Some(pool) => pool.install(|| batch.par_iter().map(score).collect()),
                 None => batch.iter().map(score).collect::<Vec<_>>(),

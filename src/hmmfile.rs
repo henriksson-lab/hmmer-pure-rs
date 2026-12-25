@@ -51,21 +51,34 @@ pub(crate) fn read_capped_text_line<B: BufRead>(
         }
     }
 
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| HmmerError::Format("Input line is not valid UTF-8".to_string()))
+    // C reads lines as bytes: text in a free-text field (NAME, DESC, COM,
+    // DATE, ...) need not be UTF-8, e.g. a Latin-1 accented letter. The
+    // fields are `String`s, so an invalid sequence becomes U+FFFD; the
+    // structural tokens are ASCII and parse unchanged.
+    Ok(Some(match String::from_utf8(bytes) {
+        Ok(line) => line,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }))
 }
 
 struct CappedLineReader<B: BufRead> {
     reader: B,
+    /// A line read by [`Self::peek_line`] and not yet consumed.
+    peeked: Option<String>,
 }
 
 impl<B: BufRead> CappedLineReader<B> {
     fn new(reader: B) -> Self {
-        Self { reader }
+        Self {
+            reader,
+            peeked: None,
+        }
     }
 
     fn next_line(&mut self) -> HmmerResult<Option<String>> {
+        if let Some(line) = self.peeked.take() {
+            return Ok(Some(line));
+        }
         // esl_fileparser_NextLine skips blank and comment-only lines.
         while let Some(line) = read_capped_text_line(&mut self.reader, MAX_ASCII_HMM_LINE_LEN)? {
             let trimmed = line.trim_start();
@@ -74,6 +87,15 @@ impl<B: BufRead> CappedLineReader<B> {
             }
         }
         Ok(None)
+    }
+
+    /// The next significant line, left to be returned by [`Self::next_line`].
+    #[cfg(feature = "cli")]
+    fn peek_line(&mut self) -> HmmerResult<Option<&str>> {
+        if self.peeked.is_none() {
+            self.peeked = self.next_line()?;
+        }
+        Ok(self.peeked.as_deref())
     }
 }
 
@@ -331,6 +353,38 @@ impl<'a> HmmReader<'a> {
     pub(crate) fn require_uniform_binary_format(mut self) -> Self {
         self.require_uniform_binary_format = true;
         self
+    }
+
+    /// C: p7_hmmfile_Open steps 6-7 (hmmer/src/p7_hmmfile.c). Check that
+    /// the input is a binary HMM file or starts with a known ASCII format
+    /// tag, without consuming a record. The error is C's `errbuf` text.
+    #[cfg(feature = "cli")]
+    pub(crate) fn check_format_tag(&mut self) -> Result<(), String> {
+        let HmmSource::Ascii(lines) = &mut self.source else {
+            return Ok(());
+        };
+        let line = match lines.peek_line() {
+            Ok(Some(line)) => line,
+            Ok(None) => return Err("File exists, but appears to be empty?".to_string()),
+            Err(e) => return Err(e.to_string()),
+        };
+        let tag = line.split_ascii_whitespace().next().unwrap_or_default();
+        const TAGS: [&str; 7] = [
+            "HMMER3/f",
+            "HMMER3/e",
+            "HMMER3/d",
+            "HMMER3/c",
+            "HMMER3/b",
+            "HMMER3/a",
+            HMMER2_ASCII_MAGIC,
+        ];
+        if TAGS.contains(&tag) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Format tag is '{tag}': unrecognized.\nCurrent H3 format is 'HMMER3/f'. Previous H2/H3 formats also supported."
+            ))
+        }
     }
 
     /// Read the next HMM, or `None` at the end of the input.
@@ -2592,6 +2646,23 @@ mod tests {
             matches!(&err, HmmerError::Format(msg) if msg.contains("mixed HMMER3 format versions")),
             "{err}"
         );
+    }
+
+    #[test]
+    fn non_utf8_free_text_is_read_lossily() {
+        // C reads bytes: a Latin-1 letter in DESC does not reject the file.
+        let mut bytes = include_str!("../test_data/Globin_pfam.hmm")
+            .replace("DESC  Globin", "DESC  Globn")
+            .into_bytes();
+        let at = bytes.windows(10).position(|w| w == b"DESC  Glob").unwrap() + 10;
+        bytes.insert(at, 0xe9);
+        let hmms = read_hmms(BufReader::new(bytes.as_slice())).unwrap();
+        assert_eq!(hmms[0].desc.as_deref(), Some("Glob\u{fffd}n"));
+        let hmms: Vec<Hmm> = HmmReader::from_bytes(&bytes)
+            .unwrap()
+            .collect::<HmmerResult<_>>()
+            .unwrap();
+        assert_eq!(hmms[0].desc.as_deref(), Some("Glob\u{fffd}n"));
     }
 
     #[test]

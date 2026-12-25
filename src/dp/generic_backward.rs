@@ -56,7 +56,8 @@ pub(crate) fn g_backward_unchecked(dsq: &[Dsq], l: usize, gm: &Profile, gx: &mut
         f32::NEG_INFINITY
     };
 
-    crate::logsum::p7_flogsuminit();
+    // Restores the caller's floating point mode on return.
+    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
 
     // Initialize row L
     gx.set_xmx(l, P7G_J, f32::NEG_INFINITY);

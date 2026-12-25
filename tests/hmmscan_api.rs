@@ -139,7 +139,7 @@ fn cli_rejects_an_incomplete_pressed_index_before_searching() {
         "{}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Error reading HMM database"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains(".h3i file unrecognized"));
 }
 
 #[test]
@@ -389,5 +389,5 @@ fn cli_checks_cutoffs_only_for_models_that_pass_early_filters() {
     let output = run("0");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("GA cutoff not set in model for model unrelated"));
+        .contains("GA bit thresholds unavailable on model unrelated"));
 }

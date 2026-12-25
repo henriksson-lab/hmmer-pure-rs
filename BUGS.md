@@ -109,3 +109,78 @@ complete set first so a malformed model or index leaves an existing database
 usable. Forced replacement requires existing sidecars to be regular files,
 since publication replaces their directory entries. C follows symlinks when
 opening sidecars for writing.
+
+## No `# CPU time:` / `# Mc/sec:` footer
+
+C ends search reports with timing lines. They change on every run, so the
+Rust programs leave them out; everything else in the statistics block is
+written as C writes it.
+
+## The `# Date:` line is in UTC
+
+C formats the date at the end of tabular output with `ctime`, in the local
+time zone. Rust formats the same fields in UTC, so the line does not depend
+on the machine's time zone setting.
+
+## A truncated last record is an error
+
+When an HMM file lacks the final `//`, an HMMER2 file is cut short, or a
+gzipped input ends mid-stream, C silently drops the incomplete record (or
+warns about the gzip stream) and exits 0. Rust reports the truncation and
+exits 1, so a damaged database is not mistaken for a smaller one.
+
+## Inputs that crash C are errors
+
+Where C aborts or crashes, Rust returns an ordinary error (exit 1): a
+target longer than 100,000 residues, HMMs with impossible sizes, empty
+`.h3p` files, Phylip files with zero sequences, writes to a full disk, and
+an FM index built with `makehmmerdb --fwd_only`. `hmmbuild --eentexp` and
+`hmmsim --fwd` on a one-node model, which C aborts on, produce a result.
+
+## nhmmer `--qsingle_seqs`: rare one-step PP differences
+
+When the query is built from single sequences, a posterior-probability
+character in an alignment's PP line can differ by one step at the `*`/`9`
+boundary (2 of about 22,000 lines in an audit). This is floating-point
+noise in building the single-sequence model; hits, scores and coordinates
+are identical.
+
+## hmmpgmd: error replies and request framing
+
+- C answers "Incorrect number of command line arguments." and "A HMM cannot
+  be used to search a hmm database" with status 0, because the status
+  variable still holds an earlier result, so a client reads the message as
+  search results. Rust sends the same text with status 1 (eslFAIL).
+- When a client's search options fail to parse, the C master reads the
+  error buffer through a NULL pointer and crashes. Rust replies with status
+  15 (eslESYNTAX) and "Failed to parse options string: <message>", the
+  message Easel's getopts produces.
+- C treats whatever one `read()` returns as one request when it ends in
+  `//`, so two requests sent without waiting get one reply. Rust answers
+  each request in order.
+- Rust refuses a request larger than 64 MiB (C has no limit) with status 1,
+  then reads and discards the rest so the client receives the error.
+
+## Non-UTF-8 text in HMM files
+
+C reads the text fields of an HMM file (NAME, DESC, COM, ...) as bytes.
+The Rust reader accepts non-UTF-8 bytes there but stores the fields as
+Unicode, replacing each invalid byte with U+FFFD, so `hmmconvert` and
+`hmmfetch` write `EF BF BD` where C copies the original byte.
+
+## HMM file error details
+
+- A non-empty HMM file holding only blank or comment lines is reported as
+  "File exists, but appears to be empty?"; C reports an internal
+  fileparser error.
+- hmmemit and hmmalign show the parser's own reason after "Bad file format
+  in HMM file X:"; the Rust wording of that reason differs from C's.
+- When `hmmpress` or `hmmfetch --index` fails on a malformed file, C leaves
+  an empty `.h3i` or `.ssi` behind; Rust leaves nothing (except for the
+  mixed-alphabet `hmmfetch --index` case, which copies C).
+
+## `# Option settings:` starts with the program name
+
+The provenance line at the end of tabular output starts with the program
+name (`hmmsearch`), not the full path the program was run as. The options
+follow in C's option-table order, as `esl_opt_SpoofCmdline` writes them.

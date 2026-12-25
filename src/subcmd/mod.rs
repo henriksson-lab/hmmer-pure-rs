@@ -37,48 +37,311 @@ pub mod nhmmer;
 pub mod nhmmscan;
 pub mod phmmer;
 
+/// C: esl_getopts_Create / esl_opt_ProcessCmdline failures (easel/esl_getopts.c)
+///
+/// Parse a subcommand's arguments with clap. Every command-line error exits
+/// with status 1, as Easel's getopts does (clap would exit 2); clap's
+/// wording is kept. `-h`/`--help` and `--version` print to stdout and exit 0.
+pub(crate) fn parse_cli<P, I, T>(args: I) -> P
+where
+    P: clap::Parser,
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    P::try_parse_from(args).unwrap_or_else(|e| exit_clap_error(e))
+}
+
+/// C: none (Rust-only). Report a clap error and exit as [`parse_cli`] does.
+pub(crate) fn exit_clap_error(e: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    match e.kind() {
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => e.exit(),
+        _ => {
+            let _ = e.print();
+            std::process::exit(1)
+        }
+    }
+}
+
+/// Why the CLI could not open an HMM file, with the text C's
+/// `p7_hmmfile_Open` leaves in its `errbuf`.
+#[derive(Debug)]
+pub(crate) enum HmmOpenError {
+    /// C `eslENOTFOUND`: the file (or a pressed sidecar) does not exist.
+    NotFound(String),
+    /// C `eslEFORMAT`: the file exists but is not a recognisable HMM file.
+    Format(String),
+}
+
+impl HmmOpenError {
+    /// The C `errbuf` text.
+    pub(crate) fn errbuf(&self) -> &str {
+        match self {
+            Self::NotFound(m) | Self::Format(m) => m,
+        }
+    }
+
+    /// C: the `p7_Fail` calls after `p7_hmmfile_Open` in hmmsearch.c,
+    /// hmmstat.c, hmmconvert.c, hmmpress.c, hmmfetch.c, hmmemit.c,
+    /// hmmalign.c and hmmlogo.c.
+    pub(crate) fn fail(&self, path: &std::path::Path) -> ! {
+        let name = path.display();
+        match self {
+            Self::NotFound(m) => p7_fail(format!(
+                "File existence/permissions problem in trying to open HMM file {name}.\n{m}\n"
+            )),
+            Self::Format(m) => p7_fail(format!(
+                "File format problem in trying to open HMM file {name}.\n{m}\n"
+            )),
+        }
+    }
+}
+
+impl From<HmmOpenError> for crate::errors::HmmerError {
+    fn from(e: HmmOpenError) -> Self {
+        match e {
+            HmmOpenError::NotFound(m) => {
+                Self::Io(std::io::Error::new(std::io::ErrorKind::NotFound, m))
+            }
+            HmmOpenError::Format(m) => Self::Format(m),
+        }
+    }
+}
+
+/// Whether a reader error is C's `eslEINCOMPAT` from `p7_hmmfile_Read`: a
+/// record whose alphabet differs from the first record's.
+pub(crate) fn is_mixed_alphabet_error(e: &crate::errors::HmmerError) -> bool {
+    use crate::errors::HmmerError;
+    matches!(e, HmmerError::Format(m) | HmmerError::Alphabet(m)
+        if m.contains("mixed alphabets") || m.contains("different alphabets"))
+}
+
+/// C: the `switch (hstatus)` after the HMM read loop of hmmsearch.c,
+/// hmmconvert.c, hmmfetch.c, hmmsim.c, hmmscan.c, nhmmer.c: the one-line
+/// message for a failure to read the next HMM from `path`.
+pub(crate) fn hmm_read_error_message(
+    e: &crate::errors::HmmerError,
+    path: &std::path::Path,
+) -> String {
+    if is_mixed_alphabet_error(e) {
+        format!("HMM file {} contains different alphabets", path.display())
+    } else if matches!(e, crate::errors::HmmerError::Io(_)) {
+        format!("Unexpected error in reading HMMs from {}", path.display())
+    } else {
+        format!("bad file format in HMM file {}", path.display())
+    }
+}
+
+/// C: p7_pli_NewModelThresholds (hmmer/src/p7_pipeline.c), as the search
+/// programs report it with `p7_Fail(pli->errbuf)`: `cutoff` is "GA", "TC"
+/// or "NC".
+pub(crate) fn fail_missing_cutoff(cutoff: &str, model: &str) -> ! {
+    p7_fail(format!(
+        "{cutoff} bit thresholds unavailable on model {model}\n"
+    ))
+}
+
+/// The cutoff named by `--cut_ga`/`--cut_tc`/`--cut_nc`, if one was given.
+pub(crate) fn cutoff_name(ga: bool, tc: bool, nc: bool) -> Option<&'static str> {
+    if ga {
+        Some("GA")
+    } else if tc {
+        Some("TC")
+    } else if nc {
+        Some("NC")
+    } else {
+        None
+    }
+}
+
+/// The model named in a `MissingCutoff` error that ends in "for model X".
+pub(crate) fn missing_cutoff_model(e: &crate::errors::HmmerError) -> Option<String> {
+    match e {
+        crate::errors::HmmerError::MissingCutoff(m) => m
+            .rsplit_once(" for model ")
+            .map(|(_, name)| name.to_string()),
+        _ => None,
+    }
+}
+
+/// C: esl_abc_DecodeType (easel/esl_alphabet.c).
+pub(crate) fn abc_decode_type(abc: crate::alphabet::AlphabetType) -> &'static str {
+    use crate::alphabet::AlphabetType;
+    match abc {
+        AlphabetType::Amino => "amino",
+        AlphabetType::Dna => "DNA",
+        AlphabetType::Rna => "RNA",
+        AlphabetType::Unknown => "unknown",
+    }
+}
+
+/// C: the read-loop messages of hmmemit.c and hmmalign.c, which also show
+/// the parser's own message (`hfp->errbuf`). `first_abc` is the alphabet
+/// of the first HMM, named when a later one differs.
+pub(crate) fn hmm_read_error_detailed(
+    e: &crate::errors::HmmerError,
+    path: &std::path::Path,
+    first_abc: Option<crate::alphabet::AlphabetType>,
+) -> String {
+    match first_abc {
+        Some(abc) if is_mixed_alphabet_error(e) => format!(
+            "HMM in {} is not in the expected {} alphabet\n",
+            path.display(),
+            abc_decode_type(abc)
+        ),
+        _ => format!(
+            "Bad file format in HMM file {}:\n{}\n",
+            path.display(),
+            error_detail(e)
+        ),
+    }
+}
+
+/// C `p7_Fail` with [`hmm_read_error_message`].
+pub(crate) fn fail_hmm_read(e: &crate::errors::HmmerError, path: &std::path::Path) -> ! {
+    p7_fail(hmm_read_error_message(e, path))
+}
+
+/// C `esl_fatal` with [`hmm_read_error_message`] (hmmstat.c).
+pub(crate) fn fatal_hmm_read(e: &crate::errors::HmmerError, path: &std::path::Path) -> ! {
+    esl_fatal(hmm_read_error_message(e, path))
+}
+
 /// HMMER prefers a pressed model file over its ASCII source, even when the
 /// source has been removed. Keep that CLI lookup separate from library
 /// readers that open the exact path given by their caller.
-pub(crate) fn resolve_hmm_cli_path(
+///
+/// C: p7_hmmfile_Open steps 1-5 (hmmer/src/p7_hmmfile.c): find the file to
+/// read (`<path>.h3m` when it exists) and check a pressed database's other
+/// parts, failing with C's `errbuf` text.
+pub(crate) fn resolve_hmm_cli_path_c(
     path: &std::path::Path,
-) -> crate::errors::HmmerResult<std::borrow::Cow<'_, std::path::Path>> {
+) -> Result<std::borrow::Cow<'_, std::path::Path>, HmmOpenError> {
     use std::borrow::Cow;
     use std::fs::File;
 
-    if path == std::path::Path::new("-") || path.extension().is_some_and(|ext| ext == "gz") {
+    if path == std::path::Path::new("-") {
+        return Ok(Cow::Borrowed(path));
+    }
+    if path.extension().is_some_and(|ext| ext == "gz") {
+        if File::open(path).is_err() {
+            return Err(HmmOpenError::NotFound(format!(
+                ".gz file {} not found or not readable",
+                path.display()
+            )));
+        }
         return Ok(Cow::Borrowed(path));
     }
 
     let [h3f, h3p, h3i, h3m] = crate::pressed::pressed_sidecar_paths(path);
-    if !h3m.try_exists()? {
+    if File::open(&h3m).is_err() {
+        if File::open(path).is_err() {
+            return Err(HmmOpenError::NotFound(format!(
+                "HMM file {} not found (nor an .h3m binary of it)",
+                path.display()
+            )));
+        }
+        // An SSI index is optional, but one that exists must be readable.
+        let ssi = crate::ssi::path_with_appended_suffix(path, ".ssi");
+        if File::open(&ssi).is_ok() && crate::ssi::check_ssi_header(&ssi).is_err() {
+            return Err(HmmOpenError::Format(format!(
+                "a {}.ssi file exists (an SSI index), but its SSI format is not recognized",
+                path.display()
+            )));
+        }
         return Ok(Cow::Borrowed(path));
     }
-    for sidecar in [h3f, h3p] {
-        File::open(&sidecar).map_err(|error| {
-            crate::errors::HmmerError::Io(std::io::Error::new(
-                error.kind(),
-                format!(
-                    "Opened pressed HMM file {}, but could not read {}: {error}",
-                    h3m.display(),
-                    sidecar.display()
-                ),
-            ))
-        })?;
+    for (sidecar, suffix) in [(h3f, "h3f"), (h3p, "h3p")] {
+        if File::open(&sidecar).is_err() {
+            return Err(HmmOpenError::NotFound(format!(
+                "Opened {}, a pressed HMM file; but no .{suffix} file found",
+                h3m.display()
+            )));
+        }
     }
-    crate::ssi::check_ssi_header(&h3i)?;
+    if File::open(&h3i).is_err() {
+        return Err(HmmOpenError::NotFound(format!(
+            "Opened {}, a pressed HMM file; but no .h3i file found",
+            h3m.display()
+        )));
+    }
+    if crate::ssi::check_ssi_header(&h3i).is_err() {
+        return Err(HmmOpenError::Format(format!(
+            "Opened {}, a pressed HMM file; but format of its .h3i file unrecognized",
+            h3m.display()
+        )));
+    }
     Ok(Cow::Owned(h3m))
 }
 
+/// C: p7_hmmfile_Open (hmmer/src/p7_hmmfile.c), as the CLI programs use it:
+/// open `path` (`-` is stdin; a pressed `.h3m` is preferred), and check that
+/// it starts with a known format tag. An empty file (or one holding only
+/// blank and comment lines) fails as C's does: "File exists, but appears to
+/// be empty?".
 pub(crate) fn open_hmm_models(
     path: &std::path::Path,
-) -> crate::errors::HmmerResult<crate::hmmfile::HmmReader<'static>> {
-    let reader = if path == std::path::Path::new("-") {
+) -> Result<crate::hmmfile::HmmReader<'static>, HmmOpenError> {
+    let opened = if path == std::path::Path::new("-") {
         crate::hmmfile::HmmReader::new(std::io::stdin().lock())
     } else {
-        crate::hmmfile::HmmReader::open(&resolve_hmm_cli_path(path)?)
-    }?;
+        crate::hmmfile::HmmReader::open(&resolve_hmm_cli_path_c(path)?)
+    };
+    let mut reader = opened.map_err(|e| match e {
+        crate::errors::HmmerError::Io(io) if io.kind() == std::io::ErrorKind::NotFound => {
+            HmmOpenError::NotFound(format!(
+                "HMM file {} not found (nor an .h3m binary of it)",
+                path.display()
+            ))
+        }
+        other => HmmOpenError::Format(error_detail(&other)),
+    })?;
+    reader.check_format_tag().map_err(HmmOpenError::Format)?;
     Ok(reader.require_uniform_binary_format())
+}
+
+/// C: the `p7_hmmfile_Open(cfg->hmmfile, p7_HMMDBENV, ...)` checks of
+/// hmmscan.c and nhmmscan.c. `user` is the `<hmmdb>` argument, `database`
+/// the file found for it (see [`resolve_scan_database_path`]). Fails as C
+/// does unless `database` is a complete pressed database.
+pub(crate) fn check_scan_database_cli(user: &std::path::Path, database: &std::path::Path) {
+    let name = user.display();
+    let fail = |e: HmmOpenError| -> ! {
+        match e {
+            HmmOpenError::NotFound(m) => {
+                let m = if m.starts_with("HMM file ") {
+                    format!("HMM file {name} not found (nor an .h3m binary of it); also looked in PFAMDB")
+                } else {
+                    m
+                };
+                p7_fail(format!(
+                    "File existence/permissions problem in trying to open HMM file {name}.\n{m}\n"
+                ))
+            }
+            HmmOpenError::Format(m) => p7_fail(format!(
+                "File format problem, trying to open HMM file {name}.\n{m}\n"
+            )),
+        }
+    };
+    let stdin = database == std::path::Path::new("-");
+    if !stdin {
+        let resolved = resolve_hmm_cli_path_c(database).unwrap_or_else(|e| fail(e));
+        if resolved.as_ref() != database {
+            return; // the pressed `.h3m`
+        }
+    }
+    // Not pressed: C still checks the file's format tag before it notices.
+    if let Err(e) = open_hmm_models(database) {
+        fail(e)
+    }
+    let fname = if stdin {
+        "[STDIN]".to_string()
+    } else {
+        database.display().to_string()
+    };
+    p7_fail(format!(
+        "Failed to open binary auxfiles for {fname}: use hmmpress first\n"
+    ))
 }
 
 /// Locate the unsuffixed database used by C's scan commands. Search the
@@ -501,6 +764,8 @@ pub(crate) fn expand_long_option_abbrevs_os(
 pub(crate) struct GivenOptions<'a> {
     /// `(name, value)` for each option occurrence, in command-line order.
     given: Vec<(String, RawOption<'a>)>,
+    /// The positional arguments, in order.
+    positional: Vec<&'a str>,
 }
 
 impl<'a> GivenOptions<'a> {
@@ -521,12 +786,18 @@ impl<'a> GivenOptions<'a> {
             }
         }
         let mut given = Vec::new();
+        let mut positional = Vec::new();
         let mut i = 1;
         while i < raw.len() {
             let arg = raw[i].as_str();
             i += 1;
             if arg == "--" {
+                positional.extend(raw[i..].iter().map(String::as_str));
                 break;
+            }
+            if arg == "-" || !arg.starts_with('-') {
+                positional.push(arg);
+                continue;
             }
             let (name, takes_value, inline) = if let Some(body) = arg.strip_prefix("--") {
                 let (name, inline) = match body.split_once('=') {
@@ -561,7 +832,35 @@ impl<'a> GivenOptions<'a> {
             };
             given.push((name, value));
         }
-        Self { given }
+        Self { given, positional }
+    }
+
+    /// C: esl_opt_SpoofCmdline (easel/esl_getopts.c), for the
+    /// "# Option settings:" line of tabular output: `argv0`, then each
+    /// option set on the command line (or by the environment) in the order
+    /// of C's option table `option_order`, as `name` or `name value`, then
+    /// the positional arguments. An option missing from `option_order`
+    /// follows the others, in command-line order.
+    pub(crate) fn spoof_cmdline(&self, argv0: &str, option_order: &[&str]) -> String {
+        let mut names: Vec<&str> = option_order
+            .iter()
+            .copied()
+            .filter(|name| self.get(name).is_some())
+            .collect();
+        for (name, _) in &self.given {
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        let mut parts = vec![argv0];
+        for name in names {
+            parts.push(name);
+            if let Some(RawOption::Value(v)) = self.get(name) {
+                parts.push(v);
+            }
+        }
+        parts.extend(&self.positional);
+        parts.join(" ")
     }
 
     /// C: none (Rust-only). The last occurrence of option `name`.

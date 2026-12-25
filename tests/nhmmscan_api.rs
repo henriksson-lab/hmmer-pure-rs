@@ -439,7 +439,7 @@ fn cli_rebases_pressed_profiles_and_defers_cutoff_checks() {
     assert!(!custom_bg_with_missing_cutoff.status.success());
     assert!(
         String::from_utf8_lossy(&custom_bg_with_missing_cutoff.stderr)
-            .contains("GA cutoff not set")
+            .contains("GA bit thresholds unavailable on model")
     );
     let hit_with_missing_cutoff = Command::new(env!("CARGO_BIN_EXE_hmmer"))
         .args(["nhmmscan", "--cut_ga"])
@@ -448,7 +448,8 @@ fn cli_rebases_pressed_profiles_and_defers_cutoff_checks() {
         .output()
         .unwrap();
     assert!(!hit_with_missing_cutoff.status.success());
-    assert!(String::from_utf8_lossy(&hit_with_missing_cutoff.stderr).contains("GA cutoff not set"));
+    assert!(String::from_utf8_lossy(&hit_with_missing_cutoff.stderr)
+        .contains("GA bit thresholds unavailable on model"));
 
     let unrelated: Vec<_> = (0..300)
         .map(|_| {
@@ -523,7 +524,10 @@ fn cli_rebases_pressed_profiles_and_defers_cutoff_checks() {
         );
     }
 
-    for (suffix, message) in [(".h3m", "Bad pressed HMM magic"), (".h3i", "SSI")] {
+    for (suffix, message) in [
+        (".h3m", "Bad pressed HMM magic"),
+        (".h3i", ".h3i file unrecognized"),
+    ] {
         let path = hmmer_pure_rs::ssi::path_with_appended_suffix(&mixed, suffix);
         let original = fs::read(&path).unwrap();
         fs::write(&path, [0; 128]).unwrap();

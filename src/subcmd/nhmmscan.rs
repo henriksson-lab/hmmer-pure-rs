@@ -16,6 +16,49 @@ use hmmer_pure_rs::report::ReportOptions;
 use hmmer_pure_rs::sequence::{self, Sequence, SequenceFormat};
 use hmmer_pure_rs::{scan::PressedNucleotideScanner, NucleotideScanOptions, Strands};
 
+/// C's option table order (nhmmscan.c `options[]`), for the spoofed command
+/// line of the tabular output's "# Option settings:" line.
+const C_OPTION_ORDER: &[&str] = &[
+    "-h",
+    "-o",
+    "--tblout",
+    "--dfamtblout",
+    "--acc",
+    "--noali",
+    "--notextw",
+    "--textw",
+    "-E",
+    "-T",
+    "--incE",
+    "--incT",
+    "--cut_ga",
+    "--cut_nc",
+    "--cut_tc",
+    "--max",
+    "--F1",
+    "--F2",
+    "--F3",
+    "--nobias",
+    "--qformat",
+    "--nonull2",
+    "-Z",
+    "--seed",
+    "--w_beta",
+    "--w_length",
+    "--watson",
+    "--crick",
+    "--cpu",
+    "--B1",
+    "--B2",
+    "--B3",
+    "--bgfile",
+    "--domE",
+    "--domT",
+    "--incdomE",
+    "--incdomT",
+    "--domZ",
+];
+
 #[derive(Parser)]
 #[command(
     name = "nhmmscan",
@@ -237,12 +280,11 @@ fn parse_window_beta(s: &str) -> Result<f64, String> {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
-    let cmdline = args.join(" ");
-    let table_cmdline = normalize_nhmmscan_table_cmdline(&cmdline);
     let raw_args =
         crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&raw_args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
+    let table_cmdline = given.spoof_cmdline("nhmmscan", C_OPTION_ORDER);
     // nhmmscan.c: decode --qformat.
     let qformat = args.qformat.as_deref().map(|f| {
         SequenceFormat::from_name(f).unwrap_or_else(|| {
@@ -260,6 +302,7 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
 
     // C nhmmscan requires a pressed HMM database and refuses plain ASCII HMMs.
     let database = crate::subcmd::resolve_scan_database_path(&args.hmmdb);
+    crate::subcmd::check_scan_database_cli(&args.hmmdb, &database);
     let pressed_available = pressed::pressed_db_sidecars_complete(&database).unwrap_or_else(|e| {
         eprintln!("Error opening pressed HMM database: {}", e);
         std::process::exit(1);
@@ -282,6 +325,12 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let mut scanner =
         PressedNucleotideScanner::open(&database, options, workers).unwrap_or_else(|e| {
             let detail = crate::subcmd::error_detail(&e);
+            if let (Some(model), Some(cutoff)) = (
+                crate::subcmd::missing_cutoff_model(&e),
+                crate::subcmd::cutoff_name(args.cut_ga, args.cut_tc, args.cut_nc),
+            ) {
+                crate::subcmd::fail_missing_cutoff(cutoff, &model);
+            }
             match e {
                 HmmerError::MissingCutoff(_) => eprintln!("Error: {detail}"),
                 // nhmmscan.c:360: the MAXL check.
@@ -390,6 +439,13 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         )
         .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
         let results = scanner.scan(&sq).unwrap_or_else(|e| {
+            if let (Some(model), Some(cutoff)) = (
+                crate::subcmd::missing_cutoff_model(&e),
+                crate::subcmd::cutoff_name(args.cut_ga, args.cut_tc, args.cut_nc),
+            ) {
+                let _ = out.flush();
+                crate::subcmd::fail_missing_cutoff(cutoff, &model);
+            }
             eprintln!("Error: {}", crate::subcmd::error_detail(&e));
             std::process::exit(1);
         });
@@ -613,21 +669,6 @@ fn write_option_header(out: &mut dyn Write, args: &Args, o: &GivenOptions) -> st
     }
     writeln!(out, "{HEADER_RULE}")?;
     writeln!(out)
-}
-
-fn normalize_nhmmscan_table_cmdline(cmdline: &str) -> String {
-    let mut tokens = cmdline.split_whitespace();
-    match (tokens.next(), tokens.next()) {
-        (Some(_wrapper), Some("nhmmscan")) => {
-            let rest = tokens.collect::<Vec<_>>();
-            if rest.is_empty() {
-                "nhmmscan".to_string()
-            } else {
-                format!("nhmmscan {}", rest.join(" "))
-            }
-        }
-        _ => cmdline.to_string(),
-    }
 }
 
 /// Pipeline options from the nhmmscan command line (C: the `go` options read by

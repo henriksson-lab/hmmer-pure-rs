@@ -120,11 +120,69 @@ impl Hmm {
     /// Nodes are 1-based, with extra node-0 tables for begin/insert transitions.
     /// This allocates storage only: fill and normalize probability tables before
     /// configuring a scoring profile or computing occupancy.
+    ///
+    /// Like `Vec::with_capacity`, this panics (capacity overflow) or aborts
+    /// (out of memory) if `m` nodes cannot be allocated. Use
+    /// [`Hmm::try_new`] when `m` comes from untrusted input.
     pub fn new(m: usize, abc_type: AlphabetType, abc_k: usize) -> Self {
-        let t = vec![[0.0f32; NTRANSITIONS]; m + 1];
-        let mat = vec![vec![0.0f32; abc_k]; m + 1];
-        let ins = vec![vec![0.0f32; abc_k]; m + 1];
+        // Saturating, so an absurd `m` fails in the allocator rather than in
+        // the size arithmetic.
+        let rows = m.saturating_add(1);
+        let t = vec![[0.0f32; NTRANSITIONS]; rows];
+        let mat = vec![vec![0.0f32; abc_k]; rows];
+        let ins = vec![vec![0.0f32; abc_k]; rows];
+        Self::with_tables(m, abc_type, abc_k, t, mat, ins)
+    }
 
+    /// C: p7_hmm_Create (hmmer/src/p7_hmm.c), returning its allocation
+    /// failure
+    ///
+    /// As [`Hmm::new`], but returns [`HmmerError::Range`] instead of failing
+    /// when the tables for `m` nodes overflow `usize` or cannot be
+    /// allocated, and [`HmmerError::Alphabet`] when `abc_k` disagrees with a
+    /// known `abc_type`.
+    pub fn try_new(m: usize, abc_type: AlphabetType, abc_k: usize) -> HmmerResult<Self> {
+        if abc_type != AlphabetType::Unknown && Alphabet::new(abc_type)?.k != abc_k {
+            return Err(HmmerError::Alphabet(
+                "model alphabet size does not match its alphabet type".into(),
+            ));
+        }
+        let too_big = || HmmerError::Range(format!("model of {m} nodes is too large"));
+        let rows = m.checked_add(1).ok_or_else(too_big)?;
+        // Every table row is at least one f32; reject sizes whose byte count
+        // overflows before trying to allocate.
+        rows.checked_mul(NTRANSITIONS.max(abc_k))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<f32>()))
+            .filter(|&bytes| bytes <= isize::MAX as usize)
+            .ok_or_else(too_big)?;
+        let mut t = Vec::new();
+        t.try_reserve_exact(rows).map_err(|_| too_big())?;
+        t.resize(rows, [0.0f32; NTRANSITIONS]);
+        let emissions = || -> HmmerResult<Vec<Vec<f32>>> {
+            let mut table = Vec::new();
+            table.try_reserve_exact(rows).map_err(|_| too_big())?;
+            for _ in 0..rows {
+                let mut row = Vec::new();
+                row.try_reserve_exact(abc_k).map_err(|_| too_big())?;
+                row.resize(abc_k, 0.0f32);
+                table.push(row);
+            }
+            Ok(table)
+        };
+        let mat = emissions()?;
+        let ins = emissions()?;
+        Ok(Self::with_tables(m, abc_type, abc_k, t, mat, ins))
+    }
+
+    /// The C shell of `p7_hmm_Create`, given its probability tables.
+    fn with_tables(
+        m: usize,
+        abc_type: AlphabetType,
+        abc_k: usize,
+        t: Vec<[f32; NTRANSITIONS]>,
+        mat: Vec<Vec<f32>>,
+        ins: Vec<Vec<f32>>,
+    ) -> Self {
         Hmm {
             m,
             abc_type,

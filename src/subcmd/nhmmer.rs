@@ -37,6 +37,73 @@ use hmmer_pure_rs::{
 
 use crate::subcmd::{GivenOptions, HEADER_RULE};
 
+/// C's option table order (nhmmer.c `options[]`), for the spoofed command
+/// line of the tabular output's "# Option settings:" line.
+const C_OPTION_ORDER: &[&str] = &[
+    "-h",
+    "-o",
+    "-A",
+    "--tblout",
+    "--dfamtblout",
+    "--aliscoresout",
+    "--hmmout",
+    "--acc",
+    "--noali",
+    "--notextw",
+    "--textw",
+    "--singlemx",
+    "--popen",
+    "--pextend",
+    "--mx",
+    "--mxfile",
+    "-E",
+    "-T",
+    "--incE",
+    "--incT",
+    "--cut_ga",
+    "--cut_nc",
+    "--cut_tc",
+    "--max",
+    "--F1",
+    "--F2",
+    "--F3",
+    "--nobias",
+    "--dna",
+    "--rna",
+    "--seed_max_depth",
+    "--seed_sc_thresh",
+    "--seed_sc_density",
+    "--seed_drop_max_len",
+    "--seed_drop_lim",
+    "--seed_req_pos",
+    "--seed_consens_match",
+    "--seed_ssv_length",
+    "--qformat",
+    "--qsingle_seqs",
+    "--tformat",
+    "--nonull2",
+    "-Z",
+    "--seed",
+    "--w_beta",
+    "--w_length",
+    "--block_length",
+    "--watson",
+    "--crick",
+    "--restrictdb_stkey",
+    "--restrictdb_n",
+    "--ssifile",
+    "--B1",
+    "--B2",
+    "--B3",
+    "--bgfile",
+    "--domZ",
+    "--domE",
+    "--domT",
+    "--incdomE",
+    "--incdomT",
+    "--cpu",
+];
+
 #[derive(Parser)]
 #[command(
     name = "nhmmer",
@@ -476,12 +543,11 @@ fn parse_gap_extend(s: &str) -> Result<f64, String> {
 /// Argument parsing may terminate the process for help or invalid arguments;
 /// command errors may also exit the process instead of returning an error.
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
-    let cmdline = args.join(" ");
-    let table_cmdline = normalize_nhmmer_table_cmdline(&cmdline);
     let raw_args =
         crate::subcmd::prepare_cpu_args(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&raw_args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&raw_args);
     let given = GivenOptions::new(&<Args as clap::CommandFactory>::command(), &raw_args);
+    let table_cmdline = given.spoof_cmdline("nhmmer", C_OPTION_ORDER);
     let workers = crate::subcmd::cap_worker_threads(args.cpu);
 
     // Both restriction switches default to an active sentinel in Easel, so
@@ -662,14 +728,22 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
             pool.clone(),
         )
         .unwrap_or_else(|e| {
-            match e {
-                HmmerError::MissingCutoff(_) => eprintln!(
-                    "Error: {} for model {}",
-                    crate::subcmd::error_detail(&e),
-                    hmm.name
-                ),
-                e => eprintln!("Error: {}", crate::subcmd::error_detail(&e)),
+            let cutoff = crate::subcmd::cutoff_name(args.cut_ga, args.cut_tc, args.cut_nc);
+            if let (HmmerError::MissingCutoff(_), Some(cutoff)) = (&e, cutoff) {
+                // nhmmer.c:1018-1034: the query block is out before the
+                // thresholds are set.
+                crate::report::write_model_query_header(
+                    &mut out,
+                    &hmm.name,
+                    hmm.m,
+                    hmm.acc.as_deref(),
+                    hmm.desc.as_deref(),
+                )
+                .and_then(|()| out.flush())
+                .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
+                crate::subcmd::fail_missing_cutoff(cutoff, &hmm.name);
             }
+            eprintln!("Error: {}", crate::subcmd::error_detail(&e));
             std::process::exit(1);
         });
         // nhmmer.c:945-947: --hmmout, as soon as the model is built.
@@ -1172,21 +1246,6 @@ fn write_option_header(
     writeln!(out)
 }
 
-fn normalize_nhmmer_table_cmdline(cmdline: &str) -> String {
-    let mut tokens = cmdline.split_whitespace();
-    match (tokens.next(), tokens.next()) {
-        (Some(_wrapper), Some("nhmmer")) => {
-            let rest = tokens.collect::<Vec<_>>();
-            if rest.is_empty() {
-                "nhmmer".to_string()
-            } else {
-                format!("nhmmer {}", rest.join(" "))
-            }
-        }
-        _ => cmdline.to_string(),
-    }
-}
-
 #[cfg(test)]
 fn read_hmms(
     path: &std::path::Path,
@@ -1363,9 +1422,10 @@ fn open_hmm_query(
     let raw: Box<dyn Read> = if args.hmmfile == Path::new("-") {
         Box::new(std::io::stdin().lock())
     } else {
-        let model_path = crate::subcmd::resolve_hmm_cli_path(&args.hmmfile).unwrap_or_else(|e| {
+        let model_path = crate::subcmd::resolve_hmm_cli_path_c(&args.hmmfile).unwrap_or_else(|e| {
             crate::subcmd::p7_fail(format!(
-                "File existence/permissions problem in trying to open query file {name}.\n{e}\n"
+                "File existence/permissions problem in trying to open query file {name}.\n{}\n",
+                e.errbuf()
             ))
         });
         Box::new(std::fs::File::open(model_path).unwrap_or_else(|_| {

@@ -138,7 +138,17 @@ impl<'h> Emitter<'h> {
     ///
     /// C: the `-a` branch of hmmemit.c (`p7_CoreEmit`, then
     /// `p7_tracealign_Seqs(.., p7_ALL_CONSENSUS_COLS, ..)`).
+    ///
+    /// Every sample is held in memory until the alignment is built, so
+    /// memory grows linearly with `n`; bound `n` accordingly. `n` above
+    /// `i32::MAX` (C's `-N` is an `int`) returns [`HmmerError::Range`].
     pub fn emit_alignment(&self, n: usize, rng: &mut MersenneTwister) -> HmmerResult<Msa> {
+        if n > i32::MAX as usize {
+            return Err(HmmerError::Range(format!(
+                "cannot align {n} samples; at most {} are allowed",
+                i32::MAX
+            )));
+        }
         let hmm = self.hmm;
         let abc = &self.alphabet;
         // Grows as samples arrive: `n` is caller-chosen and may be huge.

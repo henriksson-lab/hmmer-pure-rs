@@ -76,7 +76,7 @@ impl HmmDatabase {
         let abc = Alphabet::new(abc_type)?;
         let mut bg = Bg::new(&abc);
         bg.set_length(400);
-        crate::util::simd_env::init();
+        let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
         let profiles = hmms
             .iter()
             .map(|hmm| press_profile(hmm, &abc, &bg))
@@ -248,7 +248,7 @@ pub(crate) fn write_pressed_stream<M: Write, F: Write, P: Write, I: Write>(
     h3i: &mut I,
     hmm_file: &Path,
 ) -> HmmerResult<PressedIndexCounts> {
-    crate::util::simd_env::init();
+    let _fp_mode = crate::util::simd_env::FlushToZeroGuard::enter();
     let mut model_env: Option<(Alphabet, Bg)> = None;
     let mut writer = PressedWriter::new(h3m, h3f, h3p);
     // Easel SSI stores names and accessions in distinct tables. A primary

@@ -46,7 +46,7 @@ struct Args {
 pub fn run(args: Vec<String>) -> std::process::ExitCode {
     let args =
         crate::subcmd::expand_long_option_abbrevs(&<Args as clap::CommandFactory>::command(), args);
-    let args = Args::parse_from(&args);
+    let args = crate::subcmd::parse_cli::<Args, _, _>(&args);
 
     // -a/-b/-2 mutual exclusion (C: "-a,-b,-2" toggle group) is enforced at
     // parse time by clap.
@@ -61,10 +61,8 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         None => HmmAsciiFormat::Hmmer3f,
     };
 
-    let input = crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| {
-        eprintln!("Error reading HMM file: {}", e);
-        std::process::exit(1);
-    });
+    let input =
+        crate::subcmd::open_hmm_models(&args.hmmfile).unwrap_or_else(|e| e.fail(&args.hmmfile));
 
     let stdout = std::io::stdout();
     let mut out = BufWriter::new(stdout.lock());
@@ -80,10 +78,9 @@ pub fn run(args: Vec<String>) -> std::process::ExitCode {
         let hmm = match hmm {
             Ok(hmm) => hmm,
             Err(e) => {
-                eprintln!("Error reading HMM file: {e}");
                 out.flush()
                     .unwrap_or_else(|e| crate::subcmd::exit_on_write_error(e));
-                return std::process::ExitCode::FAILURE;
+                crate::subcmd::fail_hmm_read(&e, &args.hmmfile)
             }
         };
         if let Err(e) = hmmfile::write_hmms(&mut out, std::slice::from_ref(&hmm), format) {

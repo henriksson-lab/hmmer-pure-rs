@@ -762,12 +762,9 @@ fn parse_a2m_alignment(text: &str, alignment_name: String) -> HmmerResult<Msa> {
         ));
     }
 
+    // Easel accepts an A2M alignment with no consensus (upper-case or '-')
+    // columns: every column is then an insert column.
     let ncons = records[0].consensus.len();
-    if ncons == 0 {
-        return Err(HmmerError::Format(
-            "A2M alignment contains no consensus columns".to_string(),
-        ));
-    }
     for record in &records {
         if record.consensus.len() != ncons {
             return Err(HmmerError::Format(format!(
@@ -3319,10 +3316,37 @@ pub fn write_clustal(
     clustallike: bool,
     easel_version: &str,
 ) -> std::io::Result<()> {
-    let cpl = 60usize;
     let alen = write_rows_alen(rows)?;
-    let maxnamelen = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
     let consline = text_consensus_line(rows, alen);
+    write_clustal_with_consensus(out, rows, alen, clustallike, easel_version, &consline)
+}
+
+/// C: esl_msafile_clustal_Write (easel/esl_msafile_clustal.c) for a digital
+/// alignment: the consensus line comes from `make_digital_consensus_line`.
+/// [`write_clustal`] is the text-mode writer.
+fn write_clustal_digital(
+    out: &mut dyn std::io::Write,
+    rows: &[WriteRow<'_>],
+    clustallike: bool,
+    easel_version: &str,
+    abc: &crate::alphabet::Alphabet,
+) -> std::io::Result<()> {
+    let alen = write_rows_alen(rows)?;
+    let consline = digital_consensus_line(rows, alen, abc);
+    write_clustal_with_consensus(out, rows, alen, clustallike, easel_version, &consline)
+}
+
+/// The body of esl_msafile_clustal_Write once its consensus line is made.
+fn write_clustal_with_consensus(
+    out: &mut dyn std::io::Write,
+    rows: &[WriteRow<'_>],
+    alen: usize,
+    clustallike: bool,
+    easel_version: &str,
+    consline: &[u8],
+) -> std::io::Result<()> {
+    let cpl = 60usize;
+    let maxnamelen = rows.iter().map(|r| r.name.len()).max().unwrap_or(0);
 
     if clustallike {
         writeln!(out, "EASEL ({}) multiple sequence alignment", easel_version)?;
@@ -3375,6 +3399,66 @@ fn text_consensus_line(rows: &[WriteRow<'_>], alen: usize) -> Vec<u8> {
         };
     }
     consline
+}
+
+/// C: make_digital_consensus_line (easel/esl_msafile_clustal.c). The CLUSTAL
+/// consensus line of a digital alignment: `*` for a column of one canonical
+/// residue; for protein, `:` or `.` when the column's 2-6 distinct canonical
+/// residues all fall in one of CLUSTAL's strong or weak groups; ` ` otherwise,
+/// and always when a gap, degenerate residue or other non-canonical symbol
+/// appears. Each row's text is mapped through `abc` as Easel digitizes it
+/// (case-insensitively).
+fn digital_consensus_line(
+    rows: &[WriteRow<'_>],
+    alen: usize,
+    abc: &crate::alphabet::Alphabet,
+) -> Vec<u8> {
+    // Bits 0..K-1 are canonical residues; bit 63 stands for every other code.
+    const OTHER: u64 = 1 << 63;
+    let mut v = vec![0u64; alen];
+    for row in rows {
+        for (apos, &ch) in row.aseq.as_bytes().iter().enumerate().take(alen) {
+            let x = abc.digitize_symbol(ch) as usize;
+            v[apos] |= if x < abc.k { 1u64 << x } else { OTHER };
+        }
+    }
+    let group = |syms: &str| -> u64 {
+        syms.bytes().fold(0u64, |gv, c| {
+            let x = abc.digitize_symbol(c) as usize;
+            if x < abc.k {
+                gv | (1u64 << x)
+            } else {
+                gv
+            }
+        })
+    };
+    const STRONG: [&str; 9] = [
+        "STA", "NEQK", "NHQK", "NDEQ", "QHRK", "MILV", "MILF", "HY", "FYW",
+    ];
+    const WEAK: [&str; 11] = [
+        "CSA", "ATV", "SAG", "STNK", "STPA", "SGND", "SNDEQK", "NDEQHK", "NEQHRK", "FVLIM", "HFY",
+    ];
+    let strong: Vec<u64> = STRONG.iter().map(|g| group(g)).collect();
+    let weak: Vec<u64> = WEAK.iter().map(|g| group(g)).collect();
+    let is_amino = abc.abc_type == crate::alphabet::AlphabetType::Amino;
+    v.iter()
+        .map(|&bits| {
+            let n = bits.count_ones();
+            if n == 0 || n > 6 || bits & OTHER != 0 {
+                b' '
+            } else if n == 1 {
+                b'*'
+            } else if !is_amino {
+                b' '
+            } else if strong.iter().any(|&gv| bits & gv == bits) {
+                b':'
+            } else if weak.iter().any(|&gv| bits & gv == bits) {
+                b'.'
+            } else {
+                b' '
+            }
+        })
+        .collect()
 }
 
 /// Write a PSIBLAST alignment to `out`.
@@ -4042,6 +4126,20 @@ mod tests {
     }
 
     #[test]
+    fn reads_a2m_with_no_consensus_columns_as_all_inserts() {
+        // Easel accepts it (hmmbuild builds from such an input).
+        let input = b">s1\nacdef\n>s2\nac\n";
+        let mut reader = &input[..];
+        let msa = read_a2m_from_reader(&mut reader, "toy".to_string())
+            .unwrap()
+            .remove(0);
+        assert_eq!(msa.alen, 5);
+        assert_eq!(msa.aseq[0], b"acdef");
+        assert_eq!(msa.aseq[1], b"ac...");
+        assert_eq!(msa.rf.as_deref(), Some(&b"....."[..]));
+    }
+
+    #[test]
     fn full_reader_buckets_tags_and_writer_reflows() {
         // GF specials (ID/AC/DE) + arbitrary XX; GS DE + arbitrary OS; GR SS/PP
         // (input order PP then SS -> writer emits SS then PP); GC SS_cons/RF/MM
@@ -4185,7 +4283,7 @@ pub enum MsaFormat {
     Stockholm,
     /// Pfam: Stockholm with each sequence on one line.
     Pfam,
-    /// A2M (needs a reference annotation line to tell consensus columns).
+    /// A2M (consensus columns from `#=GC RF`, else from the first sequence).
     A2m,
     /// PSI-BLAST.
     Psiblast,
@@ -4370,14 +4468,42 @@ pub(crate) const EASEL_VERSION: &str = "0.49";
 /// C: esl_msafile_Write (easel/esl_msafile.c)
 ///
 /// Write `msa` in `format`. `is_amino` selects Easel's amino-acid conventions
-/// (A2M writes `O` as `X`). A2M needs `msa.rf` to tell consensus from insert
-/// columns and returns an `InvalidInput` error without it. Alignment text must
-/// be ASCII.
+/// (A2M writes `O` as `X`). A2M tells consensus from insert columns by
+/// `msa.rf`, or without it by whether the first sequence has a residue in the
+/// column, as Easel does. Alignment text must be ASCII.
 pub fn write_msa(
     out: &mut dyn std::io::Write,
     msa: &Msa,
     format: MsaFormat,
     is_amino: bool,
+) -> std::io::Result<()> {
+    write_msa_mode(out, msa, format, is_amino, None)
+}
+
+/// C: esl_msafile_Write (easel/esl_msafile.c) for an alignment Easel holds
+/// in digital mode under `abc`, as a program that opened its input with an
+/// alphabet does (e.g. alimask). It differs from [`write_msa`] (Easel's text
+/// mode) in the CLUSTAL consensus line, which uses the alphabet: protein
+/// columns of related residues get `:` or `.`, and degenerate residues never
+/// count as conserved. Rows should already be textized (canonical symbols,
+/// `-` for gaps), as Easel writes a digital alignment.
+pub fn write_msa_digital(
+    out: &mut dyn std::io::Write,
+    msa: &Msa,
+    format: MsaFormat,
+    abc: &crate::alphabet::Alphabet,
+) -> std::io::Result<()> {
+    let is_amino = abc.abc_type == crate::alphabet::AlphabetType::Amino;
+    write_msa_mode(out, msa, format, is_amino, Some(abc))
+}
+
+/// [`write_msa`] (`abc` = `None`, Easel text mode) or [`write_msa_digital`].
+fn write_msa_mode(
+    out: &mut dyn std::io::Write,
+    msa: &Msa,
+    format: MsaFormat,
+    is_amino: bool,
+    abc: Option<&crate::alphabet::Alphabet>,
 ) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     let text = |bytes: &[u8]| -> std::io::Result<String> {
@@ -4420,18 +4546,35 @@ pub fn write_msa(
     match format {
         MsaFormat::Stockholm | MsaFormat::Pfam => Ok(()),
         MsaFormat::A2m => {
-            let rf = rf.ok_or_else(|| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    "A2M output needs a reference (#=GC RF) annotation line",
-                )
-            })?;
+            // Easel (esl_msafile_a2m.c:432-433, 455-456): without RF, a column
+            // is consensus when the first sequence has a residue there.
+            let rf = match rf {
+                Some(rf) => rf,
+                None => {
+                    let first = rows.first().map_or(&[][..], |r| r.aseq.as_bytes());
+                    let alen = write_rows_alen(&rows)?;
+                    (0..alen)
+                        .map(|col| {
+                            if first.get(col).is_some_and(|c| c.is_ascii_alphanumeric()) {
+                                'x'
+                            } else {
+                                '.'
+                            }
+                        })
+                        .collect()
+                }
+            };
             write_a2m(out, &rows, &rf, is_amino)
         }
         MsaFormat::Psiblast => write_psiblast(out, &rows, rf.as_deref()),
         MsaFormat::Afa => write_afa(out, &rows),
-        MsaFormat::Clustal => write_clustal(out, &rows, false, EASEL_VERSION),
-        MsaFormat::ClustalLike => write_clustal(out, &rows, true, EASEL_VERSION),
+        MsaFormat::Clustal | MsaFormat::ClustalLike => {
+            let clustallike = format == MsaFormat::ClustalLike;
+            match abc {
+                Some(abc) => write_clustal_digital(out, &rows, clustallike, EASEL_VERSION, abc),
+                None => write_clustal(out, &rows, clustallike, EASEL_VERSION),
+            }
+        }
         MsaFormat::Selex => write_selex_annotated(
             out,
             &rows,

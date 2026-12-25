@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crate::output::{fmt_fixed1, fmt_g, fmt_g3, fmt_width11_0};
+use crate::output::{fmt_fixed1, fmt_g, fmt_g3};
 
 /// Whether queries are models searched against sequences, or sequences
 /// scanned against models (C: `pli->mode`).
@@ -135,9 +135,9 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
         }
         writeln!(
             out,
-            "Initial search space (Z):    {:>4}{}  {}",
-            "",
-            fmt_width11_0(s.z),
+            // C: %15.0f, which widens for a huge -Z/--domZ.
+            "Initial search space (Z):    {:>15}  {}",
+            crate::output::fmt_fixed0(s.z),
             if s.z_set_by_option {
                 "[as set by --Z on cmdline]"
             } else {
@@ -146,9 +146,9 @@ pub(crate) fn write_pipeline_statistics<W: Write + ?Sized>(
         )?;
         writeln!(
             out,
-            "Domain search space  (domZ): {:>4}{}  {}",
-            "",
-            fmt_width11_0(s.domz),
+            // C: %15.0f, which widens for a huge -Z/--domZ.
+            "Domain search space  (domZ): {:>15}  {}",
+            crate::output::fmt_fixed0(s.domz),
             if s.domz_set_by_option {
                 "[as set by --domZ on cmdline]"
             } else {

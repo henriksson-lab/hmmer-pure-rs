@@ -247,8 +247,10 @@ impl Profile {
         Self::with_tables(
             alloc_m,
             abc,
-            vec![f32::NEG_INFINITY; (alloc_m + 1) * P7P_NTRANS],
-            vec![vec![f32::NEG_INFINITY; (alloc_m + 2) * P7P_NR]; abc.kp],
+            // Saturating, so an absurd `alloc_m` fails in the allocator
+            // (capacity overflow) rather than in the size arithmetic.
+            vec![f32::NEG_INFINITY; alloc_m.saturating_add(1).saturating_mul(P7P_NTRANS)],
+            vec![vec![f32::NEG_INFINITY; alloc_m.saturating_add(2).saturating_mul(P7P_NR)]; abc.kp],
         )
     }
 
@@ -298,10 +300,10 @@ impl Profile {
             name: String::new(),
             acc: None,
             desc: None,
-            rf: vec![0; alloc_m + 2],
-            mm: vec![0; alloc_m + 2],
-            cs: vec![0; alloc_m + 2],
-            consensus: vec![0; alloc_m + 2],
+            rf: vec![0; alloc_m.saturating_add(2)],
+            mm: vec![0; alloc_m.saturating_add(2)],
+            cs: vec![0; alloc_m.saturating_add(2)],
+            consensus: vec![0; alloc_m.saturating_add(2)],
             evparam: [EVPARAM_UNSET; NEVPARAM],
             cutoff: [CUTOFF_UNSET; NCUTOFFS],
             compo: [COMPO_UNSET; MAXABET],
